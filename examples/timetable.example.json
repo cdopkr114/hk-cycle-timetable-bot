@@ -1,0 +1,125 @@
+{
+  "school": {
+    "name": "Example Secondary School",
+    "short_name": "ESS",
+    "calendar_page_url": "https://example.edu.hk/school-calendar/",
+    "cycle_ics_url": "https://calendar.google.com/calendar/ical/example_cycle%40group.calendar.google.com/public/basic.ics",
+    "events_ics_url": "https://calendar.google.com/calendar/ical/example_events%40group.calendar.google.com/public/basic.ics",
+    "cache_ttl_seconds": 21600
+  },
+  "student": {
+    "class_name": "4A",
+    "homeroom": "R301",
+    "electives_summary": "CHEM / ICT / HIST"
+  },
+  "bell_schedule": {
+    "regular": {
+      "assembly": "08:00-08:30",
+      "morning_label": "☀️ 上午課表（08:00–08:30 早會 · 小息 09:15 / 11:05）",
+      "afternoon_label": "🌤️ 下午課表（午飯 12:50–13:55 · 15:35 放學）",
+      "dismissal_hm": [15, 35],
+      "afternoon_start_period": 6,
+      "periods": {
+        "1": "08:30-09:15",
+        "2": "09:30-10:15",
+        "3": "10:20-11:05",
+        "4": "11:15-12:00",
+        "5": "12:05-12:50",
+        "6": "14:00-14:45",
+        "7": "14:50-15:35"
+      }
+    },
+    "compressed": {
+      "assembly": "08:00-08:15",
+      "summary_note": "已按官方壓縮時間表排時（08:00 早會 · 每節 35 分鐘 · 12:50 完課）",
+      "dismissal_hm": [12, 50],
+      "sections": [
+        { "label": "☀️ 第一段（08:00–08:15 早會 · P1–P3）", "periods": [1, 2, 3] },
+        { "label": "🌤️ 第二段（10:00–10:15 小息 · P4–P5）", "periods": [4, 5] },
+        { "label": "🕛 第三段（11:25–11:40 小息 · P6–P7 · 12:50 完課）", "periods": [6, 7] }
+      ],
+      "periods": {
+        "1": "08:15-08:50",
+        "2": "08:50-09:25",
+        "3": "09:25-10:00",
+        "4": "10:15-10:50",
+        "5": "10:50-11:25",
+        "6": "11:40-12:15",
+        "7": "12:15-12:50"
+      }
+    }
+  },
+  "subjects": {
+    "CHIN": { "name": "中文", "emoji": "📖" },
+    "ENG":  { "name": "英文", "emoji": "🔤" },
+    "MATH": { "name": "數學", "emoji": "📐" },
+    "CS":   { "name": "公社", "emoji": "🌏" },
+    "CHEM": { "name": "化學", "emoji": "🧪" },
+    "ICT":  { "name": "資訊科技", "emoji": "💻" },
+    "HIST": { "name": "歷史", "emoji": "📜" },
+    "PE":   { "name": "體育", "emoji": "👕" },
+    "LWL":  { "name": "全方位學習", "emoji": "🌱" }
+  },
+  "cycle_days": {
+    "1": [
+      { "period": 1, "subject": "CHEM", "teacher": "T05", "room": "C.LAB" },
+      { "period": 2, "subject": "ENG",  "teacher": "T02", "room": "R301" },
+      { "period": 3, "subject": "CS",   "teacher": "T04", "room": "R301" },
+      { "period": 4, "subject": "CHIN", "teacher": "T01", "room": "R301" },
+      { "period": 5, "subject": "CHIN", "teacher": "T01", "room": "R301" },
+      { "period": 6, "subject": "ICT",  "teacher": "T06", "room": "COMP" },
+      { "period": 7, "subject": "MATH", "teacher": "T03", "room": "R301" }
+    ],
+    "2": [
+      { "period": 1, "subject": "CS",   "teacher": "T04", "room": "R301" },
+      { "period": 2, "subject": "CHEM", "teacher": "T05", "room": "C.LAB" },
+      { "period": 3, "subject": "MATH", "teacher": "T03", "room": "R301" },
+      { "period": 4, "subject": "ICT",  "teacher": "T06", "room": "COMP" },
+      { "period": 5, "subject": "ENG",  "teacher": "T02", "room": "R301" },
+      { "period": 6, "subject": "HIST", "teacher": "T07", "room": "R305" },
+      { "period": 7, "subject": "CHIN", "teacher": "T01", "room": "R301" }
+    ],
+    "3": [
+      { "period": 1, "subject": "ENG",  "teacher": "T02", "room": "R301" },
+      { "period": 2, "subject": "PE",   "teacher": "T08", "room": "GYM" },
+      { "period": 3, "subject": "PE",   "teacher": "T08", "room": "GYM" },
+      { "period": 4, "subject": "HIST", "teacher": "T07", "room": "R305" },
+      { "period": 5, "subject": "ICT",  "teacher": "T06", "room": "COMP" },
+      { "period": 6, "subject": "CHIN", "teacher": "T01", "room": "R301" },
+      { "period": 7, "subject": "MATH", "teacher": "T03", "room": "R301" }
+    ],
+    "4": [
+      { "period": 1, "subject": "MATH", "teacher": "T03", "room": "R301" },
+      { "period": 2, "subject": "HIST", "teacher": "T07", "room": "R305" },
+      { "period": 3, "subject": "CHIN", "teacher": "T01", "room": "R301" },
+      { "period": 4, "subject": "ENG",  "teacher": "T02", "room": "R301" },
+      { "period": 5, "subject": "ENG",  "teacher": "T02", "room": "R301" },
+      { "period": 6, "subject": "CHEM", "teacher": "T05", "room": "C.LAB" },
+      { "period": 7, "subject": "CHEM", "teacher": "T05", "room": "C.LAB" }
+    ],
+    "5": [
+      { "period": 1, "subject": "MATH", "teacher": "T03", "room": "R301" },
+      { "period": 2, "subject": "CHEM", "teacher": "T05", "room": "C.LAB" },
+      { "period": 3, "subject": "ENG",  "teacher": "T02", "room": "R301" },
+      { "period": 4, "subject": "ICT",  "teacher": "T06", "room": "COMP" },
+      { "period": 5, "subject": "ICT",  "teacher": "T06", "room": "COMP" },
+      { "period": 6, "subject": "CHIN", "teacher": "T01", "room": "R301" },
+      { "period": 7, "subject": "LWL",  "teacher": "T01", "room": "R301" }
+    ],
+    "6": [
+      { "period": 1, "subject": "CHIN", "teacher": "T01", "room": "R301" },
+      { "period": 2, "subject": "HIST", "teacher": "T07", "room": "R305" },
+      { "period": 3, "subject": "HIST", "teacher": "T07", "room": "R305" },
+      { "period": 4, "subject": "CS",   "teacher": "T04", "room": "R301" },
+      { "period": 5, "subject": "ENG",  "teacher": "T02", "room": "R301" },
+      { "period": 6, "subject": "MATH", "teacher": "T03", "room": "R301" },
+      { "period": 7, "subject": "MATH", "teacher": "T03", "room": "R301" }
+    ]
+  },
+  "day_tips": {
+    "2": "今天三科選修全有課，記得帶齊課本。",
+    "3": "👕 今天有雙節體育課（GYM），出門記得帶體育服和水壺！",
+    "4": "🧪 下午有雙節化學實驗課（C.LAB）。",
+    "5": "💻 中午有雙節 ICT 課（COMP）。"
+  }
+}
