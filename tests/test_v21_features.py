@@ -846,7 +846,8 @@ class TestV21Features(unittest.TestCase):
             inter_share = _DummyInter(guild=None)
             await v_more._on_create_share(inter_share)
             share_content = str(inter_share.response.kwargs.get("content") or "")
-            self.assertTrue(share_content.startswith("/setup 同班分享碼:HK-"))
+            self.assertTrue(share_content.startswith("HK-"))
+            self.assertNotIn("/setup", share_content)
             self.assertNotIn("\n", share_content)
             self.assertIsInstance(inter_share.response.kwargs.get("embed"), discord.Embed)
             self.assertFalse(inter_share.response.kwargs.get("ephemeral"))
@@ -859,7 +860,7 @@ class TestV21Features(unittest.TestCase):
             trunc_msg = str(inter_trunc.response.kwargs.get("content") or "")
             self.assertIn("4000 字上限", trunc_msg)
             self.assertIn("單行無換行格式", trunc_msg)
-            self.assertIn("json檔案", trunc_msg)
+            self.assertIn("上傳 PDF", trunc_msg)
 
         asyncio.run(_run())
 

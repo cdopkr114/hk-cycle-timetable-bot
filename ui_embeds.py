@@ -358,7 +358,7 @@ def build_setup_dashboard_embed(
         + (
             f"{_clamp(user['class_name'] or '已匯入', 30)}（班房 `{_clamp(user['homeroom'] or '未指定', 20)}` · 共 {len(user.get('cycle_days') or {})} 天{bell_part}）"
             if has_timetable
-            else "可用 `/setup 課表pdf:<課表>`、AI 轉 JSON、分享碼或示例體驗"
+            else "點下方「📄 課表匯入」即可上傳 PDF、AI 轉 JSON、輸分享碼或體驗示例"
         ),
         f"{'✅' if has_electives else '⬜'} **3. 個人選修**："
         + (

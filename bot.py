@@ -22,34 +22,19 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
-from ai_calendar_client import MAX_CALENDAR_UPLOAD_BYTES, parse_calendar_file_with_capped_ai
-from calendar_parser import CALENDAR_AI_CONVERSION_PROMPT
 from db import CooldownManager, TimetableDB
 from schedule_engine import (
     build_user_schedule_payload,
     get_local_now,
     sync_school_calendar,
 )
-from timetable_parser import (
-    MAX_PDF_BYTES,
-    parse_ai_json_timetable,
-    parse_timetable_pdf,
-)
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup import (
-    CalendarLibraryView,
     CalibrationModal,
     CalibrationView,
-    ElectivePickerView,
     SetupDashboardView,
-    SnapshotPreviewConfirmView,
-    TimetableMenuView,
     apply_demo_profile,
-    apply_template_to_user,
-    build_snapshot_preview_text,
 )
-
-MAX_JSON_BYTES = 512 * 1024  # 512 KB
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
     ("next_school", "下一個上課天（預設）", "🎒", "自動定位最近一個上課日（放學後自動切換下一天）"),
@@ -342,32 +327,11 @@ class TimetableBotClient(discord.Client):
 
         @self.tree.command(
             name="setup",
-            description="20 秒手機設定精靈：綁定校曆（官網/離線/單雙周/校曆庫）、上傳課表 PDF、AI 轉 JSON 或輸入分享碼",
+            description="開啟 20 秒手機設定精靈：綁定校曆、上傳課表 PDF／JSON、選修與分享碼全在選單內搞定",
         )
         @app_commands.allowed_installs(guilds=True, users=True)
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-        @app_commands.rename(
-            pdf="課表pdf",
-            json_file="json檔案",
-            json_text="貼上json",
-            share_code="同班分享碼",
-            calendar_file="校曆檔",
-        )
-        @app_commands.describe(
-            pdf="可選：直接上傳學校班別課表 PDF（上限 2 MB，零 AI 費用自動識別選修）",
-            json_file="可選：上傳由免費 AI 轉好的課表 .json 檔案（上限 512 KB）",
-            json_text="可選：直接貼上 AI 轉好的課表 JSON 文字（上限 6000 字，切 App 問完 AI 回來一步直達！）",
-            share_code="可選：貼上同班同學的分享碼（例如 HK-7F3K9A），10 秒套用！",
-            calendar_file="可選：上傳全學年校曆 PDF 或截圖（上限 2 MB，精確去重＋星期交叉校驗）",
-        )
-        async def slash_setup(
-            interaction: discord.Interaction,
-            pdf: discord.Attachment | None = None,
-            json_file: discord.Attachment | None = None,
-            json_text: str | None = None,
-            share_code: str | None = None,
-            calendar_file: discord.Attachment | None = None,
-        ) -> None:
+        async def slash_setup(interaction: discord.Interaction) -> None:
             if not self._is_channel_allowed(interaction):
                 await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
                 return
@@ -375,219 +339,6 @@ class TimetableBotClient(discord.Client):
             uid = str(interaction.user.id)
             # In private DMs, keep setup messages persistent so switching apps to ask AI never loses context
             is_ephemeral = interaction.guild is not None
-
-            # Fast-path 1: 10-second classmate share code
-            if share_code and share_code.strip():
-                redeemed = db.redeem_share_code(share_code)
-                if redeemed is None:
-                    await interaction.response.send_message(
-                        "⚠️ 找不到這個分享碼，或該分享碼已過期／已被刪除。",
-                        ephemeral=True,
-                    )
-                    return
-                tpl = (redeemed["payload"] or {}).get("template") or {}
-                _, needs_picker = apply_template_to_user(db, uid, tpl, school_key=redeemed["school_key"] or None)
-                if needs_picker:
-                    await interaction.response.send_message(
-                        f"✅ **成功套用同班分享碼 `{redeemed['code']}`！**\n👇 請點選你自己的選修科目，按確認即完成設定：",
-                        view=ElectivePickerView(db, uid, tpl, cooldowns),
-                        ephemeral=is_ephemeral,
-                    )
-                else:
-                    user = db.get_user(uid)
-                    school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-                    await interaction.response.send_message(
-                        f"✅ **成功套用同班分享碼 `{redeemed['code']}`！** 現在直接敲 `/timetable` 就能查課表啦！",
-                        embed=build_setup_dashboard_embed(user, school),
-                        view=SetupDashboardView(db, uid, cooldowns),
-                        ephemeral=is_ephemeral,
-                    )
-                return
-
-            # Fast-path 2: Track A PDF upload
-            if pdf is not None:
-                wait_s = cooldowns.check_and_touch(uid, "pdf_parse", 12.0)
-                if wait_s > 0:
-                    await interaction.response.send_message(f"⏳ 請 `{wait_s}` 秒後再上傳 PDF。", ephemeral=True)
-                    return
-                if pdf.size > MAX_PDF_BYTES:
-                    await interaction.response.send_message(
-                        "⚠️ PDF 檔案超過 `2 MB` 上限，請只匯出課表那一頁再上傳！",
-                        ephemeral=True,
-                    )
-                    return
-                await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
-                raw_bytes = await pdf.read()
-                parsed = await asyncio.to_thread(parse_timetable_pdf, raw_bytes)
-                if not parsed["ok"]:
-                    await interaction.followup.send(
-                        f"⚠️ **PDF 解析未完整**：\n{parsed['error']}",
-                        view=TimetableMenuView(db, cooldowns, uid),
-                        ephemeral=is_ephemeral,
-                    )
-                    return
-                tpl = parsed["template"]
-                _, needs_picker = apply_template_to_user(db, uid, tpl)
-                warn_txt = ("\n⚠️ " + "\n⚠️ ".join(parsed["warnings"])) if parsed.get("warnings") else ""
-                if needs_picker:
-                    await interaction.followup.send(
-                        f"✅ **PDF 課表解析成功！**（識別出 `{len(tpl['grid'])}` 個循環日、共 `{len(tpl['elective_groups'])}` 組選修）{warn_txt}\n"
-                        "👇 請點選你的個人選修科目：",
-                        view=ElectivePickerView(db, uid, tpl, cooldowns),
-                        ephemeral=is_ephemeral,
-                    )
-                else:
-                    user = db.get_user(uid)
-                    school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-                    await interaction.followup.send(
-                        f"✅ **PDF 課表匯入成功！**（識別出 `{len(tpl['grid'])}` 個循環日）{warn_txt}",
-                        embed=build_setup_dashboard_embed(user, school),
-                        view=SetupDashboardView(db, uid, cooldowns),
-                        ephemeral=is_ephemeral,
-                    )
-                return
-
-            # Fast-path 3a: Track B direct JSON text paste (supports up to 6,000 chars)
-            if json_text and json_text.strip():
-                parsed = parse_ai_json_timetable(json_text)
-                if not parsed["ok"]:
-                    await interaction.response.send_message(
-                        f"⚠️ **JSON 匯入失敗**：{parsed['error']}",
-                        ephemeral=True,
-                    )
-                    return
-                tpl = parsed["template"]
-                _, needs_picker = apply_template_to_user(db, uid, tpl)
-                if needs_picker:
-                    await interaction.response.send_message(
-                        "✅ **JSON 課表匯入成功！** 👇 請點選你的個人選修科目：",
-                        view=ElectivePickerView(db, uid, tpl, cooldowns),
-                        ephemeral=is_ephemeral,
-                    )
-                else:
-                    user = db.get_user(uid)
-                    school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-                    await interaction.response.send_message(
-                        "✅ **JSON 課表匯入成功！**",
-                        embed=build_setup_dashboard_embed(user, school),
-                        view=SetupDashboardView(db, uid, cooldowns),
-                        ephemeral=is_ephemeral,
-                    )
-                return
-
-            # Fast-path 3b: Track B .json file upload
-            if json_file is not None:
-                if json_file.size > MAX_JSON_BYTES:
-                    await interaction.response.send_message("⚠️ JSON 檔案過大（上限 512 KB）。", ephemeral=True)
-                    return
-                await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
-                raw_txt = (await json_file.read()).decode("utf-8", errors="replace")
-                parsed = parse_ai_json_timetable(raw_txt)
-                if not parsed["ok"]:
-                    await interaction.followup.send(f"⚠️ **JSON 匯入失敗**：{parsed['error']}", ephemeral=is_ephemeral)
-                    return
-                tpl = parsed["template"]
-                _, needs_picker = apply_template_to_user(db, uid, tpl)
-                if needs_picker:
-                    await interaction.followup.send(
-                        "✅ **JSON 課表匯入成功！** 👇 請點選你的個人選修科目：",
-                        view=ElectivePickerView(db, uid, tpl, cooldowns),
-                        ephemeral=is_ephemeral,
-                    )
-                else:
-                    user = db.get_user(uid)
-                    school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-                    await interaction.followup.send(
-                        "✅ **JSON 課表匯入成功！**",
-                        embed=build_setup_dashboard_embed(user, school),
-                        view=SetupDashboardView(db, uid, cooldowns),
-                        ephemeral=is_ephemeral,
-                    )
-                return
-
-            # Fast-path 4: School calendar PDF / image upload (exact SHA-256 + capped opt-in AI + weekday cross-check)
-            if calendar_file is not None:
-                wait_s = cooldowns.check_and_touch(uid, "calendar_parse", 15.0)
-                if wait_s > 0:
-                    await interaction.response.send_message(f"⏳ 請 `{wait_s}` 秒後再上傳校曆檔案。", ephemeral=True)
-                    return
-                if calendar_file.size > MAX_CALENDAR_UPLOAD_BYTES:
-                    await interaction.response.send_message(
-                        "⚠️ 校曆檔案超過 `2 MB` 上限，請只上傳單頁校曆或清晰截圖！",
-                        ephemeral=True,
-                    )
-                    return
-                await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
-                raw_bytes = await calendar_file.read()
-                fname = (calendar_file.filename or "").lower()
-                mime = (calendar_file.content_type or "").split(";", 1)[0].strip().lower()
-                if not mime:
-                    if fname.endswith(".pdf"):
-                        mime = "application/pdf"
-                    elif fname.endswith(".png"):
-                        mime = "image/png"
-                    elif fname.endswith((".jpg", ".jpeg")):
-                        mime = "image/jpeg"
-                    elif fname.endswith(".webp"):
-                        mime = "image/webp"
-
-                parsed = await asyncio.to_thread(
-                    parse_calendar_file_with_capped_ai,
-                    db,
-                    uid,
-                    raw_bytes,
-                    mime_type=mime,
-                )
-                if parsed.get("cached_snapshot") is not None:
-                    snap = parsed["cached_snapshot"]
-                    db.adopt_calendar_snapshot(uid, snap["snapshot_id"])
-                    user = db.get_user(uid)
-                    school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-                    await interaction.followup.send(
-                        f"✅ **命中完全相同原檔快取（零 AI 消耗）！** 已直接套用 **{snap['school_name']}** 校曆快照 `{snap['snapshot_id']}`（{snap['academic_year']}）。",
-                        embed=build_setup_dashboard_embed(user, school),
-                        view=SetupDashboardView(db, uid, cooldowns),
-                        ephemeral=is_ephemeral,
-                    )
-                elif parsed.get("ok") and parsed.get("needs_confirmation"):
-                    draft = parsed["draft"]
-                    preview = build_snapshot_preview_text(
-                        draft,
-                        warnings=parsed.get("warnings"),
-                        checked_weekdays=int(parsed.get("checked_weekdays") or 0),
-                        ai_used=True,
-                        ai_provider=str(parsed.get("ai_provider") or ""),
-                    )
-                    await interaction.followup.send(
-                        content=preview,
-                        view=SnapshotPreviewConfirmView(db, cooldowns, uid, draft),
-                        ephemeral=is_ephemeral,
-                    )
-                elif parsed.get("fallback_to_prompt"):
-                    guide_embed = discord.Embed(
-                        title="📋 改用免費自助 Prompt 建立校曆快照",
-                        description=(
-                            f"{parsed['error']}\n\n"
-                            "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt，連同校曆丟給任意免費 AI\n"
-                            "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕 **「📥 貼校曆 JSON」** 匯入！"
-                        ),
-                        color=0xF5A623,
-                    )
-                    await interaction.followup.send(
-                        content=CALENDAR_AI_CONVERSION_PROMPT,
-                        embed=guide_embed,
-                        view=CalendarLibraryView(db, cooldowns, uid, show_prompt_btn=False),
-                        ephemeral=is_ephemeral,
-                    )
-                else:
-                    await interaction.followup.send(
-                        f"⚠️ **校曆處理失敗**：{parsed.get('error', '未知錯誤')}",
-                        view=CalendarLibraryView(db, cooldowns, uid),
-                        ephemeral=is_ephemeral,
-                    )
-                return
-
-            # Default: open dashboard (ephemeral in guilds, persistent in private DMs)
             user = db.get_user(uid)
             school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
             await interaction.response.send_message(
