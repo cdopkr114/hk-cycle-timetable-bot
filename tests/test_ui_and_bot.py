@@ -303,6 +303,8 @@ class TestUIAndBot(unittest.TestCase):
                     and cmd.allowed_contexts.dm_channel
                     and cmd.allowed_contexts.private_channel
                 )
+            setup_param_names = {p.display_name for p in cmds["setup"].parameters}
+            self.assertIn("貼上json", setup_param_names)
 
             # 3. setup_hook registers persistent view once without duplication
             with patch.object(client.tree, "sync", new_callable=AsyncMock), \

@@ -204,7 +204,7 @@ class ElectivePickerView(discord.ui.View):
         template: dict[str, Any],
         cooldowns: CooldownManager | None = None,
     ) -> None:
-        super().__init__(timeout=600)
+        super().__init__(timeout=1800)
         self.db = db
         self.user_id = user_id
         self.template = template
@@ -887,7 +887,7 @@ class CalibrationModal(discord.ui.Modal, title="🌀 颱風 / 黑雨後手動校
 
 class AiTrackBView(discord.ui.View):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
-        super().__init__(timeout=600)
+        super().__init__(timeout=1800)
         self.db = db
         self.cooldowns = cooldowns
         self.user_id = str(user_id)
@@ -1224,7 +1224,7 @@ class _OwnerScopedSubMenu(discord.ui.View):
         cooldowns: CooldownManager | None,
         user_id: str,
     ) -> None:
-        super().__init__(timeout=600)
+        super().__init__(timeout=1800)
         self.db = db
         self.cooldowns = cooldowns or CooldownManager()
         self.user_id = str(user_id)
@@ -1284,7 +1284,8 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
         providers = get_configured_ai_providers()
         desc = (
             "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt（不會夾帶這張說明卡），再連同校曆 PDF／截圖丟給任意免費 AI\n"
-            "2️⃣ 複製 AI 輸出的 JSON，點下方 **「📥 貼校曆 JSON」** 驗證並建檔！"
+            "2️⃣ 複製 AI 輸出的 JSON，點下方 **「📥 貼校曆 JSON」** 驗證並建檔！\n"
+            "💡 若切去問 AI 回來後此臨時訊息在群組內消失，重敲 `/setup` → `📅 校曆設定` → `🏫 校曆庫` → `📥 貼校曆 JSON` 即可貼回（或在機器人私訊 DM 用 `/setup` 就永不消失）。"
         )
         if providers:
             chain_txt = " ＋ ".join("Gemini (優先)" if p == "gemini" else "DeepSeek (PDF 備援)" for p in providers)
@@ -1578,19 +1579,20 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
         has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
 
-        ai_btn = discord.ui.Button(label="🤖 AI 匯入", style=discord.ButtonStyle.primary, row=0)
+        ai_btn = discord.ui.Button(label="📋 AI Prompt", style=discord.ButtonStyle.primary, row=0)
         ai_btn.callback = self._on_ai_json  # type: ignore[method-assign]
         self.add_item(ai_btn)
 
+        paste_btn = discord.ui.Button(label="📥 貼課表 JSON", style=discord.ButtonStyle.success, row=0)
+        paste_btn.callback = self._on_paste_json  # type: ignore[method-assign]
+        self.add_item(paste_btn)
+
         if not has_school and not has_timetable:
-            demo_btn = discord.ui.Button(label="✨ 體驗示例", style=discord.ButtonStyle.success, row=0)
+            demo_btn = discord.ui.Button(label="✨ 體驗示例", style=discord.ButtonStyle.secondary, row=1)
             demo_btn.callback = self._on_demo  # type: ignore[method-assign]
             self.add_item(demo_btn)
-            back_row = 1
-        else:
-            back_row = 0
 
-        back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=back_row)
+        back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._on_back  # type: ignore[method-assign]
         self.add_item(back_btn)
 
@@ -1599,7 +1601,8 @@ class TimetableMenuView(_OwnerScopedSubMenu):
             title="🤖 Track B — 萬能零 AI 成本匯入步驟",
             description=(
                 "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt（不會夾帶這張說明卡），連同課表截圖或 PDF 丟給任意免費 AI\n"
-                "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕貼回匯入（若 JSON 太長，也可存成 `.json` 檔用 `/setup json檔案:<檔案>` 上傳）！"
+                "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕貼回匯入（若 JSON 太長，也可存成 `.json` 檔用 `/setup json檔案:<檔案>` 上傳）！\n"
+                "💡 切 App 問 AI 回來若對話被 Discord 清掉了，直接敲 `/setup 貼上json:<內容>` 或點 `📄 課表匯入 → 📥 貼課表 JSON` 就能貼（在機器人私訊 DM 用 `/setup` 則不會消失）！"
             ),
             color=0x5865F2,
         )
@@ -1609,6 +1612,9 @@ class TimetableMenuView(_OwnerScopedSubMenu):
             embed=embed,
             view=AiTrackBView(self.db, self.cooldowns, self.user_id),
         )
+
+    async def _on_paste_json(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(PasteAiJsonModal(self.db, self.cooldowns, self.user_id))
 
     async def _on_demo(self, interaction: discord.Interaction) -> None:
         apply_demo_profile(self.db, self.user_id)
@@ -1750,7 +1756,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
         await interaction.response.send_message(
             content=f"/setup 同班分享碼:{code}",
             embed=embed,
-            ephemeral=True,
+            ephemeral=(getattr(interaction, "guild", None) is not None),
         )
 
     async def _on_delete(self, interaction: discord.Interaction) -> None:
@@ -1773,7 +1779,7 @@ class SetupDashboardView(discord.ui.View):
         user_id: str,
         cooldowns: CooldownManager | None = None,
     ) -> None:
-        super().__init__(timeout=600)
+        super().__init__(timeout=1800)
         self.db = db
         self.user_id = str(user_id)
         self.cooldowns = cooldowns or CooldownManager()
@@ -1850,13 +1856,13 @@ class SetupDashboardView(discord.ui.View):
             content = (
                 "📄 **課表匯入**：\n"
                 "• **PDF 匯入**：直接輸入 `/setup 課表pdf:<檔案>` 上傳班別課表 PDF\n"
-                "• **截圖／任意排版**：點下方「🤖 AI 匯入」免費轉 JSON，或先點「✨ 體驗示例」試玩："
+                "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**（或先點「✨ 體驗示例」試玩）："
             )
         else:
             content = (
                 "📄 **課表匯入／更新**：\n"
                 "• **PDF 匯入**：直接輸入 `/setup 課表pdf:<檔案>` 上傳班別課表 PDF\n"
-                "• **截圖／任意排版**：點下方「🤖 AI 匯入」用免費 AI 轉 JSON 匯入："
+                "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**："
             )
         await interaction.response.edit_message(
             content=content,

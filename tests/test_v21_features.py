@@ -608,9 +608,11 @@ class TestV21Features(unittest.TestCase):
             v_dash_new = SetupDashboardView(self.db, "u_new", self.cooldowns)
             new_labels = [c.label for c in v_dash_new.children if isinstance(c, discord.ui.Button)]
             self.assertEqual(new_labels, ["📅 校曆設定", "📄 課表匯入", "🔗 輸分享碼"])
+            self.assertEqual(v_dash_new.timeout, 1800)
             v_tt_new = TimetableMenuView(self.db, self.cooldowns, "u_new")
+            self.assertEqual(v_tt_new.timeout, 1800)
             tt_new_labels = [c.label for c in v_tt_new.children if isinstance(c, discord.ui.Button)]
-            self.assertEqual(tt_new_labels, ["🤖 AI 匯入", "✨ 體驗示例", "⬅️ 返回主頁"])
+            self.assertEqual(tt_new_labels, ["📋 AI Prompt", "📥 貼課表 JSON", "✨ 體驗示例", "⬅️ 返回主頁"])
             self.assertNotIn("📄 PDF 方法", tt_new_labels)
             v_more_new = MoreMenuView(self.db, self.cooldowns, "u_new")
             self.assertEqual(
@@ -639,7 +641,7 @@ class TestV21Features(unittest.TestCase):
             v_tt_bound = TimetableMenuView(self.db, self.cooldowns, "u_bound_only")
             self.assertEqual(
                 [c.label for c in v_tt_bound.children if isinstance(c, discord.ui.Button)],
-                ["🤖 AI 匯入", "⬅️ 返回主頁"],
+                ["📋 AI Prompt", "📥 貼課表 JSON", "⬅️ 返回主頁"],
             )
             v_more_bound = MoreMenuView(self.db, self.cooldowns, "u_bound_only")
             self.assertEqual(
@@ -659,6 +661,7 @@ class TestV21Features(unittest.TestCase):
 
             # 3. Timetable user WITHOUT electives (DM push ON vs OFF)
             v_dash = SetupDashboardView(self.db, "u_ui", self.cooldowns)
+            self.assertEqual(v_dash.timeout, 1800)
             self.assertEqual(
                 [c.label for c in v_dash.children if isinstance(c, discord.ui.Button)],
                 ["📅 校曆設定", "📄 更新課表", "⚙️ 個人提醒", "🔗 分享更多"],
@@ -794,8 +797,9 @@ class TestV21Features(unittest.TestCase):
             id = "u_copy"
 
         class _DummyInter:
-            def __init__(self) -> None:
+            def __init__(self, guild: object = None) -> None:
                 self.user = _DummyUser()
+                self.guild = guild
                 self.response = _DummyResp()
 
         async def _run() -> None:
@@ -819,12 +823,13 @@ class TestV21Features(unittest.TestCase):
             self.assertIsInstance(inter_lib.response.kwargs.get("embed"), discord.Embed)
 
             v_more = MoreMenuView(self.db, self.cooldowns, "u_copy")
-            inter_share = _DummyInter()
+            inter_share = _DummyInter(guild=None)
             await v_more._on_create_share(inter_share)
             share_content = str(inter_share.response.kwargs.get("content") or "")
             self.assertTrue(share_content.startswith("/setup 同班分享碼:HK-"))
             self.assertNotIn("\n", share_content)
             self.assertIsInstance(inter_share.response.kwargs.get("embed"), discord.Embed)
+            self.assertFalse(inter_share.response.kwargs.get("ephemeral"))
 
             # Truncated ~4000-char JSON triggers clear Discord 4000-char guidance
             modal = PasteAiJsonModal(self.db, self.cooldowns, "u_copy")
