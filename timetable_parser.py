@@ -321,8 +321,9 @@ def _parse_elective_legend_table(table: list[list[str | None]]) -> dict[str, lis
                 parts = [p.strip() for p in teacher.split("/", 1)]
                 teacher, room = parts[0], parts[1]
             groups.setdefault(current_group, [])
-            if not any(x["subject"] == subj for x in groups[current_group]):
-                groups[current_group].append({"subject": subj, "teacher": teacher, "room": room})
+            cand_opt = {"subject": subj, "teacher": teacher, "room": room}
+            if cand_opt not in groups[current_group]:
+                groups[current_group].append(cand_opt)
 
     return groups
 
@@ -381,7 +382,7 @@ def parse_timetable_tables(
             for g_name, opts in parsed_legend.items():
                 elective_groups.setdefault(g_name, [])
                 for opt in opts:
-                    if not any(x["subject"] == opt["subject"] for x in elective_groups[g_name]):
+                    if opt not in elective_groups[g_name]:
                         elective_groups[g_name].append(opt)
 
     if main_grid_table is None or len(day_col_map) < 3:
@@ -589,27 +590,63 @@ def parse_timetable_pdf(
     return parse_timetable_tables(all_tables, full_text=full_text)
 
 
+def build_elective_option_entries(options_list: list[dict[str, str]]) -> list[dict[str, str]]:
+    """
+    Build unique SelectOption-ready entries for an elective group.
+    When multiple classes of the same subject exist in one block (e.g. two CHEM classes),
+    assigns unique option_id ('CHEM#1', 'CHEM#2') while keeping clean subject metadata.
+    """
+    counts: dict[str, int] = {}
+    for opt in options_list:
+        subj = str(opt.get("subject", "")).strip().upper()
+        if subj:
+            counts[subj] = counts.get(subj, 0) + 1
+
+    entries: list[dict[str, str]] = []
+    for idx, opt in enumerate(options_list):
+        subj = str(opt.get("subject", "")).strip().upper()
+        if not subj:
+            continue
+        teacher = str(opt.get("teacher", "")).strip()
+        room = str(opt.get("room", "")).strip()
+        if counts[subj] == 1:
+            option_id = subj
+            label = subj
+        else:
+            option_id = f"{subj}#{idx + 1}"
+            tag = room or teacher or f"組別{idx + 1}"
+            label = f"{subj} ({tag})"[:100]
+        entries.append(
+            {
+                "option_id": option_id,
+                "label": label,
+                "subject": subj,
+                "teacher": teacher,
+                "room": room,
+            }
+        )
+    return entries
+
+
 def resolve_template_with_electives(
     template: dict[str, Any],
     selected_electives: dict[str, str],
 ) -> dict[str, Any]:
     """
     Resolve a ClassTimetableTemplate + student's chosen electives into a personal
-    cycle_days dictionary. Preserves single-period special room overrides!
+    cycle_days dictionary. Supports multi-class same-subject blocks ('CHEM#2') and
+    preserves single-period special room overrides!
     """
     elective_groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
     norm_group_lookup: dict[str, dict[str, dict[str, str]]] = {}
     for g_name, options in elective_groups.items():
         g_key = _normalize_group_key(g_name)
-        norm_group_lookup[g_key] = {
-            str(opt["subject"]).upper(): {
-                "subject": str(opt["subject"]).upper(),
-                "teacher": str(opt.get("teacher", "")),
-                "room": str(opt.get("room", "")),
-            }
-            for opt in options
-            if opt.get("subject")
-        }
+        g_map: dict[str, dict[str, str]] = {}
+        for entry in build_elective_option_entries(options):
+            g_map[entry["option_id"].upper()] = entry
+            if entry["subject"] not in g_map:
+                g_map[entry["subject"]] = entry
+        norm_group_lookup[g_key] = g_map
 
     norm_selected: dict[str, str] = {
         _normalize_group_key(k): str(v).strip().upper()
@@ -639,13 +676,14 @@ def resolve_template_with_electives(
             }
 
             if norm_subj_key in norm_selected:
-                chosen_subj = norm_selected[norm_subj_key]
-                opt_meta = (norm_group_lookup.get(norm_subj_key) or {}).get(chosen_subj, {})
-                subj = chosen_subj
+                chosen_tok = norm_selected[norm_subj_key]
+                opt_meta = (norm_group_lookup.get(norm_subj_key) or {}).get(chosen_tok, {})
+                subj = opt_meta.get("subject") or chosen_tok.split("#", 1)[0]
                 teacher = opt_meta.get("teacher") or teacher
                 default_room = opt_meta.get("room") or room
-                if chosen_subj in overrides:
-                    room = overrides[chosen_subj]
+                ov_room = overrides.get(chosen_tok) or overrides.get(subj)
+                if ov_room:
+                    room = ov_room
                     note = f"特例課室 {room}"
                     special_notes.append(f"第 {p} 節 **{subj}** 改於 **`{room}`** 上課（非平時課室）")
                 else:
@@ -682,11 +720,13 @@ def resolve_template_with_electives(
             if tip_parts:
                 auto_tips[str(day_key)] = "\n".join(tip_parts)
 
-    chosen_list = [
-        norm_selected[_normalize_group_key(g)]
-        for g in elective_groups.keys()
-        if _normalize_group_key(g) in norm_selected
-    ]
+    chosen_list: list[str] = []
+    for g in elective_groups.keys():
+        g_key = _normalize_group_key(g)
+        if g_key in norm_selected:
+            tok = norm_selected[g_key]
+            meta = (norm_group_lookup.get(g_key) or {}).get(tok, {})
+            chosen_list.append(meta.get("subject") or tok.split("#", 1)[0])
     electives_summary = " / ".join(chosen_list) if chosen_list else str(template.get("electives_summary", ""))
 
     return {
@@ -754,6 +794,8 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
                 period = int(item.get("period", idx + 1))
             except (TypeError, ValueError):
                 return {"ok": False, "error": f"Day {day_num} 存在無效的節次編號 `period`。", "template": {}}
+            if not (1 <= period <= 16):
+                return {"ok": False, "error": f"Day {day_num} 的節次編號 `{period}` 超出合理範圍（需介於 1 到 16）。", "template": {}}
             overrides = item.get("room_override") if isinstance(item.get("room_override"), dict) else {}
             day_items.append(
                 {
@@ -795,7 +837,13 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
     student = data.get("student") if isinstance(data.get("student"), dict) else {}
     class_name = str(data.get("class_name") or student.get("class_name") or "").strip()
     homeroom = str(data.get("homeroom") or student.get("homeroom") or "").strip()
-    cycle_len = int(data.get("cycle_length") or max((int(k) for k in normalized_grid.keys()), default=6))
+    default_cycle_len = max((int(k) for k in normalized_grid.keys()), default=6)
+    try:
+        cycle_len = int(data.get("cycle_length") or default_cycle_len)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": f"`cycle_length` 欄位必須為數字（例如 6 或 7）。", "template": {}}
+    if not (1 <= cycle_len <= 14):
+        return {"ok": False, "error": f"`cycle_length` 超出合理範圍（需介於 1 到 14）。", "template": {}}
 
     template = {
         "class_name": class_name,

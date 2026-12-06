@@ -35,6 +35,7 @@ from schedule_engine import (
 from ssrf_guard import FetchBlockedError, SSRFBlockedError
 from timetable_parser import (
     AI_CONVERSION_PROMPT,
+    build_elective_option_entries,
     parse_ai_json_timetable,
     resolve_template_with_electives,
 )
@@ -55,7 +56,7 @@ def load_example_template() -> dict[str, Any]:
         "subjects": raw.get("subjects") or {},
         "elective_groups": raw.get("elective_groups") or {},
         "grid": raw.get("grid") or raw.get("cycle_days") or {},
-        "day_tips": raw.get("day_tips") or {},
+        "day_tips": {},
         "source_track": "demo",
     }
 
@@ -85,9 +86,9 @@ def apply_demo_profile(db: TimetableDB, user_id: str) -> dict[str, Any]:
     resolved = resolve_template_with_electives(
         demo,
         {
-            g: opts[0]["subject"]
+            g: entries[0]["option_id"]
             for g, opts in (demo.get("elective_groups") or {}).items()
-            if opts
+            if (entries := build_elective_option_entries(opts))
         },
     )
     return db.upsert_user(
@@ -122,12 +123,12 @@ def apply_template_to_user(
 
     if elective_groups:
         default_sel = {
-            g: opts[0]["subject"]
+            g: entries[0]["option_id"]
             for g, opts in elective_groups.items()
-            if opts
+            if (entries := build_elective_option_entries(opts))
         }
         resolved = resolve_template_with_electives(template, default_sel)
-        needs_picker = True
+        needs_picker = bool(default_sel)
     else:
         resolved = resolve_template_with_electives(template, {})
         needs_picker = False
@@ -160,14 +161,14 @@ class _ElectiveGroupSelect(discord.ui.Select):
     def __init__(self, group_name: str, options_list: list[dict[str, str]], parent_view: "ElectivePickerView") -> None:
         self.group_name = group_name
         self.parent_view = parent_view
+        entries = build_elective_option_entries(options_list)[:25]
         select_options: list[discord.SelectOption] = []
-        for idx, opt in enumerate(options_list[:25]):
-            subj = opt["subject"]
-            desc_parts = [p for p in (opt.get("teacher"), opt.get("room")) if p]
+        for idx, entry in enumerate(entries):
+            desc_parts = [p for p in (entry.get("teacher"), entry.get("room")) if p]
             select_options.append(
                 discord.SelectOption(
-                    label=subj,
-                    value=subj,
+                    label=entry["label"],
+                    value=entry["option_id"],
                     description=(" · ".join(desc_parts) if desc_parts else "點擊選擇此科目")[:100],
                     default=(idx == 0),
                 )
@@ -200,8 +201,9 @@ class ElectivePickerView(discord.ui.View):
         self.selected: dict[str, str] = {}
         groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
         for g_name, opts in list(groups.items())[:4]:
-            if opts:
-                self.selected[g_name] = opts[0]["subject"]
+            entries = build_elective_option_entries(opts)
+            if entries:
+                self.selected[g_name] = entries[0]["option_id"]
                 self.add_item(_ElectiveGroupSelect(g_name, opts, self))
 
     @discord.ui.button(label="✅ 確認選修並生成個人課表", style=discord.ButtonStyle.success, row=4)
@@ -226,6 +228,18 @@ class ElectivePickerView(discord.ui.View):
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
             content=f"🎉 **個人選修已綁定完成！** 你的選修組合：`{resolved['electives_summary']}`\n現在隨時敲 `/timetable` 就可以查課表啦！",
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    @discord.ui.button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary, row=4)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作哦。", ephemeral=True)
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=None,
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
@@ -362,7 +376,7 @@ class OfflineCalendarModal(discord.ui.Modal, title="📆 離線循環周設定�
             raw_anchor = self.anchor_info.value.strip()
             import re
 
-            m_full = re.match(r"^(\d{4}-\d{1,2}-\d{1,2})\s*(?:day\s*|d\s*)?(\d{1,2})$", raw_anchor, re.I)
+            m_full = re.match(r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:day\s*|d\s*)?(\d{1,2})$", raw_anchor, re.I)
             m_day_only = re.match(r"^(?:day\s*|d\s*)?(\d{1,2})$", raw_anchor, re.I)
             if m_full:
                 anchor_d = parse_flexible_date(m_full.group(1)).isoformat()
@@ -375,12 +389,17 @@ class OfflineCalendarModal(discord.ui.Modal, title="📆 離線循環周設定�
 
             if not (1 <= anchor_day <= c_len):
                 raise ValueError(f"基準 Day 必須介於 1 到 {c_len} 之間。")
+
+            holidays_list = parse_date_ranges_text(
+                self.custom_holidays.value,
+                default_label="學校假期",
+                strict=True,
+            )
         except ValueError as err:
             await interaction.response.send_message(f"⚠️ 輸入格式有誤：{err}", ephemeral=True)
             return
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對")
-        holidays_list = parse_date_ranges_text(self.custom_holidays.value, default_label="學校假期")
         s_name = self.school_name.value.strip()
         school_key = f"offline-{make_school_key(f'{self.user_id}:{s_name}')}"
 
@@ -536,8 +555,10 @@ class CalibrationModal(discord.ui.Modal, title="🌀 颱風 / 黑雨後手動校
             if not (1 <= d_val <= cycle_len):
                 raise ValueError(f"Day 必須介於 1 到 {cycle_len} 之間。")
             a_date = parse_flexible_date(self.anchor_date.value.strip()).isoformat()
-            susp_ranges = parse_date_ranges_text(self.suspended_dates.value)
+            susp_ranges = parse_date_ranges_text(self.suspended_dates.value, strict=True)
             susp_dates = expand_date_ranges(susp_ranges)
+            if a_date in susp_dates:
+                raise ValueError(f"校準生效日 {a_date} 不能同時列為停課日哦（請將校準生效日設為復課當天）！")
         except ValueError as err:
             await interaction.response.send_message(f"⚠️ 格式有誤：{err}", ephemeral=True)
             return
@@ -591,7 +612,7 @@ class BellPresetView(discord.ui.View):
             discord.SelectOption(label=meta["label"], value=key)
             for key, meta in BELL_PRESETS.items()
         ]
-        sel = discord.ui.Select(placeholder="選擇節數與鐘點時間表預設...", options=options)
+        sel = discord.ui.Select(placeholder="選擇節數與鐘點時間表預設...", options=options, row=0)
         sel.callback = self._on_select  # type: ignore[method-assign]
         self.add_item(sel)
 
@@ -609,27 +630,71 @@ class BellPresetView(discord.ui.View):
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
 
+    @discord.ui.button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary, row=1)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作哦。", ephemeral=True)
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=None,
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
 
 class CalibrationView(discord.ui.View):
-    def __init__(self, db: TimetableDB, user_id: str) -> None:
+    def __init__(
+        self,
+        db: TimetableDB,
+        user_id: str,
+        cooldowns: CooldownManager | None = None,
+        *,
+        from_setup: bool = False,
+    ) -> None:
         super().__init__(timeout=300)
         self.db = db
         self.user_id = user_id
+        self.cooldowns = cooldowns or CooldownManager()
+        self.from_setup = from_setup
+        if from_setup:
+            back_btn = discord.ui.Button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary, row=1)
+            back_btn.callback = self._back_to_setup  # type: ignore[method-assign]
+            self.add_item(back_btn)
 
-    @discord.ui.button(label="🌀 設定今日為 Day X", style=discord.ButtonStyle.primary)
+    async def _back_to_setup(self, interaction: discord.Interaction) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作哦。", ephemeral=True)
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=None,
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    @discord.ui.button(label="🌀 設定今日為 Day X", style=discord.ButtonStyle.primary, row=0)
     async def set_day_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if str(interaction.user.id) != self.user_id:
             await interaction.response.send_message("只有本人可以校準哦。", ephemeral=True)
             return
         await interaction.response.send_modal(CalibrationModal(self.db, self.user_id))
 
-    @discord.ui.button(label="🔄 恢復跟隨官網 .ics / 原始基準", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="🔄 恢復跟隨官網 .ics / 原始基準", style=discord.ButtonStyle.secondary, row=0)
     async def reset_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if str(interaction.user.id) != self.user_id:
             await interaction.response.send_message("只有本人可以重設哦。", ephemeral=True)
             return
         self.db.update_user_calibration(self.user_id, None)
-        await interaction.response.send_message("✅ 已清除手動覆蓋，恢復跟隨學校原校曆！", ephemeral=True)
+        if self.from_setup:
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            await interaction.response.edit_message(
+                content="✅ 已清除手動覆蓋，恢復跟隨學校原校曆！",
+                embed=embed,
+                view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+            )
+        else:
+            await interaction.response.send_message("✅ 已清除手動覆蓋，恢復跟隨學校原校曆！", ephemeral=True)
 
 
 class ConfirmDeleteView(discord.ui.View):
@@ -790,7 +855,7 @@ class SetupDashboardView(discord.ui.View):
         await interaction.response.edit_message(
             content="🌀 **颱風／黑雨／特別停課後手動校準**：可手動指定某日起實際為 Day X，或一鍵恢復跟隨官網。",
             embed=None,
-            view=CalibrationView(self.db, self.user_id),
+            view=CalibrationView(self.db, self.user_id, self.cooldowns, from_setup=True),
         )
 
     @discord.ui.button(label="🗑️ 刪除我的所有資料", style=discord.ButtonStyle.danger, row=3)

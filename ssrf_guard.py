@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
 ssrf_guard.py
-Hardened HTTPS-only fetcher with DNS-level SSRF protection, per-redirect IP
-re-validation, strict timeout/size caps, and Cloudflare/login-wall diagnostics.
+Hardened HTTPS-only fetcher with zero-TOCTOU DNS-pinned connections, per-redirect
+public-IP validation, strict timeout/size caps, and Cloudflare/login-wall diagnostics.
 """
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -88,6 +90,49 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     return not ip_obj.is_global
 
 
+def _resolve_and_verify_public_ips(host: str, port: int = 443) -> list[tuple[int, str]]:
+    """
+    Resolve *host* and verify that every returned A/AAAA record is a global public IP.
+    Returns deduplicated [(socket_family, ip_str), ...].
+    """
+    clean_host = host.strip().lower().rstrip(".").strip("[]")
+    if not clean_host or clean_host in {"localhost", "localhost.localdomain"} or clean_host.endswith((".local", ".internal")):
+        raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖本機或內網主機名稱。")
+
+    try:
+        literal_ip = ipaddress.ip_address(clean_host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if _is_disallowed_ip(literal_ip):
+            raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖私有／保留 IP 位址。")
+        fam = socket.AF_INET6 if isinstance(literal_ip, ipaddress.IPv6Address) else socket.AF_INET
+        return [(fam, str(literal_ip))]
+
+    try:
+        addr_infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as err:
+        raise SSRFBlockedError(f"無法解析網域 `{clean_host}`，請檢查網址是否正確。") from err
+
+    if not addr_infos:
+        raise SSRFBlockedError(f"網域 `{clean_host}` 未回傳任何有效 IP 位址。")
+
+    verified: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for info in addr_infos:
+        fam = info[0]
+        raw_ip = info[4][0].split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(raw_ip)
+        if _is_disallowed_ip(ip_obj):
+            raise SSRFBlockedError("基於防 SSRF 安全防護，目標網域解析到非公開／內網 IP，已拒絕連線。")
+        if raw_ip not in seen:
+            seen.add(raw_ip)
+            verified.append((fam, raw_ip))
+
+    return verified
+
+
 def validate_public_https_url(url: str, *, resolve_dns: bool = True) -> str:
     """
     Validate that *url* is a clean public https:// URL with no embedded credentials,
@@ -116,36 +161,62 @@ def validate_public_https_url(url: str, *, resolve_dns: bool = True) -> str:
         raise SSRFBlockedError("僅允許標準 HTTPS（443）連接埠。")
 
     host = parsed.hostname.strip().lower().rstrip(".")
-    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local") or host.endswith(".internal"):
+    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal")):
         raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖本機或內網主機名稱。")
 
-    try:
-        literal_ip = ipaddress.ip_address(host)
-    except ValueError:
-        literal_ip = None
-
-    if literal_ip is not None:
-        if _is_disallowed_ip(literal_ip):
-            raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖私有／保留 IP 位址。")
-        return cleaned
-
     if resolve_dns:
+        _resolve_and_verify_public_ips(host, 443)
+    else:
         try:
-            addr_infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        except socket.gaierror as err:
-            raise SSRFBlockedError(f"無法解析網域 `{host}`，請檢查網址是否正確。") from err
-
-        if not addr_infos:
-            raise SSRFBlockedError(f"網域 `{host}` 未回傳任何有效 IP 位址。")
-
-        for info in addr_infos:
-            raw_ip = info[4][0]
-            raw_ip = raw_ip.split("%", 1)[0]
-            ip_obj = ipaddress.ip_address(raw_ip)
-            if _is_disallowed_ip(ip_obj):
-                raise SSRFBlockedError("基於防 SSRF 安全防護，目標網域解析到非公開／內網 IP，已拒絕連線。")
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None and _is_disallowed_ip(literal_ip):
+            raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖私有／保留 IP 位址。")
 
     return cleaned
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """
+    HTTPSConnection that resolves DNS once, validates every IP against SSRF rules,
+    and connects directly to the verified IP while preserving SNI and cert hostname checks.
+    Eliminates DNS-rebinding TOCTOU between URL validation and socket connect.
+    """
+
+    def connect(self) -> None:
+        port = self.port or 443
+        if port != 443:
+            raise SSRFBlockedError("僅允許標準 HTTPS（443）連接埠。")
+        verified_ips = _resolve_and_verify_public_ips(self.host, port)
+
+        last_err: OSError | None = None
+        raw_sock: socket.socket | None = None
+        for fam, ip_str in verified_ips:
+            s = socket.socket(fam, socket.SOCK_STREAM)
+            s.settimeout(self.timeout)
+            try:
+                target_addr = (ip_str, port, 0, 0) if fam == socket.AF_INET6 else (ip_str, port)
+                s.connect(target_addr)
+                raw_sock = s
+                break
+            except OSError as err:
+                last_err = err
+                s.close()
+
+        if raw_sock is None:
+            raise last_err or OSError(f"無法連線至 {self.host}:{port}")
+
+        sni_hostname = self.host.strip("[]")
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=sni_hostname)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context: ssl.SSLContext | None = None) -> None:
+        super().__init__(context=context or ssl.create_default_context())
+
+    def https_open(self, req: urllib.request.Request):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -192,11 +263,14 @@ def safe_fetch_text(
     max_bytes: int = MAX_HTML_BYTES,
 ) -> SafeFetchResult:
     """
-    Fetch a public HTTPS resource with full SSRF validation, bounded streaming read,
-    and friendly Cloudflare/intranet diagnostics.
+    Fetch a public HTTPS resource with zero-TOCTOU DNS-pinned SSRF protection,
+    bounded streaming read, and friendly Cloudflare/intranet diagnostics.
     """
     validated_url = validate_public_https_url(url, resolve_dns=True)
-    opener = urllib.request.build_opener(_SafeRedirectHandler(max_redirects=MAX_REDIRECTS))
+    opener = urllib.request.build_opener(
+        _PinnedHTTPSHandler(),
+        _SafeRedirectHandler(max_redirects=MAX_REDIRECTS),
+    )
     req = urllib.request.Request(
         validated_url,
         headers={
@@ -209,7 +283,7 @@ def safe_fetch_text(
     try:
         with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl()
-            validate_public_https_url(final_url, resolve_dns=True)
+            validate_public_https_url(final_url, resolve_dns=False)
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -266,6 +340,8 @@ def safe_fetch_text(
             ) from err
         raise FetchBlockedError("http_error", f"抓取失敗（HTTP {err.code}）：{err.reason}") from err
     except urllib.error.URLError as err:
+        if isinstance(err.reason, SSRFBlockedError):
+            raise err.reason from err
         raise FetchBlockedError("network_error", f"無法連線至目標網站：{err.reason}") from err
     except TimeoutError as err:
         raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。") from err

@@ -89,6 +89,14 @@ class TestDBAndShare(unittest.TestCase):
         self.assertGreater(rem, 0.0)
         self.assertEqual(cd.check_and_touch("u2", "pdf", 10.0), 0.0)
 
+    def test_upsert_user_missing_or_blank_school_key_avoids_fk_error(self) -> None:
+        rec_missing = self.db.upsert_user("4001", school_key="nonexistent-school", class_name="4A")
+        self.assertIsNone(rec_missing["school_key"])
+        self.assertEqual(rec_missing["class_name"], "4A")
+
+        rec_blank = self.db.upsert_user("4002", school_key="   ", class_name="4B")
+        self.assertIsNone(rec_blank["school_key"])
+
 
 if __name__ == "__main__":
     unittest.main()

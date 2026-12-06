@@ -111,23 +111,30 @@ def _unescape_ics_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _parse_ics_date_value(key_part: str, val_part: str) -> tuple[date | None, bool]:
+def _parse_ics_date_value(key_part: str, val_part: str) -> tuple[date | None, bool, bool]:
+    """
+    Parse an iCalendar DTSTART/DTEND value.
+    Returns (local_date, is_all_day, is_local_midnight).
+    """
     val = val_part.strip()
     is_all_day = "VALUE=DATE" in key_part.upper() or bool(re.fullmatch(r"\d{8}", val))
     if is_all_day:
         m = re.match(r"(\d{4})(\d{2})(\d{2})", val)
         if not m:
-            return None, True
-        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))), True
+            return None, True, True
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))), True, True
 
     m_dt = re.match(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)", val)
     if not m_dt:
-        return None, False
+        return None, False, False
     y, mo, d, hh, mm, ss, zflag = m_dt.groups()
     if zflag == "Z":
         dt_utc = datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss), tzinfo=timezone.utc)
-        return dt_utc.astimezone(get_tz()).date(), False
-    return date(int(y), int(mo), int(d)), False
+        dt_local = dt_utc.astimezone(get_tz())
+        is_mid = dt_local.hour == 0 and dt_local.minute == 0 and dt_local.second == 0
+        return dt_local.date(), False, is_mid
+    is_mid = int(hh) == 0 and int(mm) == 0 and int(ss) == 0
+    return date(int(y), int(mo), int(d)), False, is_mid
 
 
 def parse_ics_events(raw_ics: str, min_date_iso: str = "2025-09-01") -> list[dict[str, str]]:
@@ -159,14 +166,14 @@ def parse_ics_events(raw_ics: str, min_date_iso: str = "2025-09-01") -> list[dic
         if status == "CANCELLED" or not summary or not dtstart_raw:
             continue
 
-        start_d, start_all_day = _parse_ics_date_value(*dtstart_raw)
+        start_d, start_all_day, _ = _parse_ics_date_value(*dtstart_raw)
         if not start_d:
             continue
 
         if dtend_raw:
-            end_d, end_all_day = _parse_ics_date_value(*dtend_raw)
+            end_d, end_all_day, end_is_midnight = _parse_ics_date_value(*dtend_raw)
             if end_d:
-                if start_all_day and end_all_day and end_d > start_d:
+                if ((start_all_day and end_all_day) or end_is_midnight) and end_d > start_d:
                     end_d = end_d - timedelta(days=1)
                 elif end_d < start_d:
                     end_d = start_d
@@ -541,19 +548,25 @@ def sync_school_calendar(db: TimetableDB, school_key: str, *, force: bool = Fals
 
 
 def parse_flexible_date(raw: str) -> date:
-    """Parse YYYY-MM-DD or unpadded YYYY-M-D strings safely."""
+    """Parse YYYY-MM-DD, YYYY/MM/DD, or unpadded YYYY-M-D strings safely."""
     s = (raw or "").strip()
-    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    m = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
     if not m:
-        raise ValueError(f"日期格式無效：{raw!r}（請使用 YYYY-MM-DD）")
+        raise ValueError(f"日期格式無效：{raw!r}（請使用 YYYY-MM-DD，例如 2026-09-02）")
     return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
-def parse_date_ranges_text(raw_text: str, default_label: str = "學校假期") -> list[dict[str, str]]:
+def parse_date_ranges_text(
+    raw_text: str,
+    default_label: str = "學校假期",
+    *,
+    strict: bool = False,
+) -> list[dict[str, str]]:
     """
     Parse user-entered date or range strings, e.g.:
       '2026-12-21..2027-01-01 聖誕假期, 2027-2-2 學校旅行日'
     into [{'start': 'YYYY-MM-DD', 'end': 'YYYY-MM-DD', 'label': '...'}].
+    When *strict* is True, raises ValueError on any unparseable non-empty token.
     """
     text = (raw_text or "").strip()
     if not text:
@@ -562,7 +575,7 @@ def parse_date_ranges_text(raw_text: str, default_label: str = "學校假期") -
     tokens = [t.strip() for t in re.split(r"[,;\n]+", text) if t.strip()]
     for tok in tokens:
         m = re.match(
-            r"^(\d{4}-\d{1,2}-\d{1,2})\s*(?:\.\.|~|至|to|-)\s*(\d{4}-\d{1,2}-\d{1,2})(?:\s+(.*))?$",
+            r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:\.\.|~|至|to|-)\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:\s+(.*))?$",
             tok,
             re.I,
         )
@@ -574,11 +587,14 @@ def parse_date_ranges_text(raw_text: str, default_label: str = "學校假期") -
             lbl = (m.group(3) or default_label).strip()
             items.append({"start": d1.isoformat(), "end": d2.isoformat(), "label": lbl})
             continue
-        m_single = re.match(r"^(\d{4}-\d{1,2}-\d{1,2})(?:\s+(.*))?$", tok)
+        m_single = re.match(r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:\s+(.*))?$", tok)
         if m_single:
             d1 = parse_flexible_date(m_single.group(1))
             lbl = (m_single.group(2) or default_label).strip()
             items.append({"start": d1.isoformat(), "end": d1.isoformat(), "label": lbl})
+            continue
+        if strict:
+            raise ValueError(f"未能識別日期格式：{tok!r}（請填完整年份 YYYY-MM-DD，區間用 .. 連接）")
     return items
 
 
@@ -725,15 +741,29 @@ def compute_offline_cycle_day(
     if abs((target_date - anchor_d).days) > 420:
         return None, events, tags
 
+    # If anchor_d itself falls on a weekend/holiday/non-school day, align anchor_day_int
+    # to the very first valid school day on or after anchor_d so Monday doesn't skip ahead +1.
+    effective_anchor = anchor_d
+    if not _is_school_day(effective_anchor):
+        found_effective = False
+        for off in range(1, 61):
+            cand = anchor_d + timedelta(days=off)
+            if _is_school_day(cand):
+                effective_anchor = cand
+                found_effective = True
+                break
+        if not found_effective:
+            return None, events, tags
+
     steps = 0
-    if target_date > anchor_d:
-        cur = anchor_d + timedelta(days=1)
+    if target_date > effective_anchor:
+        cur = effective_anchor + timedelta(days=1)
         while cur <= target_date:
             if _is_school_day(cur):
                 steps += 1
             cur += timedelta(days=1)
-    elif target_date < anchor_d:
-        cur = anchor_d - timedelta(days=1)
+    elif target_date < effective_anchor:
+        cur = effective_anchor - timedelta(days=1)
         while cur >= target_date:
             if _is_school_day(cur):
                 steps -= 1
@@ -1049,7 +1079,7 @@ def _build_payload_with_cal(
             }
 
         target: date | None = None
-        m_iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", custom_q)
+        m_iso = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", custom_q)
         if m_iso:
             try:
                 target = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))

@@ -2,6 +2,7 @@ import io
 import unittest
 
 from timetable_parser import (
+    build_elective_option_entries,
     parse_ai_json_timetable,
     parse_period_and_time,
     parse_timetable_pdf,
@@ -161,6 +162,47 @@ class TestTimetableParser(unittest.TestCase):
         self.assertTrue(ai_variant["ok"])
         self.assertIn("1", ai_variant["template"]["grid"])
         self.assertIn("2", ai_variant["template"]["grid"])
+
+    def test_multi_class_same_subject_electives_disambiguated_and_resolved(self) -> None:
+        main_table = [
+            ["Period", "Day 1", "Day 2", "Day 3"],
+            ["1\n08:30-09:15", "Elective 1\nCHEM: R302", "Elective 1", "CHIN T01 R301"],
+            ["2\n09:30-10:15", "ENG T02 R301", "MATH T03 R301", "CS T04 R301"],
+        ]
+        legend_table = [
+            ["Group", "Subject", "Teacher", "Room"],
+            ["Elective 1", "CHEM", "T05", "C.LAB1"],
+            ["Elective 1", "CHEM", "T12", "C.LAB2"],
+            ["Elective 1", "PHY", "T08", "P.LAB"],
+        ]
+        parsed = parse_timetable_tables([main_table, legend_table], full_text="Class: 4A\nHomeroom: R301")
+        self.assertTrue(parsed["ok"])
+        tpl = parsed["template"]
+        entries = build_elective_option_entries(tpl["elective_groups"]["Elective 1"])
+        self.assertEqual([e["option_id"] for e in entries], ["CHEM#1", "CHEM#2", "PHY"])
+
+        res1 = resolve_template_with_electives(tpl, {"Elective 1": "CHEM#1"})
+        self.assertEqual(res1["electives_summary"], "CHEM")
+        self.assertEqual(res1["cycle_days"]["1"][0]["teacher"], "T05")
+        self.assertEqual(res1["cycle_days"]["1"][0]["room"], "R302")
+        self.assertEqual(res1["cycle_days"]["2"][0]["room"], "C.LAB1")
+
+        res2 = resolve_template_with_electives(tpl, {"Elective 1": "CHEM#2"})
+        self.assertEqual(res2["electives_summary"], "CHEM")
+        self.assertEqual(res2["cycle_days"]["1"][0]["teacher"], "T12")
+        self.assertEqual(res2["cycle_days"]["1"][0]["room"], "R302")
+        self.assertEqual(res2["cycle_days"]["2"][0]["room"], "C.LAB2")
+
+    def test_ai_json_rejects_out_of_bounds_period_and_non_numeric_cycle_length(self) -> None:
+        bad_period = parse_ai_json_timetable('{"grid": {"1": [{"period": 830, "subject": "ENG"}]}}')
+        self.assertFalse(bad_period["ok"])
+        self.assertIn("1 到 16", bad_period["error"])
+
+        bad_cycle = parse_ai_json_timetable(
+            '{"cycle_length": "six", "grid": {"1": [{"period": 1, "subject": "ENG"}]}}'
+        )
+        self.assertFalse(bad_cycle["ok"])
+        self.assertIn("cycle_length", bad_cycle["error"])
 
 
 if __name__ == "__main__":

@@ -201,12 +201,53 @@ class TestCalendarAndCalibration(unittest.TestCase):
 
     def test_flexible_non_padded_dates_and_range_expansion(self) -> None:
         self.assertEqual(parse_flexible_date("2026-9-2"), date(2026, 9, 2))
-        ranges = parse_date_ranges_text("2026-9-2..2026-9-4 Typhoon, 2026-9-5 Holiday")
+        self.assertEqual(parse_flexible_date("2026/9/2"), date(2026, 9, 2))
+        ranges = parse_date_ranges_text("2026-9-2..2026-9-4 Typhoon, 2026/9/5 Holiday", strict=True)
         self.assertEqual(len(ranges), 2)
         self.assertEqual(
             expand_date_ranges(ranges),
             ["2026-09-02", "2026-09-03", "2026-09-04", "2026-09-05"],
         )
+        with self.assertRaises(ValueError):
+            parse_date_ranges_text("09-02 MissingYear", strict=True)
+
+    def test_weekend_anchor_advances_to_monday_without_skipping_day(self) -> None:
+        # 2026-12-06 is Sunday: setting Sunday = Day 1 should make Monday 2026-12-07 = Day 1 (not Day 2!)
+        offline_cfg = {
+            "cycle_length": 6,
+            "anchor_date": "2026-12-06",
+            "anchor_day": 1,
+            "use_hk_holidays": True,
+            "school_weekdays": [0, 1, 2, 3, 4],
+            "holidays": [],
+            "exams": [],
+            "compressed": [],
+        }
+        d_sun, _, _ = compute_offline_cycle_day(date(2026, 12, 6), offline_cfg)
+        self.assertIsNone(d_sun)
+        d_mon, _, _ = compute_offline_cycle_day(date(2026, 12, 7), offline_cfg)
+        self.assertEqual(d_mon, 1)
+        d_tue, _, _ = compute_offline_cycle_day(date(2026, 12, 8), offline_cfg)
+        self.assertEqual(d_tue, 2)
+        d_prev_fri, _, _ = compute_offline_cycle_day(date(2026, 12, 4), offline_cfg)
+        self.assertEqual(d_prev_fri, 6)
+
+    def test_utc_midnight_dtend_treated_as_exclusive_single_day_hkt(self) -> None:
+        # 2026-12-06T16:00:00Z == 2026-12-07 00:00:00 HKT
+        # 2026-12-07T16:00:00Z == 2026-12-08 00:00:00 HKT (exclusive midnight boundary!)
+        ics_midnight = (
+            "BEGIN:VCALENDAR\r\n"
+            "BEGIN:VEVENT\r\n"
+            "DTSTART:20261206T160000Z\r\n"
+            "DTEND:20261207T160000Z\r\n"
+            "SUMMARY:Staff Development Day\r\n"
+            "END:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        evs = parse_ics_events(ics_midnight)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["start"], "2026-12-07")
+        self.assertEqual(evs[0]["end"], "2026-12-07")
 
     def test_discover_school_ics_preserves_events_feed_even_when_scanned_first_with_sports_day(self) -> None:
         html_page = (

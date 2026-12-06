@@ -4,7 +4,9 @@ from unittest.mock import patch
 
 from ssrf_guard import (
     SSRFBlockedError,
+    _PinnedHTTPSConnection,
     detect_blocked_page,
+    safe_fetch_text,
     validate_public_https_url,
 )
 
@@ -74,6 +76,27 @@ class TestSSRFGuard(unittest.TestCase):
         self.assertIsNone(
             detect_blocked_page("<html><iframe src='https://calendar.google.com/calendar/embed?src=abc'></iframe></html>", status=200)
         )
+
+    def test_dns_rebinding_toctou_blocked_on_pinned_connect(self) -> None:
+        public_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        rebind_loopback = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+        with patch("ssrf_guard.socket.getaddrinfo", side_effect=[public_info, rebind_loopback]), \
+             patch("ssrf_guard.socket.socket") as mock_sock_cls:
+            with self.assertRaises(SSRFBlockedError):
+                safe_fetch_text("https://rebind.example.edu.hk/calendar.ics")
+            mock_sock_cls.assert_not_called()
+
+    def test_pinned_https_connection_connects_verified_ip_with_sni_hostname(self) -> None:
+        public_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with patch("ssrf_guard.socket.getaddrinfo", return_value=public_info), \
+             patch("ssrf_guard.socket.socket") as mock_sock_cls:
+            fake_raw_sock = mock_sock_cls.return_value
+            conn = _PinnedHTTPSConnection("www.example.edu.hk", 443, timeout=5)
+            with patch.object(conn._context, "wrap_socket", return_value="wrapped_tls_sock") as mock_wrap:
+                conn.connect()
+                fake_raw_sock.connect.assert_called_once_with(("93.184.216.34", 443))
+                mock_wrap.assert_called_once_with(fake_raw_sock, server_hostname="www.example.edu.hk")
+                self.assertEqual(conn.sock, "wrapped_tls_sock")
 
 
 if __name__ == "__main__":

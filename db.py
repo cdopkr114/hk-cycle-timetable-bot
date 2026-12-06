@@ -352,6 +352,10 @@ class TimetableDB:
         uid = str(discord_user_id)
         now = _utc_now_iso()
         with self._lock:
+            if school_key is not None:
+                school_key = school_key.strip() or None
+                if school_key is not None and self.get_school(school_key) is None:
+                    school_key = None
             existing = self.get_user(uid)
             if existing is None:
                 self._conn.execute(
