@@ -21,6 +21,8 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
+from ai_calendar_client import MAX_CALENDAR_UPLOAD_BYTES, parse_calendar_file_with_capped_ai
+from calendar_parser import CALENDAR_AI_CONVERSION_PROMPT
 from db import CooldownManager, TimetableDB
 from schedule_engine import (
     build_user_schedule_payload,
@@ -34,12 +36,15 @@ from timetable_parser import (
 )
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup import (
+    CalendarLibraryView,
     CalibrationModal,
     CalibrationView,
     ElectivePickerView,
     SetupDashboardView,
+    SnapshotPreviewConfirmView,
     apply_demo_profile,
     apply_template_to_user,
+    build_snapshot_preview_text,
 )
 
 MAX_JSON_BYTES = 512 * 1024  # 512 KB
@@ -219,6 +224,7 @@ class TimetableBotClient(discord.Client):
         self._views_registered = False
         self._last_backup_ts = 0.0
         self._bg_task: asyncio.Task[Any] | None = None
+        self._dm_task: asyncio.Task[Any] | None = None
         self._register_commands()
 
     def _is_channel_allowed(self, interaction: discord.Interaction) -> bool:
@@ -299,21 +305,28 @@ class TimetableBotClient(discord.Client):
 
         @self.tree.command(
             name="setup",
-            description="20 秒手機設定精靈：綁定校曆（官網/離線）、上傳課表 PDF、AI 轉 JSON 或輸入分享碼",
+            description="20 秒手機設定精靈：綁定校曆（官網/離線/單雙周/校曆庫）、上傳課表 PDF、AI 轉 JSON 或輸入分享碼",
         )
         @app_commands.allowed_installs(guilds=True, users=True)
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-        @app_commands.rename(pdf="課表pdf", json_file="json檔案", share_code="同班分享碼")
+        @app_commands.rename(
+            pdf="課表pdf",
+            json_file="json檔案",
+            share_code="同班分享碼",
+            calendar_file="校曆檔",
+        )
         @app_commands.describe(
             pdf="可選：直接上傳學校班別課表 PDF（上限 2 MB，零 AI 費用自動識別選修）",
             json_file="可選：上傳由免費 AI 轉好的課表 .json 檔案（上限 512 KB）",
             share_code="可選：貼上同班同學的分享碼（例如 HK-7F3K9A），10 秒套用！",
+            calendar_file="可選：上傳全學年校曆 PDF 或截圖（上限 2 MB，精確去重＋星期交叉校驗）",
         )
         async def slash_setup(
             interaction: discord.Interaction,
             pdf: discord.Attachment | None = None,
             json_file: discord.Attachment | None = None,
             share_code: str | None = None,
+            calendar_file: discord.Attachment | None = None,
         ) -> None:
             if not self._is_channel_allowed(interaction):
                 await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
@@ -418,6 +431,78 @@ class TimetableBotClient(discord.Client):
                         "✅ **JSON 課表匯入成功！**",
                         embed=build_setup_dashboard_embed(user, school),
                         view=SetupDashboardView(db, uid, cooldowns),
+                        ephemeral=True,
+                    )
+                return
+
+            # Fast-path 4: School calendar PDF / image upload (exact SHA-256 + capped opt-in AI + weekday cross-check)
+            if calendar_file is not None:
+                wait_s = cooldowns.check_and_touch(uid, "calendar_parse", 15.0)
+                if wait_s > 0:
+                    await interaction.response.send_message(f"⏳ 請 `{wait_s}` 秒後再上傳校曆檔案。", ephemeral=True)
+                    return
+                if calendar_file.size > MAX_CALENDAR_UPLOAD_BYTES:
+                    await interaction.response.send_message(
+                        "⚠️ 校曆檔案超過 `2 MB` 上限，請只上傳單頁校曆或清晰截圖！",
+                        ephemeral=True,
+                    )
+                    return
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                raw_bytes = await calendar_file.read()
+                fname = (calendar_file.filename or "").lower()
+                mime = (calendar_file.content_type or "").split(";", 1)[0].strip().lower()
+                if not mime:
+                    if fname.endswith(".pdf"):
+                        mime = "application/pdf"
+                    elif fname.endswith(".png"):
+                        mime = "image/png"
+                    elif fname.endswith((".jpg", ".jpeg")):
+                        mime = "image/jpeg"
+                    elif fname.endswith(".webp"):
+                        mime = "image/webp"
+
+                parsed = await asyncio.to_thread(
+                    parse_calendar_file_with_capped_ai,
+                    db,
+                    uid,
+                    raw_bytes,
+                    mime_type=mime,
+                )
+                if parsed.get("cached_snapshot") is not None:
+                    snap = parsed["cached_snapshot"]
+                    db.adopt_calendar_snapshot(uid, snap["snapshot_id"])
+                    user = db.get_user(uid)
+                    school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+                    await interaction.followup.send(
+                        f"✅ **命中完全相同原檔快取（零 AI 消耗）！** 已直接套用 **{snap['school_name']}** 校曆快照 `{snap['snapshot_id']}`（{snap['academic_year']}）。",
+                        embed=build_setup_dashboard_embed(user, school),
+                        view=SetupDashboardView(db, uid, cooldowns),
+                        ephemeral=True,
+                    )
+                elif parsed.get("ok") and parsed.get("needs_confirmation"):
+                    draft = parsed["draft"]
+                    preview = build_snapshot_preview_text(
+                        draft,
+                        warnings=parsed.get("warnings"),
+                        checked_weekdays=int(parsed.get("checked_weekdays") or 0),
+                        ai_used=True,
+                    )
+                    await interaction.followup.send(
+                        content=preview,
+                        view=SnapshotPreviewConfirmView(db, cooldowns, uid, draft),
+                        ephemeral=True,
+                    )
+                elif parsed.get("fallback_to_prompt"):
+                    await interaction.followup.send(
+                        f"{parsed['error']}\n\n📋 **請複製以下 Prompt 連同校曆丟給免費 AI，再點下方綠色按鈕貼回 JSON：**\n"
+                        f"```text\n{CALENDAR_AI_CONVERSION_PROMPT}\n```",
+                        view=CalendarLibraryView(db, cooldowns, uid),
+                        ephemeral=True,
+                    )
+                else:
+                    await interaction.followup.send(
+                        f"⚠️ **校曆處理失敗**：{parsed.get('error', '未知錯誤')}",
+                        view=CalendarLibraryView(db, cooldowns, uid),
                         ephemeral=True,
                     )
                 return
@@ -541,6 +626,64 @@ class TimetableBotClient(discord.Client):
                 print(f"⚠️ Background sync/backup warning: {type(err).__name__}: {err}", file=sys.stderr)
             await asyncio.sleep(6 * 3600)
 
+    async def dispatch_due_dm_pushes(self, now_dt: datetime | None = None) -> dict[str, int]:
+        """Deliver nightly next-school-day timetable cards to users whose HKT push time is due."""
+        current = now_dt or get_local_now()
+        local_date_iso = current.date().isoformat()
+        current_hm = current.strftime("%H:%M")
+        due_users = await asyncio.to_thread(self.db.list_due_dm_push_users, local_date_iso, current_hm)
+
+        stats = {"sent": 0, "skipped": 0, "forbidden_disabled": 0, "errors": 0}
+        for u in due_users:
+            if self.is_closed():
+                break
+            uid = u["discord_user_id"]
+            if not u.get("cycle_days"):
+                await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
+                stats["skipped"] += 1
+                continue
+
+            payload, runtime_cfg = await asyncio.to_thread(
+                build_user_schedule_payload,
+                self.db,
+                uid,
+                mode="next_school",
+                now_dt=current,
+            )
+            if payload.get("kind") != "single" or payload.get("not_found"):
+                await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
+                stats["skipped"] += 1
+                continue
+
+            try:
+                uid_int = int(uid)
+                discord_user = self.get_user(uid_int)
+                if discord_user is None:
+                    discord_user = await self.fetch_user(uid_int)
+                embed = build_timetable_embed(payload, runtime_cfg)
+                await discord_user.send(
+                    content="🌙 **每晚課表小提醒：下一個上課天的課表來啦！**",
+                    embed=embed,
+                )
+                await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
+                stats["sent"] += 1
+            except discord.Forbidden:
+                await asyncio.to_thread(self.db.update_user_dm_push, uid, enabled=False)
+                stats["forbidden_disabled"] += 1
+            except Exception as err:
+                print(f"⚠️ Nightly DM push warning: {type(err).__name__}", file=sys.stderr)
+                stats["errors"] += 1
+        return stats
+
+    async def nightly_dm_push_loop(self) -> None:
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                await self.dispatch_due_dm_pushes()
+            except Exception as err:
+                print(f"⚠️ Nightly DM scheduler warning: {type(err).__name__}: {err}", file=sys.stderr)
+            await asyncio.sleep(60)
+
     async def setup_hook(self) -> None:
         if not self._views_registered:
             self.add_view(PersistentTimetableView(db=self.db, cooldowns=self.cooldowns))
@@ -555,6 +698,8 @@ class TimetableBotClient(discord.Client):
             self._synced = True
         if self._bg_task is None or self._bg_task.done():
             self._bg_task = asyncio.create_task(self.periodic_ics_refresh_loop())
+        if self._dm_task is None or self._dm_task.done():
+            self._dm_task = asyncio.create_task(self.nightly_dm_push_loop())
 
     async def on_ready(self) -> None:
         print(f"✅ HK Cycle Timetable Bot online as {self.user}")
@@ -562,6 +707,8 @@ class TimetableBotClient(discord.Client):
     async def close(self) -> None:
         if self._bg_task is not None and not self._bg_task.done():
             self._bg_task.cancel()
+        if self._dm_task is not None and not self._dm_task.done():
+            self._dm_task.cancel()
         await super().close()
 
 

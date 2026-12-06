@@ -570,6 +570,29 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
     }
 
 
+def normalize_week_parity(raw: str) -> str:
+    """Normalize odd/even week labels such as 'A', 'Week A', '單周', 'Even' into 'A' or 'B'."""
+    tok = re.sub(r"[\s_\-]+", "", (raw or "").strip().upper())
+    tok = re.sub(r"^(?:WEEK|WK|周|週)", "", tok)
+    if tok in {"A", "1", "ODD", "單", "單周", "單週", "单", "单周"}:
+        return "A"
+    if tok in {"B", "2", "EVEN", "雙", "雙周", "雙週", "双", "双周"}:
+        return "B"
+    raise ValueError(f"無法識別單雙周標記：{raw!r}（請填 Week A / Week B 或 單周 / 雙周）")
+
+
+def format_cycle_slot_label(cycle_day: int | None, calendar_mode: str = "offline") -> str:
+    """Render 'Day N' for cycle mode or 'Week A（週一）' for fixed odd/even week mode."""
+    if not cycle_day:
+        return ""
+    if calendar_mode == "odd_even" and 1 <= int(cycle_day) <= 10:
+        idx = int(cycle_day) - 1
+        week_ch = "A" if idx < 5 else "B"
+        wd_zh = WEEKDAY_ZH[idx % 5]
+        return f"Week {week_ch}（{wd_zh}）"
+    return f"Day {int(cycle_day)}"
+
+
 def sync_school_calendar(db: TimetableDB, school_key: str, *, force: bool = False) -> dict[str, Any]:
     """Sync a school's public .ics feeds into SQLite cache (respecting TTL, graceful fallback)."""
     school = db.get_school(school_key)
@@ -597,10 +620,35 @@ def sync_school_calendar(db: TimetableDB, school_key: str, *, force: bool = Fals
             "last_error": "",
         }
 
-    ttl = int(school.get("cache_ttl_seconds") or 21600)
-    now_ts = time.time()
+    if school["calendar_mode"] == "odd_even":
+        return {
+            "synced_at_ts": school["synced_at_ts"],
+            "synced_at_local": "固定單雙周推算引擎（Week A / B）",
+            "cycle_days_count": 0,
+            "event_ranges_count": 0,
+            "cycle_days": {},
+            "event_ranges": [],
+            "live_ok": True,
+            "last_error": "",
+        }
+
     cached_days = school.get("cache_cycle_days") or {}
     cached_events = school.get("cache_events") or []
+
+    if school["calendar_mode"] == "snapshot":
+        return {
+            "synced_at_ts": school["synced_at_ts"],
+            "synced_at_local": school.get("synced_at_local") or "校曆版本快照",
+            "cycle_days_count": len(cached_days),
+            "event_ranges_count": len(cached_events),
+            "cycle_days": cached_days,
+            "event_ranges": cached_events,
+            "live_ok": True,
+            "last_error": "",
+        }
+
+    ttl = int(school.get("cache_ttl_seconds") or 21600)
+    now_ts = time.time()
 
     if (
         not force
@@ -773,22 +821,18 @@ def _build_date_lookup(ranges: list[dict[str, str]]) -> dict[str, list[str]]:
     return out
 
 
-def compute_offline_cycle_day(
+def _prepare_calendar_context(
     target_date: date,
     offline_cfg: dict[str, Any],
     calibration: dict[str, Any] | None = None,
     *,
     ics_events: list[dict[str, Any]] | None = None,
-) -> tuple[int | None, list[str], set[str]]:
+) -> tuple[Any, list[str], set[str]]:
     """
-    Deterministically compute (cycle_day, events, tags) for *target_date* using an
-    anchor date/day, weekends, optional HK public holidays, custom holidays/exams/compressed
-    dates, and optional Typhoon/Black Rainstorm calibration.
+    Build shared school-day predicate and compute (events, tags) for *target_date*.
+    Reused by both rotating cycle-day and fixed odd/even week engines.
     """
-    cycle_len = int((calibration or {}).get("cycle_length") or offline_cfg.get("cycle_length") or 6)
-    cycle_len = max(2, min(cycle_len, 14))
     school_weekdays = set(offline_cfg.get("school_weekdays") or [0, 1, 2, 3, 4])
-
     use_hk_holidays = bool(offline_cfg.get("use_hk_holidays", True))
     holiday_ranges = list(offline_cfg.get("holidays") or [])
     if use_hk_holidays:
@@ -799,7 +843,6 @@ def compute_offline_cycle_day(
     compressed_map = _build_date_lookup(list(offline_cfg.get("compressed") or []))
     suspended_set = set((calibration or {}).get("suspended_dates") or [])
 
-    # Merge any .ics event ranges (e.g. when calibrating on top of an .ics school)
     ics_holiday_dates: set[str] = set()
     ics_exam_dates: set[str] = set()
     ics_compressed_dates: set[str] = set()
@@ -861,6 +904,30 @@ def compute_offline_cycle_day(
     if target_iso in ics_compressed_dates:
         tags.add("compressed")
 
+    return _is_school_day, events, tags
+
+
+def compute_offline_cycle_day(
+    target_date: date,
+    offline_cfg: dict[str, Any],
+    calibration: dict[str, Any] | None = None,
+    *,
+    ics_events: list[dict[str, Any]] | None = None,
+) -> tuple[int | None, list[str], set[str]]:
+    """
+    Deterministically compute (cycle_day, events, tags) for *target_date* using an
+    anchor date/day, weekends, optional HK public holidays, custom holidays/exams/compressed
+    dates, and optional Typhoon/Black Rainstorm calibration.
+    """
+    cycle_len = int((calibration or {}).get("cycle_length") or offline_cfg.get("cycle_length") or 6)
+    cycle_len = max(2, min(cycle_len, 14))
+    _is_school_day, events, tags = _prepare_calendar_context(
+        target_date,
+        offline_cfg,
+        calibration=calibration,
+        ics_events=ics_events,
+    )
+
     if not _is_school_day(target_date):
         return None, events, tags
 
@@ -913,6 +980,59 @@ def compute_offline_cycle_day(
 
     computed_day = ((anchor_day_int - 1 + steps) % cycle_len) + 1
     return computed_day, events, tags
+
+
+def compute_odd_even_day(
+    target_date: date,
+    offline_cfg: dict[str, Any],
+    calibration: dict[str, Any] | None = None,
+    *,
+    ics_events: list[dict[str, Any]] | None = None,
+) -> tuple[int | None, list[str], set[str]]:
+    """
+    Compute fixed Odd/Even Week slot (1..5 = Week A Mon..Fri, 6..10 = Week B Mon..Fri).
+    Mid-week holidays return None WITHOUT shifting subsequent weekdays' slots.
+    """
+    _is_school_day, events, tags = _prepare_calendar_context(
+        target_date,
+        offline_cfg,
+        calibration=calibration,
+        ics_events=ics_events,
+    )
+    if not _is_school_day(target_date):
+        return None, events, tags
+
+    anchor_str = offline_cfg.get("anchor_date")
+    anchor_week = offline_cfg.get("anchor_week")
+    if not anchor_week and offline_cfg.get("anchor_day"):
+        d_int = int(offline_cfg["anchor_day"])
+        anchor_week = "A" if d_int <= 5 else "B"
+
+    if calibration and calibration.get("anchor_date"):
+        cal_anchor_d = date.fromisoformat(str(calibration["anchor_date"]))
+        if target_date >= cal_anchor_d or not anchor_str:
+            anchor_str = calibration["anchor_date"]
+            if calibration.get("anchor_week"):
+                anchor_week = calibration["anchor_week"]
+            elif calibration.get("anchor_day"):
+                anchor_week = "A" if int(calibration["anchor_day"]) <= 5 else "B"
+
+    if not anchor_str or not anchor_week:
+        return None, events, tags
+
+    anchor_d = date.fromisoformat(str(anchor_str))
+    if abs((target_date - anchor_d).days) > 420:
+        return None, events, tags
+
+    parity = normalize_week_parity(str(anchor_week))
+    anchor_monday = anchor_d - timedelta(days=anchor_d.weekday())
+    target_monday = target_date - timedelta(days=target_date.weekday())
+    week_diff = (target_monday - anchor_monday).days // 7
+    cur_week_idx = ((0 if parity == "A" else 1) + week_diff) % 2
+    if target_date.weekday() >= 5:
+        return None, events, tags
+    slot = cur_week_idx * 5 + target_date.weekday() + 1
+    return slot, events, tags
 
 
 # ---------- Legacy & Unified Runtime Schedule Resolution ----------
@@ -1036,7 +1156,19 @@ def get_day_info(
     event_ranges = cal_data.get("event_ranges") or []
 
     calibration_applied = False
-    if calendar_mode == "offline":
+    if calendar_mode == "odd_even":
+        cycle_day, events, tags = compute_odd_even_day(
+            d,
+            offline_cfg,
+            calibration=calibration,
+            ics_events=event_ranges,
+        )
+        calibration_applied = bool(
+            calibration
+            and calibration.get("anchor_date")
+            and d >= date.fromisoformat(calibration["anchor_date"])
+        )
+    elif calendar_mode == "offline":
         cycle_day, events, tags = compute_offline_cycle_day(
             d,
             offline_cfg,
@@ -1048,6 +1180,46 @@ def get_day_info(
             and calibration.get("anchor_date")
             and d >= date.fromisoformat(calibration["anchor_date"])
         )
+    elif calendar_mode == "snapshot":
+        if calibration and calibration.get("anchor_date") and d >= date.fromisoformat(calibration["anchor_date"]):
+            cycle_day, events, tags = compute_offline_cycle_day(
+                d,
+                {
+                    "cycle_length": school_cfg.get("cycle_length") or len(config.get("cycle_days") or {}) or 6,
+                    "use_hk_holidays": not bool(event_ranges),
+                    "school_weekdays": [0, 1, 2, 3, 4],
+                    "holidays": offline_cfg.get("holidays") or [],
+                    "exams": offline_cfg.get("exams") or [],
+                    "compressed": offline_cfg.get("compressed") or [],
+                },
+                calibration=calibration,
+                ics_events=event_ranges,
+            )
+            calibration_applied = True
+        else:
+            cycle_days = cal_data.get("cycle_days") or {}
+            if cycle_days:
+                cycle_day = cycle_days.get(iso)
+                events = []
+                tags = set()
+                for ev in event_ranges:
+                    if ev["start"] <= iso <= ev["end"]:
+                        events.append(ev["summary"])
+                        tags.update(ev.get("tags") or [])
+            elif offline_cfg.get("anchor_week"):
+                cycle_day, events, tags = compute_odd_even_day(
+                    d,
+                    offline_cfg,
+                    calibration=None,
+                    ics_events=event_ranges,
+                )
+            else:
+                cycle_day, events, tags = compute_offline_cycle_day(
+                    d,
+                    offline_cfg,
+                    calibration=None,
+                    ics_events=event_ranges,
+                )
     elif calibration and calibration.get("anchor_date") and d >= date.fromisoformat(calibration["anchor_date"]):
         # Typhoon / Black Rain manual calibration overrides .ics cycle day from anchor_date onward
         cycle_day, events, tags = compute_offline_cycle_day(
@@ -1083,6 +1255,7 @@ def get_day_info(
         "weekday": WEEKDAY_ZH[d.weekday()],
         "is_weekend": is_weekend,
         "cycle_day": cycle_day,
+        "cycle_label": format_cycle_slot_label(cycle_day, calendar_mode),
         "events": events,
         "is_holiday": is_holiday,
         "is_compressed": is_compressed,
@@ -1200,6 +1373,45 @@ def _build_payload_with_cal(
 
     if custom_q:
         q_low = custom_q.lower()
+        cal_mode = (config.get("school") or {}).get("calendar_mode", "offline")
+
+        # Support Odd/Even Week queries such as 'Week A Mon', 'Week B 週三', 'A1'..'B5'
+        m_wk = re.fullmatch(
+            r"(?:week|wk|周|週)?\s*([ab])\s*[-:/ ]?\s*(mon|tue|tues|wed|thu|thur|thurs|fri|週?[一二三四五]|星期[一二三四五]|[1-5])",
+            q_low,
+            re.I,
+        )
+        if m_wk:
+            wk_idx = 0 if m_wk.group(1).upper() == "A" else 1
+            wd_tok = m_wk.group(2).lower()
+            wd_map = {
+                "mon": 1, "週一": 1, "一": 1, "星期一": 1, "1": 1,
+                "tue": 2, "tues": 2, "週二": 2, "二": 2, "星期二": 2, "2": 2,
+                "wed": 3, "週三": 3, "三": 3, "星期三": 3, "3": 3,
+                "thu": 4, "thur": 4, "thurs": 4, "週四": 4, "四": 4, "星期四": 4, "4": 4,
+                "fri": 5, "週五": 5, "五": 5, "星期五": 5, "5": 5,
+            }
+            wd_num = wd_map.get(wd_tok)
+            if wd_num is not None:
+                slot = wk_idx * 5 + wd_num
+                if str(slot) not in (config.get("cycle_days") or {}):
+                    return {
+                        "kind": "error",
+                        "mode": "custom",
+                        "message": f"你的課表裡找不到 `{format_cycle_slot_label(slot, 'odd_even')}`（第 {slot} 欄）哦。",
+                        "synced_at_local": cal.get("synced_at_local", "未知"),
+                    }
+                return {
+                    "kind": "cycle",
+                    "mode": "custom",
+                    "cycle_day": slot,
+                    "cycle_label": format_cycle_slot_label(slot, "odd_even"),
+                    "lessons": _resolve_lessons(config, slot, compressed=False),
+                    "tip": (config.get("day_tips") or {}).get(str(slot), ""),
+                    "synced_at_local": cal.get("synced_at_local", "未知"),
+                    "sync_banner": None,
+                }
+
         m_day = re.fullmatch(r"(?:day\s*|d\s*)([1-9]\d?)", q_low)
         if m_day:
             day_num = int(m_day.group(1))
@@ -1214,6 +1426,7 @@ def _build_payload_with_cal(
                 "kind": "cycle",
                 "mode": "custom",
                 "cycle_day": day_num,
+                "cycle_label": format_cycle_slot_label(day_num, cal_mode),
                 "lessons": _resolve_lessons(config, day_num, compressed=False),
                 "tip": (config.get("day_tips") or {}).get(str(day_num), ""),
                 "synced_at_local": cal.get("synced_at_local", "未知"),

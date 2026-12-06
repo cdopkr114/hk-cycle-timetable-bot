@@ -21,14 +21,21 @@ from typing import Any
 
 import discord
 
-from db import CooldownManager, TimetableDB
+from ai_calendar_client import is_builtin_ai_enabled
+from calendar_parser import (
+    CALENDAR_AI_CONVERSION_PROMPT,
+    validate_calendar_json_with_weekday_crosscheck,
+)
+from db import CooldownManager, TimetableDB, infer_academic_year
 from hk_holidays import BELL_PRESETS, get_default_bell_schedule
 from schedule_engine import (
     DEFAULT_CONFIG_PATH,
+    build_user_schedule_payload,
     discover_school_ics,
     expand_date_ranges,
     get_local_now,
     make_school_key,
+    normalize_week_parity,
     parse_date_ranges_text,
     parse_flexible_date,
 )
@@ -39,7 +46,7 @@ from timetable_parser import (
     parse_ai_json_timetable,
     resolve_template_with_electives,
 )
-from ui_embeds import build_setup_dashboard_embed
+from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 
 
 def load_example_template() -> dict[str, Any]:
@@ -429,6 +436,219 @@ class OfflineCalendarModal(discord.ui.Modal, title="📆 離線循環周設定�
         )
 
 
+class OddEvenCalendarModal(discord.ui.Modal, title="🗓️ 固定單雙周設定（Week A / Week B）"):
+    school_name = discord.ui.TextInput(
+        label="學校名稱或簡稱",
+        placeholder="例如：Example Secondary School / ESS",
+        required=True,
+        max_length=50,
+    )
+    anchor_info = discord.ui.TextInput(
+        label="單雙周基準（YYYY-MM-DD Week A，或只填 Week A）",
+        placeholder="例如：2026-12-07 Week A  或只填  Week B",
+        required=True,
+        max_length=30,
+    )
+    hk_holidays = discord.ui.TextInput(
+        label="自動套用香港法定公眾假期？（填 是 / 否）",
+        default="是",
+        required=True,
+        max_length=5,
+    )
+    custom_holidays = discord.ui.TextInput(
+        label="額外學校假期／考試日（選填，逗號分隔）",
+        placeholder="例如：2026-12-21..2027-01-01 聖誕假期",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        max_length=500,
+    )
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__()
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = user_id
+        today_iso = get_local_now().date().isoformat()
+        self.anchor_info.placeholder = f"例如：{today_iso} Week A  或只填  Week B"
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        import re
+
+        try:
+            raw_anchor = self.anchor_info.value.strip()
+            m_full = re.match(
+                r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(.+)$",
+                raw_anchor,
+                re.I,
+            )
+            if m_full:
+                anchor_d = parse_flexible_date(m_full.group(1)).isoformat()
+                anchor_week = normalize_week_parity(m_full.group(2))
+            else:
+                anchor_d = get_local_now().date().isoformat()
+                anchor_week = normalize_week_parity(raw_anchor)
+
+            holidays_list = parse_date_ranges_text(
+                self.custom_holidays.value,
+                default_label="學校假期",
+                strict=True,
+            )
+        except ValueError as err:
+            await interaction.response.send_message(f"⚠️ 輸入格式有誤：{err}", ephemeral=True)
+            return
+
+        use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對")
+        s_name = self.school_name.value.strip()
+        school_key = f"oddeven-{make_school_key(f'{self.user_id}:{s_name}')}"
+
+        self.db.upsert_school(
+            school_key=school_key,
+            name=s_name,
+            short_name=s_name[:18],
+            calendar_mode="odd_even",
+            cycle_length=10,
+            offline_config={
+                "calendar_mode": "odd_even",
+                "cycle_length": 10,
+                "anchor_date": anchor_d,
+                "anchor_week": anchor_week,
+                "use_hk_holidays": use_hk,
+                "school_weekdays": [0, 1, 2, 3, 4],
+                "holidays": holidays_list,
+                "exams": [],
+                "compressed": [],
+            },
+        )
+        self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=(
+                f"✅ **固定單雙周已設定完成！**（{s_name} · 基準 `{anchor_d} = Week {anchor_week}` · 假期不順延）\n"
+                "💡 匯入課表時請以 **Week A = `1–5`（週一至五）**、**Week B = `6–10`（週一至五）** 填寫節次即可。"
+            ),
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+
+def build_snapshot_preview_text(
+    draft: dict[str, Any],
+    *,
+    warnings: list[str] | None = None,
+    checked_weekdays: int = 0,
+    ai_used: bool = False,
+) -> str:
+    """Format the 5-second human confirmation preview card before publishing an immutable snapshot."""
+    s = draft.get("summary") or {}
+    mode_txt = "單雙周 (Week A/B)" if draft.get("calendar_mode") == "odd_even" else f"循環周 Day 1–{draft.get('cycle_length', 6)}"
+    src_url = draft.get("source_url") or "未填（僅結構化日曆資料）"
+    lines = [
+        f"🔍 **請花 5 秒核對校曆摘要（{'內建 AI 解析' if ai_used else 'JSON 驗證'} · 未核對前不會存入資料庫）：**",
+        f"- 🏫 學校：**{draft['school_name']}**（學年 `{draft['academic_year']}` · {mode_txt}）",
+        f"- 🌐 來源：`{src_url[:140]}`",
+        f"- 📅 已解析：循環日 `{s.get('cycle_days', 0)}` 天 · 假期 `{s.get('holidays', 0)}` 段 · 考試 `{s.get('exams', 0)}` 段 · 壓縮 `{s.get('compressed', 0)}` 段 · 活動 `{s.get('events', 0)}` 條",
+        f"- 🛡️ 星期交叉指紋校驗：`{'通過 ' + str(checked_weekdays) + ' 個跨月星期指紋 ✅' if checked_weekdays > 0 else '未附帶星期指紋 ⚠️（請人工檢查日期）'}`",
+    ]
+    for w in (warnings or [])[:3]:
+        lines.append(f"- ⚠️ {w}")
+    lines.append("\n確認無誤後點下方綠色按鈕，將建立**不可覆寫的校級校曆快照**並造福同校同學！")
+    return "\n".join(lines)
+
+
+class CalendarSearchModal(discord.ui.Modal, title="🔎 搜尋本校現成校曆快照"):
+    query_input = discord.ui.TextInput(
+        label="學校名稱、官網網域或快照編號 (例如 CAL-XXXXXX)",
+        placeholder="例如：Example / example.edu.hk / CAL-7F3K9A",
+        required=True,
+        max_length=80,
+    )
+    year_input = discord.ui.TextInput(
+        label="學年篩選（選填，留空搜全部學年；預設本學年）",
+        required=False,
+        max_length=9,
+    )
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__()
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = user_id
+        self.year_input.default = infer_academic_year()
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        q = self.query_input.value.strip()
+        yr = (self.year_input.value or "").strip()
+        snaps = self.db.search_calendar_snapshots(q, academic_year=yr, limit=25)
+        if not snaps and yr:
+            snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=25)
+        if not snaps:
+            await interaction.response.send_message(
+                f"🔍 資料庫暫未收錄符合「`{q}`」的校曆快照。\n"
+                "👉 你可以點 **「📥 貼上校曆 AI JSON」**，或在訊息欄執行 **`/setup 校曆檔:<PDF或圖片>`** 成為本校第一位建檔同學！",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.edit_message(
+            content=f"🏫 找到 `{len(snaps)}` 份相關校曆快照，請從下方下拉選單點選一秒套用：",
+            embed=None,
+            view=CalendarSnapshotPickerView(self.db, self.cooldowns, self.user_id, snaps),
+        )
+
+
+class PasteCalendarJsonModal(discord.ui.Modal, title="📥 貼上校曆 AI JSON（含星期交叉校驗）"):
+    json_input = discord.ui.TextInput(
+        label="貼上校曆 JSON（支援 ```json ... ``` 程式碼框）",
+        style=discord.TextStyle.paragraph,
+        placeholder='{"school_name": "Example Secondary School", "academic_year": "2026-27", "weekday_checks": [...]}',
+        required=True,
+        max_length=4000,
+    )
+    source_url_input = discord.ui.TextInput(
+        label="學校官網校曆頁／PDF 原連結（選填，方便同校溯源）",
+        placeholder="https://www.yourschool.edu.hk/school-calendar.pdf",
+        required=False,
+        max_length=400,
+    )
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__()
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = user_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        res = validate_calendar_json_with_weekday_crosscheck(
+            self.json_input.value,
+            default_source_url=self.source_url_input.value,
+        )
+        if not res["ok"]:
+            await interaction.response.send_message(res["error"], ephemeral=True)
+            return
+
+        draft = res["draft"]
+        existing = self.db.find_snapshot_by_exact_source(
+            source_url=draft["source_url"],
+            academic_year=draft["academic_year"],
+        )
+        preview = build_snapshot_preview_text(
+            draft,
+            warnings=res["warnings"],
+            checked_weekdays=res["checked_weekdays"],
+            ai_used=False,
+        )
+        await interaction.response.edit_message(
+            content=preview,
+            embed=None,
+            view=SnapshotPreviewConfirmView(
+                self.db,
+                self.cooldowns,
+                self.user_id,
+                draft,
+                existing_match=existing,
+            ),
+        )
+
+
 class ShareCodeRedeemModal(discord.ui.Modal, title="🔗 輸入同班 10 秒分享碼"):
     code_input = discord.ui.TextInput(
         label="貼上同班同學分享給你的代碼",
@@ -518,10 +738,10 @@ class PasteAiJsonModal(discord.ui.Modal, title="📥 貼上 AI 轉換後的課�
 
 class CalibrationModal(discord.ui.Modal, title="🌀 颱風 / 黑雨後手動校準 Day"):
     actual_day = discord.ui.TextInput(
-        label="指定日期實際上是 Day 幾？（只填數字，例如 3）",
-        placeholder="例如：3",
+        label="指定日期實際上是 Day 幾？（單雙周可填 Week A / Week B）",
+        placeholder="例如：3 或 Week A",
         required=True,
-        max_length=2,
+        max_length=8,
     )
     anchor_date = discord.ui.TextInput(
         label="校準生效日期（預設今天，格式 YYYY-MM-DD）",
@@ -548,32 +768,49 @@ class CalibrationModal(discord.ui.Modal, title="🌀 颱風 / 黑雨後手動校
             await interaction.response.send_message("請先執行 `/setup` 建立課表後再校準哦！", ephemeral=True)
             return
         school = self.db.get_school(user["school_key"]) if user.get("school_key") else None
+        cal_mode = (school or {}).get("calendar_mode", "offline")
         cycle_len = int((school or {}).get("cycle_length") or len(user.get("cycle_days") or {}) or 6)
 
         try:
-            d_val = int(self.actual_day.value.strip())
-            if not (1 <= d_val <= cycle_len):
-                raise ValueError(f"Day 必須介於 1 到 {cycle_len} 之間。")
+            raw_val = self.actual_day.value.strip()
             a_date = parse_flexible_date(self.anchor_date.value.strip()).isoformat()
             susp_ranges = parse_date_ranges_text(self.suspended_dates.value, strict=True)
             susp_dates = expand_date_ranges(susp_ranges)
             if a_date in susp_dates:
                 raise ValueError(f"校準生效日 {a_date} 不能同時列為停課日哦（請將校準生效日設為復課當天）！")
+
+            anchor_week = ""
+            if cal_mode == "odd_even":
+                try:
+                    d_val = int(raw_val)
+                    if not (1 <= d_val <= 10):
+                        raise ValueError("單雙周請填 Week A / Week B，或數字 1–10。")
+                    anchor_week = "A" if d_val <= 5 else "B"
+                except ValueError:
+                    anchor_week = normalize_week_parity(raw_val)
+                    d_val = 1 if anchor_week == "A" else 6
+            else:
+                d_val = int(raw_val)
+                if not (1 <= d_val <= cycle_len):
+                    raise ValueError(f"Day 必須介於 1 到 {cycle_len} 之間。")
         except ValueError as err:
             await interaction.response.send_message(f"⚠️ 格式有誤：{err}", ephemeral=True)
             return
 
-        cal_payload = {
+        cal_payload: dict[str, Any] = {
             "anchor_date": a_date,
             "anchor_day": d_val,
             "cycle_length": cycle_len,
             "suspended_dates": susp_dates,
             "note": "manual_calibration",
         }
+        if anchor_week:
+            cal_payload["anchor_week"] = anchor_week
         self.db.update_user_calibration(self.user_id, cal_payload)
+        label_txt = f"Week {anchor_week}" if anchor_week else f"Day {d_val}"
         await interaction.response.send_message(
-            f"🌀 **已校準完成！** 自 `{a_date}` 起按 `Day {d_val}` 順延推算（Day 1–{cycle_len}）。\n"
-            "💡 以後學校官網 `.ics` 更新好，隨時可用 `/calibrate` 點「恢復跟隨官網」還原！",
+            f"🌀 **已校準完成！** 自 `{a_date}` 起按 `{label_txt}` 推算。\n"
+            "💡 以後隨時可用 `/calibrate` 點「恢復跟隨官網」還原！",
             ephemeral=True,
         )
 
@@ -732,6 +969,294 @@ class ConfirmDeleteView(discord.ui.View):
         )
 
 
+class CalendarSnapshotPickerView(discord.ui.View):
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        user_id: str,
+        snapshots: list[dict[str, Any]],
+    ) -> None:
+        super().__init__(timeout=300)
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = user_id
+        options = [
+            discord.SelectOption(
+                label=f"{s['school_name']} ({s['academic_year']})"[:100],
+                value=s["snapshot_id"],
+                description=f"編號 {s['snapshot_id']} · 已被 {s['adopt_count']} 位同校同學採用"[:100],
+            )
+            for s in snapshots[:25]
+        ]
+        sel = discord.ui.Select(placeholder="選擇貴校已建檔的校曆快照...", options=options, row=0)
+        sel.callback = self._on_select  # type: ignore[method-assign]
+        self.add_item(sel)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作哦。", ephemeral=True)
+            return
+        sid = interaction.data["values"][0]  # type: ignore[index]
+        adopted = self.db.adopt_calendar_snapshot(self.user_id, sid)
+        if adopted is None:
+            await interaction.response.send_message("⚠️ 找不到該校曆快照。", ephemeral=True)
+            return
+        snap, _ = adopted
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=(
+                f"✅ **已套用同校校曆快照 `{snap['snapshot_id']}`！**"
+                f"（{snap['school_name']} · {snap['academic_year']} · 共 `{snap['adopt_count']}` 位同學採用）"
+            ),
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    @discord.ui.button(label="⬅️ 返回校曆庫", style=discord.ButtonStyle.secondary, row=1)
+    async def back_lib_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作哦。", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            content="🏫 **校級校曆快照庫（一人建檔、全校秒共用）**：",
+            embed=None,
+            view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="🏠 返回設定主頁", style=discord.ButtonStyle.secondary, row=1)
+    async def home_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作哦。", ephemeral=True)
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=None,
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+
+class SnapshotPreviewConfirmView(discord.ui.View):
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        user_id: str,
+        draft: dict[str, Any],
+        *,
+        existing_match: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(timeout=600)
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = user_id
+        self.draft = draft
+        self.existing_match = existing_match
+        if existing_match is not None:
+            adopt_btn = discord.ui.Button(
+                label=f"🔗 直接套用同源快照 ({existing_match['snapshot_id']})",
+                style=discord.ButtonStyle.primary,
+                row=0,
+            )
+            adopt_btn.callback = self._adopt_existing  # type: ignore[method-assign]
+            self.add_item(adopt_btn)
+
+    async def _adopt_existing(self, interaction: discord.Interaction) -> None:
+        if str(interaction.user.id) != self.user_id or self.existing_match is None:
+            await interaction.response.send_message("只有本人可以確認哦。", ephemeral=True)
+            return
+        adopted = self.db.adopt_calendar_snapshot(self.user_id, self.existing_match["snapshot_id"])
+        assert adopted is not None
+        snap, _ = adopted
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=f"✅ **已套用同校同源快照 `{snap['snapshot_id']}`！**",
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    @discord.ui.button(label="✅ 核對無誤，存入本校資料庫並套用", style=discord.ButtonStyle.success, row=0)
+    async def confirm_publish_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以確認哦。", ephemeral=True)
+            return
+        snap = self.db.create_calendar_snapshot(
+            school_name=self.draft["school_name"],
+            academic_year=self.draft["academic_year"],
+            calendar_payload=self.draft["calendar_payload"],
+            calendar_mode=self.draft["calendar_mode"],
+            cycle_length=int(self.draft["cycle_length"]),
+            source_url=self.draft.get("source_url", ""),
+            source_sha256=self.draft.get("source_sha256", ""),
+            creator_user_id=self.user_id,
+            initial_adopt_count=0,
+        )
+        adopted = self.db.adopt_calendar_snapshot(self.user_id, snap["snapshot_id"])
+        assert adopted is not None
+        snap, _ = adopted
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=(
+                f"🎉 **校曆快照 `{snap['snapshot_id']}` 已建立並套用！**\n"
+                f"以後同校同學只要搜尋 **{snap['school_name']}** 或輸入 `{snap['snapshot_id']}` 就能 1 秒直接使用啦！"
+            ),
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    @discord.ui.button(label="⬅️ 取消返回", style=discord.ButtonStyle.secondary, row=1)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作哦。", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            content="已取消儲存校曆草稿。",
+            embed=None,
+            view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+        )
+
+
+class CalendarLibraryView(discord.ui.View):
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__(timeout=600)
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = user_id
+
+    @discord.ui.button(label="🔎 搜尋本校現成校曆庫", style=discord.ButtonStyle.primary, row=0)
+    async def search_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(CalendarSearchModal(self.db, self.cooldowns, self.user_id))
+
+    @discord.ui.button(label="📥 貼上校曆 AI JSON（含星期校驗）", style=discord.ButtonStyle.success, row=0)
+    async def paste_cal_json_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(PasteCalendarJsonModal(self.db, self.cooldowns, self.user_id))
+
+    @discord.ui.button(label="📋 複製校曆轉 JSON Prompt", style=discord.ButtonStyle.secondary, row=1)
+    async def prompt_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        ai_note = (
+            "\n\n✨ **本伺服器已啟用限額內建 AI**：亦可直接使用 `/setup 校曆檔:<PDF或圖片>` 5 秒解析預覽！"
+            if is_builtin_ai_enabled()
+            else "\n\n💡 亦可在有啟用內建 AI 的實例上用 `/setup 校曆檔:<PDF或圖片>` 一鍵識別。"
+        )
+        await interaction.response.send_message(
+            "📋 **把校曆 PDF / 官網截圖連同這段 Prompt 丟給任何免費 AI**（含日期＋星期交叉指紋防看錯）：\n"
+            f"```text\n{CALENDAR_AI_CONVERSION_PROMPT}\n```{ai_note}",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary, row=1)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=None,
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+
+DM_TIME_PRESETS = ["20:00", "20:30", "21:00", "21:30", "22:00", "22:30"]
+
+
+class DmPushSettingsView(discord.ui.View):
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__(timeout=300)
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = user_id
+        user = db.get_user(user_id)
+        enabled = bool(user and user.get("dm_push_enabled"))
+        cur_time = (user or {}).get("dm_push_time") or "21:00"
+
+        toggle_btn = discord.ui.Button(
+            label="🔕 關閉每晚私訊推送" if enabled else "🔔 開啟每晚私訊推送",
+            style=discord.ButtonStyle.danger if enabled else discord.ButtonStyle.success,
+            row=0,
+        )
+        toggle_btn.callback = self._on_toggle  # type: ignore[method-assign]
+        self.add_item(toggle_btn)
+
+        time_opts = [
+            discord.SelectOption(label=f"每晚 {t} HKT 推播", value=t, default=(t == cur_time))
+            for t in DM_TIME_PRESETS
+        ]
+        sel = discord.ui.Select(placeholder=f"調整推播時間（目前 {cur_time} HKT）...", options=time_opts, row=1)
+        sel.callback = self._on_select_time  # type: ignore[method-assign]
+        self.add_item(sel)
+
+    async def _on_toggle(self, interaction: discord.Interaction) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以修改哦。", ephemeral=True)
+            return
+        user = self.db.get_user(self.user_id)
+        if user is None:
+            await interaction.response.send_message("請先匯入課表（或點示例體驗）後再開啟每晚推送哦！", ephemeral=True)
+            return
+        next_state = not bool(user.get("dm_push_enabled"))
+        updated = self.db.update_user_dm_push(self.user_id, enabled=next_state)
+        state_txt = f"已開啟（每晚 `{updated['dm_push_time']}` HKT）" if next_state else "已關閉"
+        await interaction.response.edit_message(
+            content=f"🔔 **每晚私訊自動推播明天課表：{state_txt}**",
+            embed=None,
+            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def _on_select_time(self, interaction: discord.Interaction) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以修改哦。", ephemeral=True)
+            return
+        chosen = interaction.data["values"][0]  # type: ignore[index]
+        updated = self.db.update_user_dm_push(self.user_id, enabled=True, push_time=chosen)
+        if updated is None:
+            await interaction.response.send_message("請先匯入課表（或點示例體驗）後再設定時間哦！", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            content=f"⏰ **已設定每晚 `{chosen}` HKT 自動私訊推送次日課表！**（建議先點「🧪 立即試發一次私訊」確認 Discord 隱私允許收信）",
+            embed=None,
+            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="🧪 立即試發一次私訊", style=discord.ButtonStyle.primary, row=2)
+    async def test_dm_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以測試哦。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        payload, runtime_cfg = await asyncio.to_thread(
+            build_user_schedule_payload,
+            self.db,
+            self.user_id,
+            mode="next_school",
+            now_dt=get_local_now(),
+        )
+        if payload.get("kind") == "unconfigured":
+            await interaction.followup.send("請先匯入課表後再測試私訊哦！", ephemeral=True)
+            return
+        embed = build_timetable_embed(payload, runtime_cfg)
+        try:
+            await interaction.user.send(content="🔔 **試發測試：次日課表自動提醒**", embed=embed)
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "⚠️ 無法傳送私訊給你（Discord 隱私設定封鎖了非好友／伺服器成員 DM）。\n"
+                "請在 Discord 的「使用者設定 → 內容與社交 → 允許來自伺服器成員的私人訊息」開啟後再試一次！",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send("✅ **試發成功！** 請查看你的 Discord 私訊匣～", ephemeral=True)
+
+    @discord.ui.button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary, row=2)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作哦。", ephemeral=True)
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=None,
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+
 # ==================== Main /setup Dashboard View ====================
 
 
@@ -757,24 +1282,32 @@ class SetupDashboardView(discord.ui.View):
     async def web_ics_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.send_modal(WebsiteIcsModal(self.db, self.cooldowns, self.user_id))
 
-    @discord.ui.button(label="📆 離線循環周（免官網）", style=discord.ButtonStyle.primary, row=0)
+    @discord.ui.button(label="📆 離線循環周", style=discord.ButtonStyle.primary, row=0)
     async def offline_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.send_modal(OfflineCalendarModal(self.db, self.cooldowns, self.user_id))
 
-    @discord.ui.button(label="🔗 輸入同班 10 秒分享碼", style=discord.ButtonStyle.success, row=0)
-    async def redeem_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.send_modal(ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id))
+    @discord.ui.button(label="🗓️ 單雙周 (A/B)", style=discord.ButtonStyle.primary, row=0)
+    async def odd_even_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(OddEvenCalendarModal(self.db, self.cooldowns, self.user_id))
+
+    @discord.ui.button(label="🏫 搜同校校曆庫", style=discord.ButtonStyle.success, row=0)
+    async def cal_library_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="🏫 **校級校曆快照庫（一人建檔、全校秒共用，絕不覆寫現有快照防投毒）**：",
+            embed=None,
+            view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+        )
 
     @discord.ui.button(label="📄 上傳課表 PDF", style=discord.ButtonStyle.secondary, row=1)
     async def pdf_hint_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.send_message(
             "📄 **Track A — 零成本 PDF 課表匯入方法**：\n"
             "在訊息欄輸入 `/setup` 時點選可選參數 **`課表pdf`** 直接上傳學校班別課表 PDF（上限 2 MB / 3 頁），系統會自動清洗時間字串與合併選修對照表，並彈出選修下拉選單！\n\n"
-            "💡 如果你們學校用圖片版 PDF 或特殊排版，點旁邊 **「🤖 拍照/任意格式（免費 AI 轉 JSON）」** 一樣 10 秒匯入！",
+            "💡 如果你們學校用圖片版 PDF 或特殊排版，點旁邊 **「🤖 免費 AI 轉課表 JSON」** 一樣 10 秒匯入！",
             ephemeral=True,
         )
 
-    @discord.ui.button(label="🤖 拍照/任意格式（免費 AI 轉 JSON）", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🤖 免費 AI 轉課表 JSON", style=discord.ButtonStyle.secondary, row=1)
     async def ai_json_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.edit_message(
             content=(
@@ -787,7 +1320,7 @@ class SetupDashboardView(discord.ui.View):
             view=AiTrackBView(self.db, self.cooldowns, self.user_id),
         )
 
-    @discord.ui.button(label="✨ 載入虛構示例體驗", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="✨ 載入虛構示例", style=discord.ButtonStyle.secondary, row=1)
     async def demo_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         apply_demo_profile(self.db, self.user_id)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -821,7 +1354,11 @@ class SetupDashboardView(discord.ui.View):
             view=BellPresetView(self.db, self.cooldowns, self.user_id),
         )
 
-    @discord.ui.button(label="🔗 生成同班 10 秒分享碼", style=discord.ButtonStyle.success, row=2)
+    @discord.ui.button(label="🔗 輸入同班分享碼", style=discord.ButtonStyle.success, row=2)
+    async def redeem_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id))
+
+    @discord.ui.button(label="🔗 生成同班分享碼", style=discord.ButtonStyle.success, row=2)
     async def create_share_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         wait_s = self.cooldowns.check_and_touch(self.user_id, "share_create", 10.0)
         if wait_s > 0:
@@ -850,10 +1387,24 @@ class SetupDashboardView(discord.ui.View):
             ephemeral=True,
         )
 
+    @discord.ui.button(label="🔔 每晚私訊推送", style=discord.ButtonStyle.primary, row=3)
+    async def dm_push_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        user = self.db.get_user(self.user_id)
+        cur_time = (user or {}).get("dm_push_time") or "21:00"
+        enabled = bool(user and user.get("dm_push_enabled"))
+        await interaction.response.edit_message(
+            content=(
+                f"🔔 **每晚定時私訊明天課表**：目前狀態 `{'開啟（' + cur_time + ' HKT）' if enabled else '關閉'}`。\n"
+                "開啟後機器人每晚會私訊你「🎒 下一個上課天」卡片，放學忘記看也不用怕漏帶體育服或書本！"
+            ),
+            embed=None,
+            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
+        )
+
     @discord.ui.button(label="🌀 颱風/黑雨校準 Day", style=discord.ButtonStyle.secondary, row=3)
     async def calibrate_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.edit_message(
-            content="🌀 **颱風／黑雨／特別停課後手動校準**：可手動指定某日起實際為 Day X，或一鍵恢復跟隨官網。",
+            content="🌀 **颱風／黑雨／特別停課後手動校準**：可手動指定某日起實際為 Day X（或單雙周 Week A/B），或一鍵恢復跟隨官網。",
             embed=None,
             view=CalibrationView(self.db, self.user_id, self.cooldowns, from_setup=True),
         )

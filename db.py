@@ -10,17 +10,27 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+import urllib.parse
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "timetable.db"
 SHARE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+PUSH_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def infer_academic_year(ref_date: date | None = None) -> str:
+    """Infer Hong Kong academic year string (e.g. '2026-27') from September start."""
+    d = ref_date if ref_date is not None else datetime.now(timezone(timedelta(hours=8))).date()
+    start_year = d.year if d.month >= 9 else d.year - 1
+    return f"{start_year}-{(start_year + 1) % 100:02d}"
 
 
 def _utc_now_iso() -> str:
@@ -125,6 +135,9 @@ class TimetableDB:
                     raw_class_template_json TEXT NOT NULL DEFAULT '{}',
                     day_tips_json TEXT NOT NULL DEFAULT '{}',
                     calibration_json TEXT NOT NULL DEFAULT '',
+                    dm_push_enabled INTEGER NOT NULL DEFAULT 0,
+                    dm_push_time TEXT NOT NULL DEFAULT '21:00',
+                    dm_last_pushed_date TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -139,10 +152,49 @@ class TimetableDB:
                     expires_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS calendar_snapshots (
+                    snapshot_id TEXT PRIMARY KEY,
+                    school_name TEXT NOT NULL,
+                    school_domain TEXT NOT NULL DEFAULT '',
+                    academic_year TEXT NOT NULL,
+                    source_url TEXT NOT NULL DEFAULT '',
+                    source_sha256 TEXT NOT NULL DEFAULT '',
+                    calendar_mode TEXT NOT NULL DEFAULT 'snapshot',
+                    cycle_length INTEGER NOT NULL DEFAULT 6,
+                    calendar_payload_json TEXT NOT NULL,
+                    creator_user_id TEXT NOT NULL DEFAULT '',
+                    adopt_count INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ai_usage_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    discord_user_id TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'calendar',
+                    source_sha256 TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_users_school_key ON users(school_key);
                 CREATE INDEX IF NOT EXISTS idx_share_codes_creator ON share_codes(creator_user_id);
+                CREATE INDEX IF NOT EXISTS idx_cal_snap_year ON calendar_snapshots(academic_year);
+                CREATE INDEX IF NOT EXISTS idx_cal_snap_domain ON calendar_snapshots(school_domain);
+                CREATE INDEX IF NOT EXISTS idx_cal_snap_sha ON calendar_snapshots(source_sha256);
+                CREATE INDEX IF NOT EXISTS idx_ai_usage_user_ts ON ai_usage_log(discord_user_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_ai_usage_ts ON ai_usage_log(created_at);
                 """
             )
+            # Backwards-compatible column migration for pre-v2.1 databases
+            cols = {
+                row["name"]
+                for row in cur.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "dm_push_enabled" not in cols:
+                cur.execute("ALTER TABLE users ADD COLUMN dm_push_enabled INTEGER NOT NULL DEFAULT 0")
+            if "dm_push_time" not in cols:
+                cur.execute("ALTER TABLE users ADD COLUMN dm_push_time TEXT NOT NULL DEFAULT '21:00'")
+            if "dm_last_pushed_date" not in cols:
+                cur.execute("ALTER TABLE users ADD COLUMN dm_last_pushed_date TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
 
     def close(self) -> None:
@@ -188,8 +240,30 @@ class TimetableDB:
             "raw_class_template": _json_loads(row["raw_class_template_json"], {}),
             "day_tips": _json_loads(row["day_tips_json"], {}),
             "calibration": _json_loads(row["calibration_json"], None),
+            "dm_push_enabled": bool(row["dm_push_enabled"]),
+            "dm_push_time": row["dm_push_time"] or "21:00",
+            "dm_last_pushed_date": row["dm_last_pushed_date"] or "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _row_to_snapshot(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        return {
+            "snapshot_id": row["snapshot_id"],
+            "school_name": row["school_name"],
+            "school_domain": row["school_domain"],
+            "academic_year": row["academic_year"],
+            "source_url": row["source_url"],
+            "source_sha256": row["source_sha256"],
+            "calendar_mode": row["calendar_mode"],
+            "cycle_length": int(row["cycle_length"] or 6),
+            "calendar_payload": _json_loads(row["calendar_payload_json"], {}),
+            "creator_user_id": row["creator_user_id"],
+            "adopt_count": int(row["adopt_count"] or 0),
+            "created_at": row["created_at"],
         }
 
     # ---------- School operations ----------
@@ -439,6 +513,325 @@ class TimetableDB:
                 clear_calibration=(calibration is None),
             )
 
+    # ---------- Nightly DM Push ----------
+
+    def update_user_dm_push(
+        self,
+        discord_user_id: str | int,
+        *,
+        enabled: bool,
+        push_time: str | None = None,
+    ) -> dict[str, Any] | None:
+        uid = str(discord_user_id)
+        if push_time is not None:
+            cleaned_time = push_time.strip()
+            if not PUSH_TIME_RE.fullmatch(cleaned_time):
+                raise ValueError(f"推送時間格式無效：{push_time!r}（請使用 24 小時制 HH:MM，例如 21:00）")
+        else:
+            cleaned_time = None
+
+        with self._lock:
+            existing = self.get_user(uid)
+            if existing is None:
+                return None
+            next_time = cleaned_time if cleaned_time is not None else existing["dm_push_time"]
+            self._conn.execute(
+                """
+                UPDATE users
+                SET dm_push_enabled = ?,
+                    dm_push_time = ?,
+                    updated_at = ?
+                WHERE discord_user_id = ?
+                """,
+                (1 if enabled else 0, next_time, _utc_now_iso(), uid),
+            )
+            self._conn.commit()
+            return self.get_user(uid)
+
+    def list_due_dm_push_users(self, local_date_iso: str, current_hm: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM users
+                WHERE dm_push_enabled = 1
+                  AND dm_last_pushed_date != ?
+                  AND dm_push_time <= ?
+                """,
+                (local_date_iso, current_hm),
+            ).fetchall()
+            return [self._row_to_user(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def mark_dm_pushed(self, discord_user_id: str | int, local_date_iso: str) -> None:
+        uid = str(discord_user_id)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE users SET dm_last_pushed_date = ? WHERE discord_user_id = ?",
+                (local_date_iso, uid),
+            )
+            self._conn.commit()
+
+    # ---------- Immutable School Calendar Snapshots (Anti-Poisoning) ----------
+
+    @staticmethod
+    def normalize_source_url(url: str) -> tuple[str, str]:
+        """Strip whitespace and fragment from a source URL; return (normalized_url, lower_hostname)."""
+        raw = (url or "").strip()
+        if not raw:
+            return "", ""
+        parsed = urllib.parse.urlsplit(raw)
+        clean_url = urllib.parse.urlunsplit(
+            (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, parsed.query, "")
+        )
+        host = (parsed.hostname or "").strip().lower()
+        return clean_url, host
+
+    def create_calendar_snapshot(
+        self,
+        *,
+        school_name: str,
+        academic_year: str,
+        calendar_payload: dict[str, Any],
+        calendar_mode: str = "snapshot",
+        cycle_length: int = 6,
+        source_url: str = "",
+        source_sha256: str = "",
+        creator_user_id: str | int = "",
+        initial_adopt_count: int = 1,
+    ) -> dict[str, Any]:
+        """Insert a brand-new immutable calendar snapshot row (never overwrites existing IDs)."""
+        norm_url, domain = self.normalize_source_url(source_url)
+        sha_clean = (source_sha256 or "").strip().lower()
+        clean_name = (school_name or "").strip()[:80]
+        clean_year = (academic_year or "").strip() or infer_academic_year()
+        now = _utc_now_iso()
+        uid = str(creator_user_id) if creator_user_id else ""
+
+        with self._lock:
+            for _ in range(16):
+                suffix = "".join(secrets.choice(SHARE_ALPHABET) for _ in range(6))
+                snap_id = f"CAL-{suffix}"
+                exists = self._conn.execute(
+                    "SELECT 1 FROM calendar_snapshots WHERE snapshot_id = ?",
+                    (snap_id,),
+                ).fetchone()
+                if exists is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO calendar_snapshots (
+                            snapshot_id, school_name, school_domain, academic_year,
+                            source_url, source_sha256, calendar_mode, cycle_length,
+                            calendar_payload_json, creator_user_id, adopt_count, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            snap_id,
+                            clean_name,
+                            domain,
+                            clean_year,
+                            norm_url,
+                            sha_clean,
+                            calendar_mode,
+                            int(cycle_length),
+                            _json_dumps(calendar_payload),
+                            uid,
+                            int(initial_adopt_count),
+                            now,
+                        ),
+                    )
+                    self._conn.commit()
+                    return self.get_calendar_snapshot(snap_id)  # type: ignore[return-value]
+        raise RuntimeError("無法產生唯一校曆快照編號，請稍後再試。")
+
+    def get_calendar_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        sid = (snapshot_id or "").strip().upper()
+        if not sid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM calendar_snapshots WHERE snapshot_id = ?",
+                (sid,),
+            ).fetchone()
+            return self._row_to_snapshot(row)
+
+    def find_snapshot_by_exact_source(
+        self,
+        *,
+        source_url: str = "",
+        source_sha256: str = "",
+        academic_year: str = "",
+    ) -> dict[str, Any] | None:
+        """
+        Exact-match deduplication lookup by normalized source_url or exact file SHA-256.
+        Intentionally avoids fuzzy perceptual image hashing (pHash) to prevent cross-class
+        or cross-year false merges.
+        """
+        norm_url, _ = self.normalize_source_url(source_url)
+        sha_clean = (source_sha256 or "").strip().lower()
+        year_clean = (academic_year or "").strip()
+        if not norm_url and not sha_clean:
+            return None
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        or_parts: list[str] = []
+        if sha_clean:
+            or_parts.append("source_sha256 = ?")
+            params.append(sha_clean)
+        if norm_url:
+            or_parts.append("source_url = ?")
+            params.append(norm_url)
+        clauses.append("(" + " OR ".join(or_parts) + ")")
+        if year_clean:
+            clauses.append("academic_year = ?")
+            params.append(year_clean)
+
+        sql = (
+            "SELECT * FROM calendar_snapshots WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY adopt_count DESC, created_at DESC LIMIT 1"
+        )
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+            return self._row_to_snapshot(row)
+
+    def search_calendar_snapshots(
+        self,
+        query: str,
+        *,
+        academic_year: str = "",
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        q = (query or "").strip()
+        year_clean = (academic_year or "").strip()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(LOWER(school_name) LIKE LOWER(?) OR LOWER(school_domain) LIKE LOWER(?) OR LOWER(snapshot_id) LIKE LOWER(?))"
+            )
+            params.extend([like, like, like])
+        if year_clean:
+            clauses.append("academic_year = ?")
+            params.append(year_clean)
+
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = (
+            f"SELECT * FROM calendar_snapshots{where_sql} "
+            "ORDER BY adopt_count DESC, created_at DESC LIMIT ?"
+        )
+        params.append(max(1, min(limit, 25)))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_snapshot(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def adopt_calendar_snapshot(
+        self,
+        discord_user_id: str | int,
+        snapshot_id: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        uid = str(discord_user_id)
+        with self._lock:
+            snap = self.get_calendar_snapshot(snapshot_id)
+            if snap is None:
+                return None
+
+            payload = snap.get("calendar_payload") or {}
+            school_key = f"snap-{snap['snapshot_id'].lower()}"
+            existing_user = self.get_user(uid)
+            prev_school_key = (existing_user or {}).get("school_key")
+
+            self.upsert_school(
+                school_key=school_key,
+                name=snap["school_name"],
+                short_name=snap["school_name"][:18],
+                calendar_mode=snap["calendar_mode"],
+                calendar_page_url=snap["source_url"],
+                cycle_length=snap["cycle_length"],
+                offline_config=payload.get("offline_config") or {},
+            )
+            cycle_days = {
+                str(k): int(v)
+                for k, v in (payload.get("cycle_days") or {}).items()
+            }
+            event_ranges = list(payload.get("event_ranges") or [])
+            self.update_school_cache(
+                school_key,
+                cycle_days=cycle_days,
+                event_ranges=event_ranges,
+                synced_at_ts=time.time(),
+                synced_at_local=f"校曆快照 {snap['snapshot_id']} ({snap['academic_year']})",
+                last_error="",
+            )
+
+            user_rec = self.upsert_user(uid, school_key=school_key, clear_calibration=True)
+            if prev_school_key != school_key:
+                self._conn.execute(
+                    "UPDATE calendar_snapshots SET adopt_count = adopt_count + 1 WHERE snapshot_id = ?",
+                    (snap["snapshot_id"],),
+                )
+                self._conn.commit()
+                snap = self.get_calendar_snapshot(snap["snapshot_id"]) or snap
+            return snap, user_rec
+
+    # ---------- Opt-in AI Quota Tracking ----------
+
+    def check_ai_quota(
+        self,
+        discord_user_id: str | int,
+        *,
+        daily_global_limit: int = 20,
+        weekly_user_limit: int = 2,
+    ) -> tuple[bool, str]:
+        uid = str(discord_user_id)
+        now = datetime.now(timezone.utc)
+        day_cutoff = (now - timedelta(hours=24)).replace(microsecond=0).isoformat()
+        week_cutoff = (now - timedelta(days=7)).replace(microsecond=0).isoformat()
+        with self._lock:
+            global_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM ai_usage_log WHERE created_at >= ?",
+                    (day_cutoff,),
+                ).fetchone()[0]
+            )
+            if global_cnt >= daily_global_limit:
+                return (
+                    False,
+                    "⚠️ 今日全站內建 AI 免費額度已達上限，已自動切換為安全降級模式：\n"
+                    "請複製「📋 校曆轉 JSON Prompt」貼給任何你常用的免費 AI 後貼回匯入（完全免費且不限次數）！",
+                )
+            user_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM ai_usage_log WHERE discord_user_id = ? AND created_at >= ?",
+                    (uid, week_cutoff),
+                ).fetchone()[0]
+            )
+            if user_cnt >= weekly_user_limit:
+                return (
+                    False,
+                    f"⚠️ 你過去 7 天已使用 {user_cnt}/{weekly_user_limit} 次內建 AI 解析額度。\n"
+                    "請改用「📋 複製校曆轉 JSON Prompt」交給免費 AI 轉檔貼回，一樣 10 秒完工！",
+                )
+        return True, ""
+
+    def record_ai_usage(
+        self,
+        discord_user_id: str | int,
+        *,
+        kind: str = "calendar",
+        source_sha256: str = "",
+    ) -> None:
+        uid = str(discord_user_id)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ai_usage_log (discord_user_id, kind, source_sha256, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (uid, kind, (source_sha256 or "").strip().lower(), _utc_now_iso()),
+            )
+            self._conn.commit()
+
     # ---------- Share codes ----------
 
     def create_share_code(
@@ -529,6 +922,34 @@ class TimetableDB:
                 cur.execute("DELETE FROM share_codes WHERE creator_user_id = ?", (uid,))
                 deleted_codes = cur.rowcount
 
+            cur.execute("DELETE FROM ai_usage_log WHERE discord_user_id = ?", (uid,))
+
+            # Preserve snapshots still used by other students (anonymize creator),
+            # otherwise remove unreferenced snapshots created by the deleted user.
+            snap_rows = cur.execute(
+                "SELECT snapshot_id FROM calendar_snapshots WHERE creator_user_id = ?",
+                (uid,),
+            ).fetchall()
+            deleted_snapshots = 0
+            for sr in snap_rows:
+                sid = sr["snapshot_id"]
+                expected_skey = f"snap-{sid.lower()}"
+                ref = cur.execute(
+                    "SELECT 1 FROM users WHERE school_key = ? LIMIT 1",
+                    (expected_skey,),
+                ).fetchone()
+                if ref is not None:
+                    cur.execute(
+                        "UPDATE calendar_snapshots SET creator_user_id = '' WHERE snapshot_id = ?",
+                        (sid,),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM calendar_snapshots WHERE snapshot_id = ?",
+                        (sid,),
+                    )
+                    deleted_snapshots += cur.rowcount
+
             # Clean up orphaned schools not referenced by any remaining user or share code
             cur.execute(
                 """
@@ -545,6 +966,7 @@ class TimetableDB:
             return {
                 "deleted_users": deleted_users,
                 "deleted_share_codes": deleted_codes,
+                "deleted_snapshots": deleted_snapshots,
                 "cleaned_orphan_schools": cleaned_schools,
             }
 

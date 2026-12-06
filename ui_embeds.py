@@ -108,7 +108,8 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             if info["cycle_day"]:
                 has_pe = any(x["subject"] == "PE" for x in info["lessons"])
                 icon = "👕" if has_pe else "📘"
-                tags = [f"Day {info['cycle_day']}"]
+                slot_label = info.get("cycle_label") or f"Day {info['cycle_day']}"
+                tags = [slot_label]
                 if info.get("calibration_applied"):
                     tags.append("🌀校準")
                 if info["is_compressed"]:
@@ -145,12 +146,13 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
 
     if kind == "cycle":
         day_num = int(payload["cycle_day"])
+        slot_label = payload.get("cycle_label") or f"Day {day_num}"
         lessons = payload.get("lessons") or []
         has_pe = any(x["subject"] == "PE" for x in lessons)
         reg = bell_cfg.get("regular") or {}
         split_p = int(reg.get("afternoon_start_period") or 6)
         embed = discord.Embed(
-            title=_clamp(f"📚 Day {day_num} 完整課表{' 👕' if has_pe else ''}", 256),
+            title=_clamp(f"📚 {slot_label} 完整課表{' 👕' if has_pe else ''}", 256),
             description=_clamp(f"{class_name} 班選修組合：`{electives_str}`", 1024) if electives_str else None,
             color=0xF5A623 if has_pe else 0x5865F2,
         )
@@ -175,8 +177,9 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     lessons = info.get("lessons") or []
     has_pe = any(x["subject"] == "PE" for x in lessons)
 
+    slot_label = info.get("cycle_label") or (f"Day {info['cycle_day']}" if info["cycle_day"] else "")
     if info["cycle_day"]:
-        status_pill = f"Day {info['cycle_day']}{' 👕' if has_pe else ''}"
+        status_pill = f"{slot_label}{' 👕' if has_pe else ''}"
     elif info["is_exam"]:
         status_pill = "📝 考試日"
     elif info["is_holiday"]:
@@ -199,8 +202,13 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
 
     desc_parts: list[str] = []
     if sync_banner:
-        if sync_banner.get("calendar_mode") == "offline":
+        b_mode = sync_banner.get("calendar_mode")
+        if b_mode == "offline":
             desc_parts.append("📆 **當前使用離線循環周推算引擎**（無需依賴學校官網 `.ics`）")
+        elif b_mode == "odd_even":
+            desc_parts.append("🗓️ **當前使用固定單雙周引擎**（Week A / Week B · 假期不順延）")
+        elif b_mode == "snapshot":
+            desc_parts.append("🏫 **當前使用校級不可變校曆快照**（免重複解析官網）")
         elif sync_banner.get("live_ok"):
             desc_parts.append(
                 f"✅ **已即時同步官網校曆**（循環日 `{sync_banner['cycle_days_count']}` 天 · 活動 `{sync_banner['event_ranges_count']}` 條）"
@@ -212,7 +220,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     if rel_label and rel_label not in prefix:
         meta_badges.append(f"🕒 **{rel_label}**")
     if info["cycle_day"]:
-        meta_badges.append(f"🏷️ `Day {info['cycle_day']}`")
+        meta_badges.append(f"🏷️ `{slot_label}`")
     if info.get("calibration_applied"):
         meta_badges.append("🌀 **已套用颱風/手動校準**")
     if info["is_compressed"]:
@@ -298,12 +306,24 @@ def build_setup_dashboard_embed(
     has_electives = bool(user and (user.get("electives_summary") or not ((user.get("raw_class_template") or {}).get("elective_groups"))))
     has_bell = bool(user and user.get("bell_schedule"))
 
+    has_dm = bool(user and user.get("dm_push_enabled"))
+
+    def _school_mode_desc(sch: dict[str, Any]) -> str:
+        mode = sch.get("calendar_mode")
+        if mode == "odd_even":
+            return "單雙周 (Week A/B)"
+        if mode == "snapshot":
+            return f"校曆快照 · Day 1–{sch['cycle_length']}"
+        if mode == "offline":
+            return f"離線循環周 · Day 1–{sch['cycle_length']}"
+        return f"官網 .ics · Day 1–{sch['cycle_length']}"
+
     lines = [
         f"{'✅' if has_school else '⬜'} **1. 學校校曆**："
         + (
-            f"{_clamp(school['name'] or school['short_name'], 60)}（{'官網 .ics' if school['calendar_mode'] != 'offline' else '離線循環周'} · Day 1–{school['cycle_length']}）"
+            f"{_clamp(school['name'] or school['short_name'], 60)}（{_school_mode_desc(school)}）"
             if has_school
-            else "請選「🌐 官網網址/.ics」或「📆 離線循環周（免官網）」"
+            else "可選「官網/.ics」、「離線循環周」、「單雙周 (A/B)」或「搜同校校曆庫」"
         ),
         f"{'✅' if has_timetable else '⬜'} **2. 班別課表**："
         + (
@@ -319,6 +339,12 @@ def build_setup_dashboard_embed(
         ),
         f"{'✅' if has_bell else '⬜'} **4. 鐘點／壓縮時間表**："
         + ("已設定常規與壓縮時間表" if has_bell else "預設香港標準 7 節制（可一鍵切換 7/8/9 節）"),
+        f"{'🔔' if has_dm else '🔕'} **5. 每晚私訊推送**："
+        + (
+            f"已開啟（每晚 `{_clamp(user.get('dm_push_time', '21:00'), 10)}` HKT 自動推播次日課表）"
+            if (user and has_dm)
+            else "未開啟（可一鍵啟用次日課表自動提醒）"
+        ),
     ]
 
     if user and user.get("calibration"):
