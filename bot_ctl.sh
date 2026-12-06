@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Self-contained ops helper for HK Cycle Timetable Bot (systemd --user)
+set -euo pipefail
+
+APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENV_PY="$APP_DIR/.venv/bin/python"
+ENV_FILE="$APP_DIR/.env"
+LOG_FILE="$APP_DIR/bot.log"
+SERVICE_NAME="hk-timetable-bot.service"
+SERVICE_DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME"
+
+cd "$APP_DIR"
+
+lock_perms() {
+  [[ -f "$ENV_FILE" ]] && chmod 600 "$ENV_FILE" || true
+  [[ -f "$APP_DIR/data/timetable.db" ]] && chmod 600 "$APP_DIR/data/timetable.db" || true
+}
+
+run_check() {
+  lock_perms
+  "$VENV_PY" - <<'PY'
+import os, sys
+from dotenv import load_dotenv
+
+load_dotenv()
+tok = (os.getenv("DISCORD_BOT_TOKEN") or "").strip()
+tok_ok = bool(tok) and tok != "your_discord_bot_token_here"
+print(f"[{'OK' if tok_ok else 'MISSING'}] DISCORD_BOT_TOKEN in .env")
+print(f"[INFO] DB_PATH = {os.getenv('DB_PATH', 'data/timetable.db')}")
+if not tok_ok:
+    print("Tip: Edit .env and set DISCORD_BOT_TOKEN before starting the bot.")
+    sys.exit(2)
+PY
+}
+
+install_service() {
+  mkdir -p "$(dirname "$SERVICE_DEST")"
+  sed "s|/path/to/hk-cycle-timetable-bot|$APP_DIR|g" \
+    "$APP_DIR/deploy/hk-timetable-bot.service.example" > "$SERVICE_DEST"
+  systemctl --user daemon-reload
+  echo "Installed $SERVICE_DEST"
+}
+
+ACTION="${1:-status}"
+case "$ACTION" in
+  check)
+    run_check || true
+    ;;
+  install-service)
+    install_service
+    ;;
+  start)
+    run_check
+    [[ ! -f "$SERVICE_DEST" ]] && install_service
+    systemctl --user enable --now "$SERVICE_NAME"
+    echo "Started $SERVICE_NAME"
+    ;;
+  stop)
+    systemctl --user stop "$SERVICE_NAME"
+    echo "Stopped $SERVICE_NAME"
+    ;;
+  restart)
+    run_check
+    systemctl --user daemon-reload
+    systemctl --user restart "$SERVICE_NAME"
+    echo "Restarted $SERVICE_NAME"
+    ;;
+  status)
+    systemctl --user status "$SERVICE_NAME" --no-pager || true
+    echo ""
+    run_check || true
+    ;;
+  logs)
+    touch "$LOG_FILE"
+    exec tail -n 50 -f "$LOG_FILE"
+    ;;
+  *)
+    echo "Usage: ./bot_ctl.sh {check|install-service|start|stop|restart|status|logs}"
+    exit 1
+    ;;
+esac

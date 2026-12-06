@@ -1,0 +1,94 @@
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from db import CooldownManager, TimetableDB
+
+
+class TestDBAndShare(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmpdir.name) / "test.db"
+        self.db = TimetableDB(self.db_path)
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmpdir.cleanup()
+
+    def test_dual_tier_isolation_and_shared_school_cache(self) -> None:
+        self.db.upsert_school(
+            school_key="school-a",
+            name="Alpha Secondary School",
+            short_name="ASS",
+            calendar_mode="ics",
+            cycle_ics_url="https://calendar.google.com/calendar/ical/alpha/public/basic.ics",
+            cycle_length=6,
+        )
+        self.db.update_school_cache(
+            "school-a",
+            cycle_days={"2026-12-07": 2},
+            event_ranges=[],
+            synced_at_ts=1700000000.0,
+            synced_at_local="2026-12-06 10:00 HKT",
+        )
+
+        self.db.upsert_user("1001", school_key="school-a", class_name="4A", electives_summary="CHEM / ICT")
+        self.db.upsert_user("1002", school_key="school-a", class_name="4B", electives_summary="PHY / ECON")
+
+        u1 = self.db.get_user("1001")
+        u2 = self.db.get_user("1002")
+        self.assertIsNotNone(u1)
+        self.assertIsNotNone(u2)
+        self.assertEqual(u1["electives_summary"], "CHEM / ICT")
+        self.assertEqual(u2["electives_summary"], "PHY / ECON")
+
+        active = self.db.list_active_ics_schools()
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0]["cache_cycle_days"], {"2026-12-07": 2})
+
+    def test_share_code_create_redeem_expiry_and_delete_cleanup(self) -> None:
+        self.db.upsert_school(school_key="school-b", name="Beta School", short_name="BS", calendar_mode="offline")
+        self.db.upsert_user("2001", school_key="school-b", class_name="5C")
+        code = self.db.create_share_code(
+            "2001",
+            "school-b",
+            {"template": {"class_name": "5C", "grid": {"1": [{"period": 1, "subject": "ENG"}]}}},
+        )
+        self.assertTrue(code.startswith("HK-"))
+
+        redeemed = self.db.redeem_share_code(f"  {code.lower()} ")
+        self.assertIsNotNone(redeemed)
+        self.assertEqual(redeemed["use_count"], 1)
+        self.assertEqual(redeemed["payload"]["template"]["class_name"], "5C")
+
+        # Expired code returns None
+        expired_code = self.db.create_share_code("2001", "school-b", {"template": {}}, ttl_days=-1)
+        self.assertIsNone(self.db.redeem_share_code(expired_code))
+
+        # Deleting user removes user, their share codes, and orphaned school
+        stats = self.db.delete_user_data("2001", delete_created_share_codes=True)
+        self.assertEqual(stats["deleted_users"], 1)
+        self.assertEqual(stats["deleted_share_codes"], 2)
+        self.assertEqual(stats["cleaned_orphan_schools"], 1)
+        self.assertIsNone(self.db.get_user("2001"))
+        self.assertIsNone(self.db.get_school("school-b"))
+
+    def test_orphan_school_not_deleted_if_another_user_uses_it(self) -> None:
+        self.db.upsert_school(school_key="shared-s", name="Shared School", short_name="SS")
+        self.db.upsert_user("3001", school_key="shared-s", class_name="4A")
+        self.db.upsert_user("3002", school_key="shared-s", class_name="4A")
+        stats = self.db.delete_user_data("3001")
+        self.assertEqual(stats["cleaned_orphan_schools"], 0)
+        self.assertIsNotNone(self.db.get_school("shared-s"))
+
+    def test_cooldown_manager(self) -> None:
+        cd = CooldownManager()
+        self.assertEqual(cd.check_and_touch("u1", "pdf", 10.0), 0.0)
+        rem = cd.check_and_touch("u1", "pdf", 10.0)
+        self.assertGreater(rem, 0.0)
+        self.assertEqual(cd.check_and_touch("u2", "pdf", 10.0), 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

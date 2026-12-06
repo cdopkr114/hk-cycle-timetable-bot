@@ -1,37 +1,48 @@
 #!/usr/bin/env python3
 """
 schedule_engine.py
-Generic Hong Kong secondary school rotating cycle-day (.ics) calendar & timetable engine.
-
-- Zero external API keys: fetches standard public iCalendar (.ics) feeds using Python stdlib.
-- Fully config-driven via JSON (see examples/timetable.example.json).
-- Supports arbitrary N-day cycles (Day 1..N), regular & compressed bell schedules,
-  smart "next school day" detection, and graceful offline cache fallback.
+Dual-primary Hong Kong secondary school calendar & rotating cycle-day engine:
+1. Public .ics / Google Calendar auto-discovery (with SSRF guard + 6h SQLite cache).
+2. Co-primary Offline Cycle Calculator (built-in HK holidays + custom holidays/exams/compressed).
+3. 1-Tap Typhoon / Black Rainstorm Day Calibration (overrides Day X from an anchor date
+   on BOTH offline and .ics schools, with 1-click reset back to official .ics).
+4. Backward-compatible single-JSON config mode preserved alongside multi-user SQLite mode.
 """
 
 from __future__ import annotations
 
+import hashlib
+import html
 import json
 import os
 import re
 import time
-import urllib.request
+import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from db import TimetableDB
+from hk_holidays import HK_PUBLIC_HOLIDAYS, get_default_bell_schedule, merge_subject_metadata
+from ssrf_guard import MAX_ICS_BYTES, safe_fetch_text, validate_public_https_url
+
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "examples" / "timetable.example.json"
 CACHE_PATH = BASE_DIR / ".calendar_cache.json"
 
-HTTP_TIMEOUT_SECONDS = 15
 WEEKDAY_ZH = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
 
 HOLIDAY_KEYWORDS = (
     "holiday",
     "vacation",
-    "day after",
+    "day after learning",
+    "day after parents",
+    "day after sports",
+    "day after christmas",
+    "day after mid-autumn",
+    "day after open",
+    "day following",
     "christmas",
     "boxing day",
     "new year",
@@ -47,6 +58,30 @@ HOLIDAY_KEYWORDS = (
     "chung yeung",
     "national day",
     "mid-autumn",
+    "假期",
+    "放假",
+    "公眾假期",
+    "教師發展日",
+    "補假",
+)
+
+COMPRESSED_KEYWORDS = (
+    "compressed",
+    "壓縮",
+    "压缩",
+    "shortened timetable",
+    "half-day timetable",
+)
+
+EXAM_KEYWORDS = (
+    "examination",
+    "term test",
+    "exam",
+    "考試",
+    "考试",
+    "統測",
+    "统测",
+    "測驗週",
 )
 
 
@@ -68,15 +103,6 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
     if not p.is_absolute():
         p = BASE_DIR / p
     return json.loads(p.read_text(encoding="utf-8"))
-
-
-def _http_get_text(url: str, timeout: int = HTTP_TIMEOUT_SECONDS) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (HK-Cycle-Timetable-Bot)"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
 
 
 def _unescape_ics_text(text: str) -> str:
@@ -161,18 +187,566 @@ def parse_ics_events(raw_ics: str, min_date_iso: str = "2025-09-01") -> list[dic
 def _classify_event_tags(summary: str) -> list[str]:
     low = summary.lower()
     tags: list[str] = []
-    if "compressed" in low:
+    if any(kw in low for kw in COMPRESSED_KEYWORDS):
         tags.append("compressed")
     if any(kw in low for kw in HOLIDAY_KEYWORDS):
         tags.append("holiday")
-    if "examination" in low or "term test" in low or "exam" in low:
+    if any(kw in low for kw in EXAM_KEYWORDS):
         tags.append("exam")
     if not tags:
         tags.append("school_event")
     return tags
 
 
-def _load_cache() -> dict[str, Any] | None:
+NON_CYCLE_DAY_RE = re.compile(
+    r"\b(?:sports\s*day|open\s*day|speech\s*day|swimming\s*gala|athletics|camp\s*day|picnic\s*day|parents|holiday|day\s*after|day\s*following)\b",
+    re.I,
+)
+
+
+def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, int]:
+    cycle_days: dict[str, int] = {}
+    for ev in events:
+        summary = ev["summary"].strip()
+        m_explicit = re.match(r"^(?:Cycle\s*)?Day\s*([1-9]|1[0-4])\b", summary, re.I)
+        if m_explicit:
+            day_num = int(m_explicit.group(1))
+        else:
+            if NON_CYCLE_DAY_RE.search(summary):
+                continue
+            m = re.search(r"\bDay\s*([1-9]|1[0-4])\b", summary, re.I)
+            if not m:
+                continue
+            day_num = int(m.group(1))
+        if not (1 <= day_num <= 14):
+            continue
+        d_cur = date.fromisoformat(ev["start"])
+        d_end = date.fromisoformat(ev["end"])
+        while d_cur <= d_end:
+            cycle_days[d_cur.isoformat()] = day_num
+            d_cur += timedelta(days=1)
+    return cycle_days
+
+
+def _build_event_ranges(events: list[dict[str, str]]) -> list[dict[str, Any]]:
+    event_ranges: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for ev in events:
+        key = (ev["start"], ev["end"], ev["summary"])
+        if key in seen:
+            continue
+        seen.add(key)
+        event_ranges.append(
+            {
+                "start": ev["start"],
+                "end": ev["end"],
+                "summary": ev["summary"],
+                "tags": _classify_event_tags(ev["summary"]),
+            }
+        )
+    return event_ranges
+
+
+def _google_cal_id_to_ics(cal_id: str) -> str:
+    cleaned = urllib.parse.unquote(cal_id.strip())
+    encoded = urllib.parse.quote(cleaned, safe="")
+    return f"https://calendar.google.com/calendar/ical/{encoded}/public/basic.ics"
+
+
+def _extract_candidate_ics_urls(page_url: str, body_text: str) -> list[str]:
+    """Extract candidate public .ics URLs from an HTML page or Google Calendar embed URL."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(url_str: str) -> None:
+        u = html.unescape(url_str.strip().strip("'\""))
+        if u.startswith("webcal://"):
+            u = "https://" + u[len("webcal://"):]
+        if not u or u in seen:
+            return
+        try:
+            validate_public_https_url(u, resolve_dns=False)
+        except Exception:
+            return
+        seen.add(u)
+        candidates.append(u)
+
+    parsed_page = urllib.parse.urlsplit(page_url)
+    # 1. If page_url itself is a Google Calendar embed URL
+    if "calendar.google.com" in parsed_page.netloc.lower() and "/embed" in parsed_page.path:
+        qs = urllib.parse.parse_qs(parsed_page.query)
+        for src in qs.get("src", []):
+            _add(_google_cal_id_to_ics(src))
+
+    # 2. Direct .ics or webcal:// links in HTML/JS
+    for raw_m in re.findall(r"(?:https?|webcal)://[^\s'\"<>]+?\.ics(?:\?[^\s'\"<>]*)?", body_text, re.I):
+        _add(raw_m)
+
+    # 3. Google Calendar embed iframes in HTML
+    for iframe_url in re.findall(r"https://calendar\.google\.com/calendar/embed\?[^\s'\"<>]+", body_text, re.I):
+        unescaped = html.unescape(iframe_url)
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(unescaped).query)
+        for src in qs.get("src", []):
+            _add(_google_cal_id_to_ics(src))
+
+    # 4. Raw Google calendar IDs in HTML/JS (e.g. FullCalendar googleCalendarId)
+    for cal_id in re.findall(r"['\"]([A-Za-z0-9._%+-]+@(?:group\.calendar|import\.calendar)\.google\.com|[^'\"\s]+@gmail\.com)['\"]", body_text):
+        _add(_google_cal_id_to_ics(cal_id))
+
+    return candidates
+
+
+def make_school_key(identifier: str) -> str:
+    raw = (identifier or "").strip().lower()
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    parsed = urllib.parse.urlsplit(raw)
+    host = (parsed.hostname or raw).lower()
+    host_slug = re.sub(r"[^a-z0-9]+", "-", host).strip("-")[:24] or "school"
+    return f"{host_slug}-{digest}"
+
+
+def discover_school_ics(raw_url: str) -> dict[str, Any]:
+    """
+    Auto-discover public cycle & event .ics feeds from either:
+    - a direct .ics URL
+    - a Google Calendar embed URL
+    - a school calendar webpage (HTML + up to 5 same-origin scripts)
+    Enforces SSRF validation on every network request.
+    """
+    url = (raw_url or "").strip()
+    if url.startswith("webcal://"):
+        url = "https://" + url[len("webcal://"):]
+    validate_public_https_url(url, resolve_dns=True)
+
+    res = safe_fetch_text(url, max_bytes=MAX_ICS_BYTES)
+    final_url = res.final_url
+    body = res.body
+
+    # Case 1: URL directly returned an iCalendar feed
+    if "BEGIN:VCALENDAR" in body[:500]:
+        events = parse_ics_events(body)
+        cycle_days = _extract_cycle_days_from_events(events)
+        if not cycle_days:
+            raise ValueError("已抓到 `.ics` 日曆檔，但裡面沒有偵測到 `Day 1–N` 循環日標記；若此連結僅含假期/活動，請改用「離線循環周推算」配合使用。")
+        cycle_len = max(cycle_days.values())
+        parsed = urllib.parse.urlsplit(final_url)
+        host_label = parsed.hostname or "School"
+        return {
+            "school_key": make_school_key(final_url),
+            "name_hint": host_label,
+            "calendar_page_url": final_url,
+            "cycle_ics_url": final_url,
+            "events_ics_url": "",
+            "cycle_length": max(2, cycle_len),
+            "cycle_days_count": len(cycle_days),
+            "events_count": 0,
+            "cycle_days": cycle_days,
+            "event_ranges": [],
+        }
+
+    candidates = _extract_candidate_ics_urls(final_url, body)
+
+    # Scan up to 5 same-origin external JS files (e.g. FullCalendar custom.js)
+    if len(candidates) < 2:
+        base_host = (urllib.parse.urlsplit(final_url).hostname or "").lower()
+        script_srcs = re.findall(r"<script[^>]+src=['\"]([^'\"]+)['\"]", body, re.I)
+        scanned = 0
+        for src in script_srcs:
+            if scanned >= 5:
+                break
+            abs_js = urllib.parse.urljoin(final_url, html.unescape(src.strip()))
+            js_host = (urllib.parse.urlsplit(abs_js).hostname or "").lower()
+            if js_host != base_host:
+                continue
+            scanned += 1
+            try:
+                js_res = safe_fetch_text(abs_js, timeout=6)
+                for c in _extract_candidate_ics_urls(abs_js, js_res.body):
+                    if c not in candidates:
+                        candidates.append(c)
+            except Exception:
+                continue
+
+    if not candidates:
+        raise ValueError(
+            "在這個網頁沒有偵測到公開的 `.ics` 或 Google 日曆訂閱源（可能使用了內網登入、動態渲染或純 PDF 校曆）。\n"
+            "💡 建議直接使用 **「📆 離線循環周推算」**，只需填循環天數與今天是 Day X，一樣精準又免官網！"
+        )
+
+    probed: list[tuple[str, list[dict[str, str]], dict[str, int]]] = []
+    for cand_url in candidates[:4]:
+        try:
+            feed = safe_fetch_text(cand_url, max_bytes=MAX_ICS_BYTES)
+        except Exception:
+            continue
+        if "BEGIN:VCALENDAR" not in feed.body[:1000]:
+            continue
+        evs = parse_ics_events(feed.body)
+        c_days = _extract_cycle_days_from_events(evs)
+        probed.append((cand_url, evs, c_days))
+
+    cycle_entries = [item for item in probed if item[2]]
+    if not cycle_entries:
+        raise ValueError(
+            "找到了公開日曆連結，但裡面沒有包含 `Day 1–N` 循環日資料。\n"
+            "💡 建議改用 **「📆 離線循環周推算」**，搭配內建香港假期即可精準推算！"
+        )
+
+    cycle_ics_url, _, best_cycle_days = max(cycle_entries, key=lambda x: len(x[2]))
+    events_ics_url = ""
+    best_event_ranges: list[dict[str, Any]] = []
+    other_entries = [item for item in probed if item[0] != cycle_ics_url and item[1]]
+    if other_entries:
+        events_ics_url, raw_evs, _ = max(other_entries, key=lambda x: len(x[1]))
+        best_event_ranges = _build_event_ranges(raw_evs)
+
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    page_title = re.sub(r"\s+", " ", html.unescape(title_m.group(1))).strip() if title_m else ""
+    parsed = urllib.parse.urlsplit(final_url)
+    host_name = parsed.hostname or "School"
+    name_hint = page_title[:48] if page_title else host_name
+    cycle_len = max(best_cycle_days.values())
+
+    return {
+        "school_key": make_school_key(cycle_ics_url),
+        "name_hint": name_hint,
+        "calendar_page_url": final_url,
+        "cycle_ics_url": cycle_ics_url,
+        "events_ics_url": events_ics_url,
+        "cycle_length": max(2, cycle_len),
+        "cycle_days_count": len(best_cycle_days),
+        "events_count": len(best_event_ranges),
+        "cycle_days": best_cycle_days,
+        "event_ranges": best_event_ranges,
+    }
+
+
+def sync_school_calendar(db: TimetableDB, school_key: str, *, force: bool = False) -> dict[str, Any]:
+    """Sync a school's public .ics feeds into SQLite cache (respecting TTL, graceful fallback)."""
+    school = db.get_school(school_key)
+    if school is None:
+        return {
+            "synced_at_ts": 0,
+            "synced_at_local": "尚未設定學校",
+            "cycle_days_count": 0,
+            "event_ranges_count": 0,
+            "cycle_days": {},
+            "event_ranges": [],
+            "live_ok": False,
+            "last_error": "找不到學校資料",
+        }
+
+    if school["calendar_mode"] == "offline":
+        return {
+            "synced_at_ts": school["synced_at_ts"],
+            "synced_at_local": "離線循環推算引擎（免官網）",
+            "cycle_days_count": 0,
+            "event_ranges_count": 0,
+            "cycle_days": {},
+            "event_ranges": [],
+            "live_ok": True,
+            "last_error": "",
+        }
+
+    ttl = int(school.get("cache_ttl_seconds") or 21600)
+    now_ts = time.time()
+    cached_days = school.get("cache_cycle_days") or {}
+    cached_events = school.get("cache_events") or []
+
+    if (
+        not force
+        and school.get("synced_at_ts")
+        and (now_ts - float(school["synced_at_ts"])) < ttl
+        and cached_days
+    ):
+        return {
+            "synced_at_ts": school["synced_at_ts"],
+            "synced_at_local": school.get("synced_at_local") or "快取中",
+            "cycle_days_count": len(cached_days),
+            "event_ranges_count": len(cached_events),
+            "cycle_days": cached_days,
+            "event_ranges": cached_events,
+            "live_ok": True,
+            "last_error": "",
+        }
+
+    cycle_url = (school.get("cycle_ics_url") or "").strip()
+    events_url = (school.get("events_ics_url") or "").strip()
+    if not cycle_url:
+        return {
+            "synced_at_ts": school["synced_at_ts"],
+            "synced_at_local": school.get("synced_at_local") or "未配置 .ics",
+            "cycle_days_count": len(cached_days),
+            "event_ranges_count": len(cached_events),
+            "cycle_days": cached_days,
+            "event_ranges": cached_events,
+            "live_ok": False,
+            "last_error": "尚未設定循環日 .ics 連結",
+        }
+
+    try:
+        cycle_res = safe_fetch_text(cycle_url, max_bytes=MAX_ICS_BYTES)
+        cycle_days = _extract_cycle_days_from_events(parse_ics_events(cycle_res.body))
+        if not cycle_days and cached_days:
+            cycle_days = cached_days
+
+        event_ranges = cached_events
+        if events_url:
+            ev_res = safe_fetch_text(events_url, max_bytes=MAX_ICS_BYTES)
+            event_ranges = _build_event_ranges(parse_ics_events(ev_res.body))
+
+        synced_local = get_local_now().strftime("%Y-%m-%d %H:%M HKT")
+        db.update_school_cache(
+            school_key,
+            cycle_days=cycle_days,
+            event_ranges=event_ranges,
+            synced_at_ts=now_ts,
+            synced_at_local=synced_local,
+            last_error="",
+        )
+        return {
+            "synced_at_ts": now_ts,
+            "synced_at_local": synced_local,
+            "cycle_days_count": len(cycle_days),
+            "event_ranges_count": len(event_ranges),
+            "cycle_days": cycle_days,
+            "event_ranges": event_ranges,
+            "live_ok": True,
+            "last_error": "",
+        }
+    except Exception as err:
+        err_msg = str(err)[:160]
+        if cached_days:
+            db.update_school_cache(
+                school_key,
+                cycle_days=cached_days,
+                event_ranges=cached_events,
+                synced_at_ts=float(school.get("synced_at_ts") or 0),
+                synced_at_local=school.get("synced_at_local") or "離線快取",
+                last_error=err_msg,
+            )
+        return {
+            "synced_at_ts": float(school.get("synced_at_ts") or 0),
+            "synced_at_local": school.get("synced_at_local") or "同步失敗",
+            "cycle_days_count": len(cached_days),
+            "event_ranges_count": len(cached_events),
+            "cycle_days": cached_days,
+            "event_ranges": cached_events,
+            "live_ok": False,
+            "last_error": err_msg,
+        }
+
+
+# ---------- Co-primary Offline Cycle Engine & Typhoon Calibration ----------
+
+
+def parse_flexible_date(raw: str) -> date:
+    """Parse YYYY-MM-DD or unpadded YYYY-M-D strings safely."""
+    s = (raw or "").strip()
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if not m:
+        raise ValueError(f"日期格式無效：{raw!r}（請使用 YYYY-MM-DD）")
+    return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def parse_date_ranges_text(raw_text: str, default_label: str = "學校假期") -> list[dict[str, str]]:
+    """
+    Parse user-entered date or range strings, e.g.:
+      '2026-12-21..2027-01-01 聖誕假期, 2027-2-2 學校旅行日'
+    into [{'start': 'YYYY-MM-DD', 'end': 'YYYY-MM-DD', 'label': '...'}].
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    items: list[dict[str, str]] = []
+    tokens = [t.strip() for t in re.split(r"[,;\n]+", text) if t.strip()]
+    for tok in tokens:
+        m = re.match(
+            r"^(\d{4}-\d{1,2}-\d{1,2})\s*(?:\.\.|~|至|to|-)\s*(\d{4}-\d{1,2}-\d{1,2})(?:\s+(.*))?$",
+            tok,
+            re.I,
+        )
+        if m:
+            d1 = parse_flexible_date(m.group(1))
+            d2 = parse_flexible_date(m.group(2))
+            if d2 < d1:
+                d1, d2 = d2, d1
+            lbl = (m.group(3) or default_label).strip()
+            items.append({"start": d1.isoformat(), "end": d2.isoformat(), "label": lbl})
+            continue
+        m_single = re.match(r"^(\d{4}-\d{1,2}-\d{1,2})(?:\s+(.*))?$", tok)
+        if m_single:
+            d1 = parse_flexible_date(m_single.group(1))
+            lbl = (m_single.group(2) or default_label).strip()
+            items.append({"start": d1.isoformat(), "end": d1.isoformat(), "label": lbl})
+    return items
+
+
+def expand_date_ranges(ranges: list[dict[str, str]], max_days_per_range: int = 60) -> list[str]:
+    """Expand inclusive date range dicts into sorted deduplicated ISO date strings."""
+    dates: set[str] = set()
+    for r in ranges:
+        cur = parse_flexible_date(r["start"])
+        end = parse_flexible_date(r["end"])
+        if end < cur:
+            cur, end = end, cur
+        steps = 0
+        while cur <= end and steps < max_days_per_range:
+            dates.add(cur.isoformat())
+            cur += timedelta(days=1)
+            steps += 1
+    return sorted(dates)
+
+
+def _build_date_lookup(ranges: list[dict[str, str]]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for r in ranges:
+        try:
+            cur = date.fromisoformat(r["start"])
+            end = date.fromisoformat(r["end"])
+        except Exception:
+            continue
+        lbl = str(r.get("label") or "").strip()
+        while cur <= end:
+            out.setdefault(cur.isoformat(), [])
+            if lbl and lbl not in out[cur.isoformat()]:
+                out[cur.isoformat()].append(lbl)
+            cur += timedelta(days=1)
+    return out
+
+
+def compute_offline_cycle_day(
+    target_date: date,
+    offline_cfg: dict[str, Any],
+    calibration: dict[str, Any] | None = None,
+    *,
+    ics_events: list[dict[str, Any]] | None = None,
+) -> tuple[int | None, list[str], set[str]]:
+    """
+    Deterministically compute (cycle_day, events, tags) for *target_date* using an
+    anchor date/day, weekends, optional HK public holidays, custom holidays/exams/compressed
+    dates, and optional Typhoon/Black Rainstorm calibration.
+    """
+    cycle_len = int((calibration or {}).get("cycle_length") or offline_cfg.get("cycle_length") or 6)
+    cycle_len = max(2, min(cycle_len, 14))
+    school_weekdays = set(offline_cfg.get("school_weekdays") or [0, 1, 2, 3, 4])
+
+    use_hk_holidays = bool(offline_cfg.get("use_hk_holidays", True))
+    holiday_ranges = list(offline_cfg.get("holidays") or [])
+    if use_hk_holidays:
+        holiday_ranges = HK_PUBLIC_HOLIDAYS + holiday_ranges
+
+    holiday_map = _build_date_lookup(holiday_ranges)
+    exam_map = _build_date_lookup(list(offline_cfg.get("exams") or []))
+    compressed_map = _build_date_lookup(list(offline_cfg.get("compressed") or []))
+    suspended_set = set((calibration or {}).get("suspended_dates") or [])
+
+    # Merge any .ics event ranges (e.g. when calibrating on top of an .ics school)
+    ics_holiday_dates: set[str] = set()
+    ics_exam_dates: set[str] = set()
+    ics_compressed_dates: set[str] = set()
+    ics_event_map: dict[str, list[str]] = {}
+    for ev in ics_events or []:
+        try:
+            cur = date.fromisoformat(ev["start"])
+            end = date.fromisoformat(ev["end"])
+        except Exception:
+            continue
+        ev_tags = set(ev.get("tags") or [])
+        while cur <= end:
+            iso_c = cur.isoformat()
+            ics_event_map.setdefault(iso_c, []).append(ev["summary"])
+            if "holiday" in ev_tags:
+                ics_holiday_dates.add(iso_c)
+            if "exam" in ev_tags:
+                ics_exam_dates.add(iso_c)
+            if "compressed" in ev_tags:
+                ics_compressed_dates.add(iso_c)
+            cur += timedelta(days=1)
+
+    def _is_school_day(d: date) -> bool:
+        iso_d = d.isoformat()
+        if d.weekday() not in school_weekdays:
+            return False
+        if iso_d in holiday_map or iso_d in ics_holiday_dates:
+            return False
+        if iso_d in exam_map or iso_d in ics_exam_dates:
+            return False
+        if iso_d in suspended_set:
+            return False
+        return True
+
+    target_iso = target_date.isoformat()
+    events: list[str] = []
+    tags: set[str] = set()
+
+    if target_iso in suspended_set:
+        events.append("🌀 颱風／黑雨／特別停課校準日")
+        tags.add("holiday")
+    if target_iso in holiday_map:
+        events.extend(holiday_map[target_iso])
+        tags.add("holiday")
+    if target_iso in exam_map:
+        events.extend(exam_map[target_iso])
+        tags.add("exam")
+    if target_iso in compressed_map:
+        events.extend(compressed_map[target_iso])
+        tags.add("compressed")
+    if target_iso in ics_event_map:
+        for s in ics_event_map[target_iso]:
+            if s not in events:
+                events.append(s)
+    if target_iso in ics_holiday_dates:
+        tags.add("holiday")
+    if target_iso in ics_exam_dates:
+        tags.add("exam")
+    if target_iso in ics_compressed_dates:
+        tags.add("compressed")
+
+    if not _is_school_day(target_date):
+        return None, events, tags
+
+    # Pick anchor: calibration takes precedence on or after calibration anchor_date
+    anchor_str = offline_cfg.get("anchor_date")
+    anchor_day = offline_cfg.get("anchor_day")
+    if calibration and calibration.get("anchor_date") and calibration.get("anchor_day"):
+        cal_anchor_d = date.fromisoformat(calibration["anchor_date"])
+        if target_date >= cal_anchor_d or not anchor_str:
+            anchor_str = calibration["anchor_date"]
+            anchor_day = calibration["anchor_day"]
+
+    if not anchor_str or not anchor_day:
+        return None, events, tags
+
+    anchor_d = date.fromisoformat(str(anchor_str))
+    anchor_day_int = int(anchor_day)
+
+    # Guard excessive lookback/lookahead > 420 days
+    if abs((target_date - anchor_d).days) > 420:
+        return None, events, tags
+
+    steps = 0
+    if target_date > anchor_d:
+        cur = anchor_d + timedelta(days=1)
+        while cur <= target_date:
+            if _is_school_day(cur):
+                steps += 1
+            cur += timedelta(days=1)
+    elif target_date < anchor_d:
+        cur = anchor_d - timedelta(days=1)
+        while cur >= target_date:
+            if _is_school_day(cur):
+                steps -= 1
+            cur -= timedelta(days=1)
+
+    computed_day = ((anchor_day_int - 1 + steps) % cycle_len) + 1
+    return computed_day, events, tags
+
+
+# ---------- Legacy & Unified Runtime Schedule Resolution ----------
+
+
+def _load_legacy_cache() -> dict[str, Any] | None:
     if not CACHE_PATH.exists():
         return None
     try:
@@ -185,10 +759,10 @@ def _load_cache() -> dict[str, Any] | None:
 
 
 def sync_calendar(config: dict[str, Any], force: bool = False) -> dict[str, Any]:
-    """Fetch public cycle & event .ics feeds defined in config, with atomic local caching."""
+    """Backward-compatible single-JSON .ics sync (for standalone CLI / example config)."""
     school_cfg = config.get("school") or {}
     ttl = int(school_cfg.get("cache_ttl_seconds") or 21600)
-    existing = _load_cache()
+    existing = _load_legacy_cache()
     now_ts = time.time()
 
     if (
@@ -202,53 +776,26 @@ def sync_calendar(config: dict[str, Any], force: bool = False) -> dict[str, Any]
 
     cycle_url = str(school_cfg.get("cycle_ics_url") or "").strip()
     events_url = str(school_cfg.get("events_ics_url") or "").strip()
-    if not cycle_url or "example_" in cycle_url:
+    if not cycle_url or "example_" in cycle_url or "example.edu.hk" in str(school_cfg.get("calendar_page_url", "")):
         return {
             "synced_at_ts": now_ts,
-            "synced_at_local": "示例配置模式（尚未設定真實 .ics）",
+            "synced_at_local": "示例配置模式",
             "cycle_days_count": 0,
             "event_ranges_count": 0,
             "cycle_days": {},
             "event_ranges": [],
             "live_ok": False,
-            "last_error": "未配置學校公開 .ics 連結",
+            "last_error": "示例模式",
         }
 
     try:
-        cycle_raw = _http_get_text(cycle_url)
-        cycle_events = parse_ics_events(cycle_raw)
-        student_events = parse_ics_events(_http_get_text(events_url)) if events_url else []
-
-        cycle_days: dict[str, int] = {}
-        for ev in cycle_events:
-            m = re.search(r"\bDay\s*([1-9]\d?)\b", ev["summary"], re.I)
-            if not m:
-                continue
-            day_num = int(m.group(1))
-            d_cur = date.fromisoformat(ev["start"])
-            d_end = date.fromisoformat(ev["end"])
-            while d_cur <= d_end:
-                cycle_days[d_cur.isoformat()] = day_num
-                d_cur += timedelta(days=1)
-
-        event_ranges: list[dict[str, Any]] = []
-        seen: set[tuple[str, str, str]] = set()
-        for ev in student_events:
-            key = (ev["start"], ev["end"], ev["summary"])
-            if key in seen:
-                continue
-            seen.add(key)
-            event_ranges.append(
-                {
-                    "start": ev["start"],
-                    "end": ev["end"],
-                    "summary": ev["summary"],
-                    "tags": _classify_event_tags(ev["summary"]),
-                }
-            )
-
+        cycle_raw = safe_fetch_text(cycle_url, max_bytes=MAX_ICS_BYTES).body
+        cycle_days = _extract_cycle_days_from_events(parse_ics_events(cycle_raw))
+        event_ranges = _build_event_ranges(
+            parse_ics_events(safe_fetch_text(events_url, max_bytes=MAX_ICS_BYTES).body)
+        ) if events_url else []
         now_local = get_local_now()
-        payload: dict[str, Any] = {
+        payload = {
             "synced_at_ts": now_ts,
             "synced_at_local": now_local.strftime("%Y-%m-%d %H:%M HKT"),
             "cycle_days_count": len(cycle_days),
@@ -295,6 +842,7 @@ def _resolve_lessons(config: dict[str, Any], cycle_day: int, compressed: bool) -
                 "subject": str(item["subject"]),
                 "teacher": str(item.get("teacher", "")),
                 "room": str(item.get("room", "")),
+                "note": str(item.get("note", "")),
             }
         )
     resolved.sort(key=lambda x: x["period"])
@@ -308,17 +856,48 @@ def get_day_info(
 ) -> dict[str, Any]:
     d = date.fromisoformat(target) if isinstance(target, str) else target
     iso = d.isoformat()
+    school_cfg = config.get("school") or {}
+    calendar_mode = school_cfg.get("calendar_mode", "ics")
+    offline_cfg = config.get("offline_config") or {}
+    calibration = config.get("calibration")
     cal_data = cal if cal is not None else sync_calendar(config, force=False)
-    cycle_days = cal_data.get("cycle_days") or {}
     event_ranges = cal_data.get("event_ranges") or []
 
-    cycle_day = cycle_days.get(iso)
-    events: list[str] = []
-    tags: set[str] = set()
-    for ev in event_ranges:
-        if ev["start"] <= iso <= ev["end"]:
-            events.append(ev["summary"])
-            tags.update(ev.get("tags") or [])
+    calibration_applied = False
+    if calendar_mode == "offline":
+        cycle_day, events, tags = compute_offline_cycle_day(
+            d,
+            offline_cfg,
+            calibration=calibration,
+            ics_events=[],
+        )
+        calibration_applied = bool(
+            calibration
+            and calibration.get("anchor_date")
+            and d >= date.fromisoformat(calibration["anchor_date"])
+        )
+    elif calibration and calibration.get("anchor_date") and d >= date.fromisoformat(calibration["anchor_date"]):
+        # Typhoon / Black Rain manual calibration overrides .ics cycle day from anchor_date onward
+        cycle_day, events, tags = compute_offline_cycle_day(
+            d,
+            {
+                "cycle_length": school_cfg.get("cycle_length") or len(config.get("cycle_days") or {}) or 6,
+                "use_hk_holidays": not bool(event_ranges),
+                "school_weekdays": [0, 1, 2, 3, 4],
+            },
+            calibration=calibration,
+            ics_events=event_ranges,
+        )
+        calibration_applied = True
+    else:
+        cycle_days = cal_data.get("cycle_days") or {}
+        cycle_day = cycle_days.get(iso)
+        events = []
+        tags = set()
+        for ev in event_ranges:
+            if ev["start"] <= iso <= ev["end"]:
+                events.append(ev["summary"])
+                tags.update(ev.get("tags") or [])
 
     is_weekend = d.weekday() >= 5
     is_holiday = "holiday" in tags
@@ -340,6 +919,8 @@ def get_day_info(
         "tip": tip,
         "synced_at_local": cal_data.get("synced_at_local", "未知"),
         "live_ok": cal_data.get("live_ok", True),
+        "calibration_applied": calibration_applied,
+        "calendar_mode": calendar_mode,
     }
 
 
@@ -433,20 +1014,20 @@ def _relative_label(delta_days: int) -> str:
     return f"{delta_days} 天後" if delta_days > 0 else f"{abs(delta_days)} 天前"
 
 
-def build_schedule_payload(
+def _build_payload_with_cal(
     config: dict[str, Any],
+    cal: dict[str, Any],
     mode: str = "next_school",
     custom: str = "",
     now_dt: datetime | None = None,
+    sync_banner: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build structured view payload for Discord Embed rendering."""
     current = now_dt or get_local_now()
     today = current.date()
     custom_q = (custom or "").strip()
 
     if custom_q:
         q_low = custom_q.lower()
-        cal = sync_calendar(config, force=False)
         m_day = re.fullmatch(r"(?:day\s*|d\s*)([1-9]\d?)", q_low)
         if m_day:
             day_num = int(m_day.group(1))
@@ -454,7 +1035,7 @@ def build_schedule_payload(
                 return {
                     "kind": "error",
                     "mode": "custom",
-                    "message": f"設定檔裡找不到 `Day {day_num}` 的課表哦。",
+                    "message": f"你的課表裡找不到 `Day {day_num}` 哦。",
                     "synced_at_local": cal.get("synced_at_local", "未知"),
                 }
             return {
@@ -478,7 +1059,11 @@ def build_schedule_payload(
             m_md = re.fullmatch(r"(\d{1,2})[-/.月](\d{1,2})日?", custom_q)
             if m_md:
                 month, day_val = int(m_md.group(1)), int(m_md.group(2))
-                year = (today.year if month >= 9 else today.year + 1) if today.month >= 9 else (today.year - 1 if month >= 9 else today.year)
+                year = (
+                    (today.year if month >= 9 else today.year + 1)
+                    if today.month >= 9
+                    else (today.year - 1 if month >= 9 else today.year)
+                )
                 try:
                     target = date(year, month, day_val)
                 except ValueError:
@@ -505,27 +1090,6 @@ def build_schedule_payload(
         }
 
     mode_key = (mode or "next_school").strip().lower()
-    if mode_key == "refresh":
-        cal = sync_calendar(config, force=True)
-        res = find_next_school_day(config, now_dt=current, cal=cal)
-        return {
-            "kind": "single",
-            "mode": "refresh",
-            "heading_prefix": "🎒 下一個上課天",
-            "relative_label": "今天（上課中）" if res["is_today_ongoing"] else _relative_label(res["delta_days"]),
-            "info": res["info"],
-            "intervening_events": res["intervening_events"],
-            "not_found": res["not_found"],
-            "sync_banner": {
-                "live_ok": bool(cal.get("live_ok")),
-                "synced_at_local": cal.get("synced_at_local", "未知"),
-                "cycle_days_count": cal.get("cycle_days_count", 0),
-                "event_ranges_count": cal.get("event_ranges_count", 0),
-                "last_error": cal.get("last_error", ""),
-            },
-        }
-
-    cal = sync_calendar(config, force=False)
     if mode_key == "week":
         return {
             "kind": "week",
@@ -534,7 +1098,7 @@ def build_schedule_payload(
             "end_date": (today + timedelta(days=6)).isoformat(),
             "days": [get_day_info(config, today + timedelta(days=i), cal=cal) for i in range(7)],
             "synced_at_local": cal.get("synced_at_local", "未知"),
-            "sync_banner": None,
+            "sync_banner": sync_banner,
         }
 
     if mode_key in ("today", "tomorrow", "day_after"):
@@ -548,17 +1112,123 @@ def build_schedule_payload(
             "relative_label": _relative_label(offset),
             "info": info,
             "intervening_events": [],
-            "sync_banner": None,
+            "sync_banner": sync_banner,
         }
 
     res = find_next_school_day(config, now_dt=current, cal=cal)
     return {
         "kind": "single",
-        "mode": "next_school",
+        "mode": "refresh" if sync_banner is not None else "next_school",
         "heading_prefix": "🎒 下一個上課天",
         "relative_label": "今天（上課中）" if res["is_today_ongoing"] else _relative_label(res["delta_days"]),
         "info": res["info"],
         "intervening_events": res["intervening_events"],
         "not_found": res["not_found"],
-        "sync_banner": None,
+        "sync_banner": sync_banner,
     }
+
+
+def build_schedule_payload(
+    config: dict[str, Any],
+    mode: str = "next_school",
+    custom: str = "",
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    """Backward-compatible single-JSON schedule payload builder."""
+    mode_key = (mode or "next_school").strip().lower()
+    if mode_key == "refresh" and not (custom or "").strip():
+        cal = sync_calendar(config, force=True)
+        banner = {
+            "live_ok": bool(cal.get("live_ok")),
+            "synced_at_local": cal.get("synced_at_local", "未知"),
+            "cycle_days_count": cal.get("cycle_days_count", 0),
+            "event_ranges_count": cal.get("event_ranges_count", 0),
+            "last_error": cal.get("last_error", ""),
+        }
+        return _build_payload_with_cal(config, cal, mode="next_school", custom="", now_dt=now_dt, sync_banner=banner)
+    cal = sync_calendar(config, force=False)
+    return _build_payload_with_cal(config, cal, mode=mode, custom=custom, now_dt=now_dt, sync_banner=None)
+
+
+def build_runtime_user_config(user: dict[str, Any], school: dict[str, Any] | None) -> dict[str, Any]:
+    """Combine SQLite user and school records into a unified schedule config dictionary."""
+    bell = user.get("bell_schedule") or get_default_bell_schedule("hk_7p")
+    subjects = merge_subject_metadata(user.get("subjects"))
+    return {
+        "school": {
+            "school_key": (school or {}).get("school_key", ""),
+            "name": (school or {}).get("name") or "未設定學校",
+            "short_name": (school or {}).get("short_name") or (school or {}).get("name") or "學校",
+            "calendar_mode": (school or {}).get("calendar_mode", "offline"),
+            "cycle_length": (school or {}).get("cycle_length", 6),
+        },
+        "student": {
+            "class_name": user.get("class_name", ""),
+            "homeroom": user.get("homeroom", ""),
+            "electives_summary": user.get("electives_summary", ""),
+        },
+        "bell_schedule": bell,
+        "subjects": subjects,
+        "cycle_days": user.get("cycle_days") or {},
+        "day_tips": user.get("day_tips") or {},
+        "offline_config": (school or {}).get("offline_config") or {},
+        "calibration": user.get("calibration"),
+    }
+
+
+def build_user_schedule_payload(
+    db: TimetableDB,
+    discord_user_id: str | int,
+    *,
+    mode: str = "next_school",
+    custom: str = "",
+    now_dt: datetime | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """
+    Build structured schedule payload + runtime user_config for a Discord user in SQLite.
+    Returns (payload, runtime_config). runtime_config is None if user has no profile yet.
+    """
+    user = db.get_user(discord_user_id)
+    if user is None:
+        return {"kind": "unconfigured"}, None
+
+    school = db.get_school(user["school_key"]) if user.get("school_key") else None
+    runtime_cfg = build_runtime_user_config(user, school)
+    mode_key = (mode or "next_school").strip().lower()
+    custom_q = (custom or "").strip()
+
+    sync_banner: dict[str, Any] | None = None
+    if school is None:
+        cal = {
+            "synced_at_ts": 0,
+            "synced_at_local": "尚未設定校曆",
+            "cycle_days_count": 0,
+            "event_ranges_count": 0,
+            "cycle_days": {},
+            "event_ranges": [],
+            "live_ok": False,
+        }
+    elif mode_key == "refresh" and not custom_q:
+        cal = sync_school_calendar(db, school["school_key"], force=True)
+        sync_banner = {
+            "live_ok": bool(cal.get("live_ok")),
+            "synced_at_local": cal.get("synced_at_local", "未知"),
+            "cycle_days_count": cal.get("cycle_days_count", 0),
+            "event_ranges_count": cal.get("event_ranges_count", 0),
+            "last_error": cal.get("last_error", ""),
+            "calendar_mode": school.get("calendar_mode", "ics"),
+        }
+    else:
+        cal = sync_school_calendar(db, school["school_key"], force=False)
+
+    payload = _build_payload_with_cal(
+        runtime_cfg,
+        cal,
+        mode=("next_school" if (mode_key == "refresh" and not custom_q) else mode),
+        custom=custom_q,
+        now_dt=now_dt,
+        sync_banner=sync_banner,
+    )
+    payload["calibration_active"] = bool(user.get("calibration"))
+    payload["calendar_mode"] = (school or {}).get("calendar_mode", "unconfigured")
+    return payload, runtime_cfg

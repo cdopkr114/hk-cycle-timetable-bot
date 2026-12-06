@@ -1,0 +1,167 @@
+import io
+import unittest
+
+from timetable_parser import (
+    parse_ai_json_timetable,
+    parse_period_and_time,
+    parse_timetable_pdf,
+    parse_timetable_tables,
+    resolve_template_with_electives,
+)
+
+
+def _build_minimal_pdf_with_text(lines: list[str]) -> bytes:
+    """Create a tiny valid single-page PDF containing plain text for pdfplumber smoke tests."""
+    content_ops = ["BT", "/F1 10 Tf", "50 750 Td"]
+    for idx, line in enumerate(lines):
+        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        if idx == 0:
+            content_ops.append(f"({escaped}) Tj")
+        else:
+            content_ops.append(f"0 -14 Td ({escaped}) Tj")
+    content_ops.append("ET")
+    stream_bytes = "\n".join(content_ops).encode("latin-1", errors="replace")
+
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        f"4 0 obj << /Length {len(stream_bytes)} >> stream\n".encode("ascii") + stream_bytes + b"\nendstream endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(buf.tell())
+        buf.write(obj)
+    xref_pos = buf.tell()
+    buf.write(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.write(f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    return buf.getvalue()
+
+
+class TestTimetableParser(unittest.TestCase):
+    def test_glued_period_and_time_normalization(self) -> None:
+        self.assertEqual(parse_period_and_time("108:30-09:15"), (1, "08:30-09:15"))
+        self.assertEqual(parse_period_and_time("P2\n09:3009:15"), (2, "09:30-09:15"))
+        self.assertEqual(parse_period_and_time("3\n10:20\n-\n11:05"), (3, "10:20-11:05"))
+        self.assertEqual(parse_period_and_time("Recess 09:15-09:30"), (None, ""))
+        self.assertEqual(parse_period_and_time("Lunch 12:50-13:55"), (None, ""))
+
+    def test_dirty_table_parsing_and_special_room_override_preservation(self) -> None:
+        main_table = [
+            ["Period / Time", "Day 1", "Day 2", "Day 3"],
+            ["108:30-09:15", "Elective 1\nCHEM: R302", "CS\nT04\nR301", "ENG\nT02\nR301"],
+            ["Recess\n09:15-09:30", "Break", "Break", "Break"],
+            ["2\n09:3010:15", "ENG", "Elective 1", "PE"],
+            # Split sub-row without period/time (teacher/room split vertically)
+            ["", "T02\nR301", "", "T08/T10\nPLGR"],
+            ["3\n10:20-11:05", "ENGO\nT02/T09\nR301/R501", "MATH\nT03\nR301", "CHIN\nT01\nR301"],
+            ["Lunch 12:50-13:55", "Lunch", "Lunch", "Lunch"],
+        ]
+        legend_table = [
+            ["Group", "Subject", "Teacher", "Room"],
+            ["Elective 1", "CHEM", "T05", "C.LAB"],
+            ["Elective 1", "PHY", "T09", "P.LAB"],
+        ]
+
+        parsed = parse_timetable_tables(
+            [main_table, legend_table],
+            full_text="Class: 4A\nHomeroom: R301",
+        )
+        self.assertTrue(parsed["ok"])
+        tpl = parsed["template"]
+        self.assertEqual(tpl["class_name"], "4A")
+        self.assertEqual(tpl["homeroom"], "R301")
+        self.assertIn("Elective 1", tpl["elective_groups"])
+
+        # Resolve with CHEM -> Day 1 P1 MUST keep R302 override, Day 2 P2 MUST use C.LAB!
+        resolved = resolve_template_with_electives(tpl, {"Elective 1": "CHEM"})
+        d1_p1 = resolved["cycle_days"]["1"][0]
+        d2_p2 = resolved["cycle_days"]["2"][1]
+        self.assertEqual(d1_p1["subject"], "CHEM")
+        self.assertEqual(d1_p1["room"], "R302")
+        self.assertEqual(d1_p1["teacher"], "T05")
+        self.assertEqual(d2_p2["subject"], "CHEM")
+        self.assertEqual(d2_p2["room"], "C.LAB")
+
+        # Dual teacher / dual room preserved on ENGO & PE
+        d1_p3 = resolved["cycle_days"]["1"][2]
+        self.assertEqual(d1_p3["subject"], "ENGO")
+        self.assertEqual(d1_p3["teacher"], "T02/T09")
+        self.assertEqual(d1_p3["room"], "R301/R501")
+
+        d3_p2 = resolved["cycle_days"]["3"][1]
+        self.assertEqual(d3_p2["subject"], "PE")
+        self.assertEqual(d3_p2["teacher"], "T08/T10")
+        self.assertEqual(d3_p2["room"], "PLGR")
+        self.assertIn("體育課", resolved["day_tips"]["3"])
+
+    def test_low_confidence_image_like_pdf_guides_to_track_b(self) -> None:
+        pdf_bytes = _build_minimal_pdf_with_text(["Scanned Image Placeholder"])
+        res = parse_timetable_pdf(pdf_bytes)
+        self.assertFalse(res["ok"])
+        self.assertIn("免費 AI 轉 JSON", res["error"])
+
+    def test_track_b_ai_json_parser_with_fences_and_overrides(self) -> None:
+        raw_ai = """```json
+        {
+          "class_name": "5B",
+          "homeroom": "R402",
+          "cycle_length": 6,
+          "elective_groups": {
+            "Elective 1": [
+              {"subject": "CHEM", "teacher": "T05", "room": "C.LAB"},
+              {"subject": "BIO", "teacher": "T12", "room": "B.LAB"}
+            ]
+          },
+          "grid": {
+            "1": [
+              {"period": 1, "subject": "Elective 1", "room_override": {"CHEM": "R402"}},
+              {"period": 2, "subject": "ENG", "teacher": "T02", "room": "R402"}
+            ],
+            "2": [
+              {"period": 1, "subject": "Elective 1"},
+              {"period": 2, "subject": "MATH", "teacher": "T03", "room": "R402"}
+            ]
+          }
+        }
+        ```"""
+        parsed = parse_ai_json_timetable(raw_ai)
+        self.assertTrue(parsed["ok"])
+        resolved = resolve_template_with_electives(parsed["template"], {"Elective 1": "CHEM"})
+        self.assertEqual(resolved["cycle_days"]["1"][0]["room"], "R402")
+        self.assertEqual(resolved["cycle_days"]["2"][0]["room"], "C.LAB")
+
+        bad = parse_ai_json_timetable("{not valid json")
+        self.assertFalse(bad["ok"])
+        self.assertIn("JSON 格式有誤", bad["error"])
+
+    def test_single_line_dual_teacher_room_dot_time_and_day_key_variants(self) -> None:
+        self.assertEqual(parse_period_and_time("1\n8.30-9.15"), (1, "08:30-09:15"))
+        main_table = [
+            ["Period", "Day 1", "Day 2", "Day 3"],
+            ["1\n8.30-9.15", "ENGO T02/T09 R301/R501", "ENG T02 R301", "CHIN T01 R301"],
+            ["2\n9.30-10.15", "MATH T03 R301", "CS T04 R301", "PE T08/T10 PLGR"],
+        ]
+        parsed = parse_timetable_tables([main_table], full_text="Class: 4A\nHomeroom: R301")
+        self.assertTrue(parsed["ok"])
+        d1_p1 = parsed["template"]["grid"]["1"][0]
+        self.assertEqual(d1_p1["subject"], "ENGO")
+        self.assertEqual(d1_p1["teacher"], "T02/T09")
+        self.assertEqual(d1_p1["room"], "R301/R501")
+
+        ai_variant = parse_ai_json_timetable(
+            '{"class_name": "4C", "grid": {"Day 1": [{"period": 1, "subject": "ENG"}], "D2": [{"period": 1, "subject": "MATH"}]}}'
+        )
+        self.assertTrue(ai_variant["ok"])
+        self.assertIn("1", ai_variant["template"]["grid"])
+        self.assertIn("2", ai_variant["template"]["grid"])
+
+
+if __name__ == "__main__":
+    unittest.main()

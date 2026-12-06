@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
 bot.py
-HK Cycle Timetable Bot — Discord slash-command timetable bot with rich Embed cards
-and interactive dual-dropdown view switcher.
+HK Cycle Timetable Bot v2.0 — Single-process Python + SQLite Discord bot tailored
+for Hong Kong secondary schools (Day 1–N cycle days, compressed timetables,
+dual-track zero-AI-cost import, offline cycle engine + Typhoon calibration, and
+10-second classmate share codes).
 """
 
 from __future__ import annotations
@@ -15,359 +17,444 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
+from db import CooldownManager, TimetableDB
 from schedule_engine import (
-    build_schedule_payload,
-    compact_lesson_chain,
+    build_user_schedule_payload,
     get_local_now,
-    load_config,
-    sync_calendar,
+    sync_school_calendar,
 )
+from timetable_parser import (
+    MAX_PDF_BYTES,
+    parse_ai_json_timetable,
+    parse_timetable_pdf,
+)
+from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
+from ui_setup import (
+    CalibrationModal,
+    CalibrationView,
+    ElectivePickerView,
+    SetupDashboardView,
+    apply_demo_profile,
+    apply_template_to_user,
+)
+
+MAX_JSON_BYTES = 512 * 1024  # 512 KB
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
     ("next_school", "下一個上課天（預設）", "🎒", "自動定位最近一個上課日（放學後自動切換下一天）"),
-    ("today", "今天", "📅", "查看今天的官方校曆與個人課表"),
-    ("tomorrow", "明天", "🌅", "查看明天的官方校曆與個人課表"),
-    ("day_after", "後天", "🗓️", "查看後天的官方校曆與個人課表"),
+    ("today", "今天", "📅", "查看今天的校曆與個人課表"),
+    ("tomorrow", "明天", "🌅", "查看明天的校曆與個人課表"),
+    ("day_after", "後天", "🗓️", "查看後天的校曆與個人課表"),
     ("week", "本周（未來 7 天）", "📆", "按天分欄速覽未來 7 天活動與課表"),
     ("refresh", "刷新官網校曆", "🔄", "立即直連學校公開日曆源重新抓取最新數據"),
 ]
 
 
-def _format_lesson_row(lesson: dict[str, Any], config: dict[str, Any]) -> str:
-    subjects_cfg = config.get("subjects") or {}
-    homeroom = (config.get("student") or {}).get("homeroom", "")
-    subj = lesson["subject"]
-    meta = subjects_cfg.get(subj) or {}
-    zh = meta.get("name", subj)
-    emoji = meta.get("emoji", "📘")
-    room = lesson.get("room", "")
-    teacher = lesson.get("teacher", "")
-    room_badge = f"**`📍{room}`**" if room and room != homeroom else f"`{room}`"
-    teacher_part = f" · {teacher}" if teacher else ""
-    return f"`P{lesson['period']} {lesson['time']}` {emoji} **{subj}** {zh} · {room_badge}{teacher_part}"
+class TimetableBotClient(discord.Client):
+    """Discord client handling one-time idempotent slash command sync in setup_hook()."""
 
+    def __init__(
+        self,
+        *,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        allowed_channel_ids: set[int] | None = None,
+        dev_guild_id: int | None = None,
+    ) -> None:
+        super().__init__(intents=discord.Intents.default())
+        self.db = db
+        self.cooldowns = cooldowns
+        self.allowed_channel_ids = allowed_channel_ids or set()
+        self.dev_guild_id = dev_guild_id
+        self.tree = app_commands.CommandTree(self)
+        self._synced = False
+        self._bg_task: asyncio.Task[Any] | None = None
+        self._register_commands()
 
-def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any]) -> discord.Embed:
-    """Render structured schedule payload into a clean, mobile-friendly Discord Embed card."""
-    school_cfg = config.get("school") or {}
-    student_cfg = config.get("student") or {}
-    subjects_cfg = config.get("subjects") or {}
-    bell_cfg = config.get("bell_schedule") or {}
+    def _is_channel_allowed(self, interaction: discord.Interaction) -> bool:
+        if not self.allowed_channel_ids or interaction.guild is None:
+            return True
+        return interaction.channel_id in self.allowed_channel_ids
 
-    short_school = school_cfg.get("short_name") or school_cfg.get("name") or "School"
-    class_name = student_cfg.get("class_name", "")
-    homeroom = student_cfg.get("homeroom", "")
-    electives_str = student_cfg.get("electives_summary", "")
-    author_line = f"📅 {short_school} {class_name} 班即時校曆" + (f" · 班房 {homeroom}" if homeroom else "")
+    def _register_commands(self) -> None:
+        db = self.db
+        cooldowns = self.cooldowns
 
-    kind = payload.get("kind", "single")
-    sync_banner = payload.get("sync_banner")
+        class UnconfiguredView(discord.ui.View):
+            def __init__(self, owner_id: str) -> None:
+                super().__init__(timeout=300)
+                self.owner_id = owner_id
 
-    if kind == "error":
-        embed = discord.Embed(
-            title="📅 校曆查詢提示",
-            description=payload.get("message", "未能識別該日期。"),
-            color=0xF5A623,
+            @discord.ui.button(label="🛠️ 開啟 20 秒設定精靈", style=discord.ButtonStyle.primary)
+            async def open_setup_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+                if str(interaction.user.id) != self.owner_id:
+                    await interaction.response.send_message("請自行敲 `/setup` 開啟設定精靈哦！", ephemeral=True)
+                    return
+                user = db.get_user(self.owner_id)
+                school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+                await interaction.response.send_message(
+                    embed=build_setup_dashboard_embed(user, school),
+                    view=SetupDashboardView(db, self.owner_id, cooldowns),
+                    ephemeral=True,
+                )
+
+            @discord.ui.button(label="✨ 一鍵載入虛構示例體驗", style=discord.ButtonStyle.success)
+            async def load_demo_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+                if str(interaction.user.id) != self.owner_id:
+                    await interaction.response.send_message("請自行點擊體驗哦！", ephemeral=True)
+                    return
+                apply_demo_profile(db, self.owner_id)
+                payload, runtime_cfg = await asyncio.to_thread(
+                    build_user_schedule_payload,
+                    db,
+                    self.owner_id,
+                    mode="next_school",
+                    now_dt=get_local_now(),
+                )
+                await interaction.response.edit_message(
+                    content="✨ **已載入示例課表！** 隨時可敲 `/setup` 換成你自己的學校與課表。",
+                    embed=build_timetable_embed(payload, runtime_cfg),
+                    view=TimetableView(owner_id=self.owner_id, active_mode="next_school"),
+                )
+
+        class TimetableSelect(discord.ui.Select):
+            def __init__(self, owner_id: str, active_mode: str = "next_school") -> None:
+                self.owner_id = owner_id
+                options = [
+                    discord.SelectOption(
+                        label=label,
+                        value=val,
+                        emoji=emoji,
+                        description=desc,
+                        default=(val == active_mode),
+                    )
+                    for val, label, emoji, desc in TIMETABLE_MENU_OPTIONS
+                ]
+                super().__init__(
+                    placeholder="📋 切換課表視角（預設下一個上課天 / 本周 / 刷新）...",
+                    min_values=1,
+                    max_values=1,
+                    options=options,
+                )
+
+            async def callback(self, select_interaction: discord.Interaction) -> None:
+                if str(select_interaction.user.id) != self.owner_id:
+                    await select_interaction.response.send_message(
+                        "這是另一位同學的課表卡片，自己敲 `/timetable` 就能查你的課表哦！",
+                        ephemeral=True,
+                    )
+                    return
+                chosen = self.values[0]
+                if chosen == "refresh":
+                    wait_s = cooldowns.check_and_touch(self.owner_id, "ics_refresh", 10.0)
+                    if wait_s > 0:
+                        await select_interaction.response.send_message(
+                            f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！",
+                            ephemeral=True,
+                        )
+                        return
+
+                await select_interaction.response.defer()
+                payload, runtime_cfg = await asyncio.to_thread(
+                    build_user_schedule_payload,
+                    db,
+                    self.owner_id,
+                    mode=chosen,
+                    custom="",
+                    now_dt=get_local_now(),
+                )
+                embed = build_timetable_embed(payload, runtime_cfg)
+                next_active = "next_school" if chosen == "refresh" else chosen
+                await select_interaction.edit_original_response(
+                    embed=embed,
+                    view=TimetableView(owner_id=self.owner_id, active_mode=next_active),
+                )
+
+        class TimetableView(discord.ui.View):
+            def __init__(self, owner_id: str, active_mode: str = "next_school") -> None:
+                super().__init__(timeout=900)
+                self.owner_id = owner_id
+                self.add_item(TimetableSelect(owner_id=owner_id, active_mode=active_mode))
+
+            @discord.ui.button(label="🌀 颱風/校準 Day", style=discord.ButtonStyle.secondary, row=1)
+            async def quick_calibrate_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+                if str(interaction.user.id) != self.owner_id:
+                    await interaction.response.send_message("請自行敲 `/calibrate` 校準你自己的課表哦！", ephemeral=True)
+                    return
+                await interaction.response.send_modal(CalibrationModal(db, self.owner_id))
+
+        @self.tree.command(
+            name="setup",
+            description="20 秒手機設定精靈：綁定校曆（官網/離線）、上傳課表 PDF、AI 轉 JSON 或輸入分享碼",
         )
-        embed.set_footer(text=f"🌐 同步於 {payload.get('synced_at_local', '未知')}")
-        return embed
-
-    if kind == "week":
-        days_list: list[dict[str, Any]] = payload.get("days") or []
-        start_s = str(payload.get("start_date", ""))[5:]
-        end_s = str(payload.get("end_date", ""))[5:]
-        desc = f"{class_name} 班個人課表" + (f"（選修：`{electives_str}` · 班房 `{homeroom}`）" if electives_str else "")
-        embed = discord.Embed(
-            title=f"📆 未來 7 天即時校曆速覽（{start_s} ~ {end_s}）",
-            description=desc,
-            color=0x7C8CFF,
+        @app_commands.rename(pdf="課表pdf", json_file="json檔案", share_code="同班分享碼")
+        @app_commands.describe(
+            pdf="可選：直接上傳學校班別課表 PDF（上限 2 MB，零 AI 費用自動識別選修）",
+            json_file="可選：上傳由免費 AI 轉好的課表 .json 檔案（上限 512 KB）",
+            share_code="可選：貼上同班同學的分享碼（例如 HK-7F3K9A），10 秒套用！",
         )
-        embed.set_author(name=author_line)
+        async def slash_setup(
+            interaction: discord.Interaction,
+            pdf: discord.Attachment | None = None,
+            json_file: discord.Attachment | None = None,
+            share_code: str | None = None,
+        ) -> None:
+            if not self._is_channel_allowed(interaction):
+                await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
+                return
 
-        for idx, info in enumerate(days_list):
-            short_d = info["date"][5:]
-            wd = info["weekday"]
-            today_mark = " · 今天" if idx == 0 else ""
+            uid = str(interaction.user.id)
 
-            if info["cycle_day"]:
-                has_pe = any(x["subject"] == "PE" for x in info["lessons"])
-                icon = "👕" if has_pe else "📘"
-                tags = [f"Day {info['cycle_day']}"]
-                if info["is_compressed"]:
-                    tags.append("⏱️壓縮")
-                if has_pe:
-                    tags.append("體育課")
-                tag_txt = " · ".join(tags)
-            elif info["is_exam"]:
-                icon, tag_txt = "📝", "考試日"
-            elif info["is_holiday"]:
-                icon, tag_txt = "🛏️", "假期"
-            elif info["events"] and not info["is_weekend"]:
-                icon, tag_txt = "🎉", "校園活動"
-            elif info["is_weekend"]:
-                icon, tag_txt = "🟢", ("週末活動" if info["events"] else "週末")
+            # Fast-path 1: 10-second classmate share code
+            if share_code and share_code.strip():
+                redeemed = db.redeem_share_code(share_code)
+                if redeemed is None:
+                    await interaction.response.send_message(
+                        "⚠️ 找不到這個分享碼，或該分享碼已過期／已被刪除。",
+                        ephemeral=True,
+                    )
+                    return
+                tpl = (redeemed["payload"] or {}).get("template") or {}
+                _, needs_picker = apply_template_to_user(db, uid, tpl, school_key=redeemed["school_key"] or None)
+                if needs_picker:
+                    await interaction.response.send_message(
+                        f"✅ **成功套用同班分享碼 `{redeemed['code']}`！**\n👇 請點選你自己的選修科目，按確認即完成設定：",
+                        view=ElectivePickerView(db, uid, tpl, cooldowns),
+                        ephemeral=True,
+                    )
+                else:
+                    user = db.get_user(uid)
+                    school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+                    await interaction.response.send_message(
+                        f"✅ **成功套用同班分享碼 `{redeemed['code']}`！** 現在直接敲 `/timetable` 就能查課表啦！",
+                        embed=build_setup_dashboard_embed(user, school),
+                        view=SetupDashboardView(db, uid, cooldowns),
+                        ephemeral=True,
+                    )
+                return
+
+            # Fast-path 2: Track A PDF upload
+            if pdf is not None:
+                wait_s = cooldowns.check_and_touch(uid, "pdf_parse", 12.0)
+                if wait_s > 0:
+                    await interaction.response.send_message(f"⏳ 請 `{wait_s}` 秒後再上傳 PDF。", ephemeral=True)
+                    return
+                if pdf.size > MAX_PDF_BYTES:
+                    await interaction.response.send_message(
+                        "⚠️ PDF 檔案超過 `2 MB` 上限，請只匯出課表那一頁再上傳！",
+                        ephemeral=True,
+                    )
+                    return
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                raw_bytes = await pdf.read()
+                parsed = await asyncio.to_thread(parse_timetable_pdf, raw_bytes)
+                if not parsed["ok"]:
+                    await interaction.followup.send(
+                        f"⚠️ **PDF 解析未完整**：\n{parsed['error']}",
+                        view=SetupDashboardView(db, uid, cooldowns),
+                        ephemeral=True,
+                    )
+                    return
+                tpl = parsed["template"]
+                _, needs_picker = apply_template_to_user(db, uid, tpl)
+                warn_txt = ("\n⚠️ " + "\n⚠️ ".join(parsed["warnings"])) if parsed.get("warnings") else ""
+                if needs_picker:
+                    await interaction.followup.send(
+                        f"✅ **PDF 課表解析成功！**（識別出 `{len(tpl['grid'])}` 個循環日、共 `{len(tpl['elective_groups'])}` 組選修）{warn_txt}\n"
+                        "👇 請點選你的個人選修科目：",
+                        view=ElectivePickerView(db, uid, tpl, cooldowns),
+                        ephemeral=True,
+                    )
+                else:
+                    user = db.get_user(uid)
+                    school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+                    await interaction.followup.send(
+                        f"✅ **PDF 課表匯入成功！**（識別出 `{len(tpl['grid'])}` 個循環日）{warn_txt}",
+                        embed=build_setup_dashboard_embed(user, school),
+                        view=SetupDashboardView(db, uid, cooldowns),
+                        ephemeral=True,
+                    )
+                return
+
+            # Fast-path 3: Track B .json file upload
+            if json_file is not None:
+                if json_file.size > MAX_JSON_BYTES:
+                    await interaction.response.send_message("⚠️ JSON 檔案過大（上限 512 KB）。", ephemeral=True)
+                    return
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                raw_txt = (await json_file.read()).decode("utf-8", errors="replace")
+                parsed = parse_ai_json_timetable(raw_txt)
+                if not parsed["ok"]:
+                    await interaction.followup.send(f"⚠️ **JSON 匯入失敗**：{parsed['error']}", ephemeral=True)
+                    return
+                tpl = parsed["template"]
+                _, needs_picker = apply_template_to_user(db, uid, tpl)
+                if needs_picker:
+                    await interaction.followup.send(
+                        "✅ **JSON 課表匯入成功！** 👇 請點選你的個人選修科目：",
+                        view=ElectivePickerView(db, uid, tpl, cooldowns),
+                        ephemeral=True,
+                    )
+                else:
+                    user = db.get_user(uid)
+                    school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+                    await interaction.followup.send(
+                        "✅ **JSON 課表匯入成功！**",
+                        embed=build_setup_dashboard_embed(user, school),
+                        view=SetupDashboardView(db, uid, cooldowns),
+                        ephemeral=True,
+                    )
+                return
+
+            # Default: open private dashboard
+            user = db.get_user(uid)
+            school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+            await interaction.response.send_message(
+                embed=build_setup_dashboard_embed(user, school),
+                view=SetupDashboardView(db, uid, cooldowns),
+                ephemeral=True,
+            )
+
+        @self.tree.command(
+            name="timetable",
+            description="即時校曆與循環課表卡片（預設下一個上課天，下拉可選今天/明天/後天/本周/刷新）",
+        )
+        @app_commands.rename(option="選項", custom="指定日期", private="僅自己可見")
+        @app_commands.describe(
+            option="下拉選擇視角（留空預設顯示「下一個上課天」）",
+            custom="可選：手動輸入 Day 3、12-07 或 2027-01-05",
+            private="設為 True 時只有你自己看得到（社恐友善模式）",
+        )
+        @app_commands.choices(
+            option=[
+                app_commands.Choice(name="🎒 下一個上課天（預設）", value="next_school"),
+                app_commands.Choice(name="📅 今天", value="today"),
+                app_commands.Choice(name="🌅 明天", value="tomorrow"),
+                app_commands.Choice(name="🗓️ 後天", value="day_after"),
+                app_commands.Choice(name="📆 本周（未來 7 天）", value="week"),
+                app_commands.Choice(name="🔄 刷新官網校曆", value="refresh"),
+            ]
+        )
+        async def slash_timetable(
+            interaction: discord.Interaction,
+            option: app_commands.Choice[str] | None = None,
+            custom: str | None = None,
+            private: bool = False,
+        ) -> None:
+            if not self._is_channel_allowed(interaction):
+                await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
+                return
+
+            uid = str(interaction.user.id)
+            mode_val = option.value if option is not None else "next_school"
+            if mode_val == "refresh":
+                wait_s = cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
+                if wait_s > 0:
+                    await interaction.response.send_message(f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", ephemeral=True)
+                    return
+
+            await interaction.response.defer(thinking=True, ephemeral=private)
+            payload, runtime_cfg = await asyncio.to_thread(
+                build_user_schedule_payload,
+                db,
+                uid,
+                mode=mode_val,
+                custom=(custom or "").strip(),
+                now_dt=get_local_now(),
+            )
+            embed = build_timetable_embed(payload, runtime_cfg)
+            if payload.get("kind") == "unconfigured":
+                await interaction.followup.send(embed=embed, view=UnconfiguredView(uid), ephemeral=True)
+                return
+
+            active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
+            await interaction.followup.send(
+                embed=embed,
+                view=TimetableView(owner_id=uid, active_mode=active),
+                ephemeral=private,
+            )
+
+        @self.tree.command(
+            name="calibrate",
+            description="🌀 颱風／黑雨／特別停課後一鍵手動校準今天是 Day X（或恢復跟隨官網）",
+        )
+        async def slash_calibrate(interaction: discord.Interaction) -> None:
+            if not self._is_channel_allowed(interaction):
+                await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
+                return
+            uid = str(interaction.user.id)
+            if db.get_user(uid) is None:
+                await interaction.response.send_message(
+                    "你還沒有設定課表哦！請先輸入 `/setup` 完成 20 秒設定。",
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.send_message(
+                "🌀 **颱風／黑雨後循環日校準面板**：",
+                view=CalibrationView(db, uid),
+                ephemeral=True,
+            )
+
+    async def periodic_ics_refresh_loop(self) -> None:
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                schools = await asyncio.to_thread(self.db.list_active_ics_schools)
+                for sch in schools:
+                    if self.is_closed():
+                        break
+                    await asyncio.to_thread(sync_school_calendar, self.db, sch["school_key"], force=False)
+                    await asyncio.sleep(2)
+            except Exception as err:
+                print(f"⚠️ Background sync warning: {err}")
+            await asyncio.sleep(6 * 3600)
+
+    async def setup_hook(self) -> None:
+        if not self._synced:
+            if self.dev_guild_id:
+                guild_obj = discord.Object(id=self.dev_guild_id)
+                self.tree.copy_global_to(guild=guild_obj)
+                await self.tree.sync(guild=guild_obj)
             else:
-                icon, tag_txt = "📌", "常規日"
+                await self.tree.sync()
+            self._synced = True
+        if self._bg_task is None or self._bg_task.done():
+            self._bg_task = asyncio.create_task(self.periodic_ics_refresh_loop())
 
-            val_lines: list[str] = [f"📌 {ev}" for ev in info["events"][:2]]
-            if info["lessons"]:
-                val_lines.append(f"📚 {compact_lesson_chain(info['lessons'], subjects_cfg)}")
-            if not val_lines:
-                val_lines.append("🛏️ 休息日")
+    async def on_ready(self) -> None:
+        print(f"✅ HK Cycle Timetable Bot online as {self.user}")
 
-            embed.add_field(
-                name=f"{icon} {short_d}（{wd}{today_mark}）｜ {tag_txt}",
-                value="\n".join(val_lines)[:1024],
-                inline=False,
-            )
-
-        embed.set_footer(text=f"🌐 同步於 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換")
-        return embed
-
-    if kind == "cycle":
-        day_num = int(payload["cycle_day"])
-        lessons = payload.get("lessons") or []
-        has_pe = any(x["subject"] == "PE" for x in lessons)
-        reg = bell_cfg.get("regular") or {}
-        split_p = int(reg.get("afternoon_start_period") or 6)
-        embed = discord.Embed(
-            title=f"📚 Day {day_num} 完整課表{' 👕' if has_pe else ''}",
-            description=f"{class_name} 班選修組合：`{electives_str}`" if electives_str else None,
-            color=0xF5A623 if has_pe else 0x5865F2,
-        )
-        embed.set_author(name=author_line)
-        morning = [_format_lesson_row(x, config) for x in lessons if x["period"] < split_p]
-        afternoon = [_format_lesson_row(x, config) for x in lessons if x["period"] >= split_p]
-        if morning:
-            embed.add_field(name=reg.get("morning_label", "☀️ 上午課表"), value="\n".join(morning), inline=False)
-        if afternoon:
-            embed.add_field(name=reg.get("afternoon_label", "🌤️ 下午課表"), value="\n".join(afternoon), inline=False)
-        if payload.get("tip"):
-            embed.add_field(name="💡 課表小提醒", value=payload["tip"], inline=False)
-        embed.set_footer(text=f"🌐 同步於 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換")
-        return embed
-
-    # Single-day card
-    info = payload["info"]
-    short_d = info["date"][5:]
-    wd = info["weekday"]
-    prefix = payload.get("heading_prefix", "📅 校曆")
-    rel_label = payload.get("relative_label", "")
-    lessons = info.get("lessons") or []
-    has_pe = any(x["subject"] == "PE" for x in lessons)
-
-    if info["cycle_day"]:
-        status_pill = f"Day {info['cycle_day']}{' 👕' if has_pe else ''}"
-    elif info["is_exam"]:
-        status_pill = "📝 考試日"
-    elif info["is_holiday"]:
-        status_pill = "🛏️ 假期"
-    elif info["events"] and not info["is_weekend"]:
-        status_pill = "🎉 校園活動"
-    elif info["is_weekend"]:
-        status_pill = "🟢 週末"
-    else:
-        status_pill = "常規日"
-
-    if info["is_exam"]:
-        color = 0x7C8CFF
-    elif info["is_holiday"] or (info["is_weekend"] and not info["cycle_day"]):
-        color = 0x6BCB77
-    elif has_pe or info["is_compressed"]:
-        color = 0xF5A623
-    else:
-        color = 0x5865F2
-
-    desc_parts: list[str] = []
-    if sync_banner:
-        if sync_banner.get("live_ok"):
-            desc_parts.append(
-                f"✅ **已即時同步官網校曆**（循環日 `{sync_banner['cycle_days_count']}` 天 · 活動 `{sync_banner['event_ranges_count']}` 條）"
-            )
-        else:
-            desc_parts.append(f"⚠️ 同步提示：`{sync_banner.get('last_error') or '使用本地快取'}`")
-
-    meta_badges: list[str] = []
-    if rel_label and rel_label not in prefix:
-        meta_badges.append(f"🕒 **{rel_label}**")
-    if info["cycle_day"]:
-        meta_badges.append(f"🏷️ `Day {info['cycle_day']}`")
-    if info["is_compressed"]:
-        meta_badges.append("⏱️ **壓縮時間表**")
-    if info["is_exam"]:
-        meta_badges.append("📝 **考試日程**")
-    if info["is_holiday"]:
-        meta_badges.append("🛏️ **假期**")
-    if meta_badges:
-        desc_parts.append(" ｜ ".join(meta_badges))
-
-    if payload.get("not_found"):
-        desc_parts.append("🌴 未來 60 天內暫無常規循環上課日（或尚未設定學校公開 `.ics` 連結）。")
-
-    if info["events"]:
-        desc_parts.append("\n".join(f"> 📌 **{ev}**" for ev in info["events"]))
-
-    if info["is_compressed"]:
-        cmp_note = (bell_cfg.get("compressed") or {}).get("summary_note")
-        if cmp_note:
-            desc_parts.append(f"⏱️ *{cmp_note}*")
-
-    intervening = payload.get("intervening_events") or []
-    if intervening:
-        iv_lines = [
-            f"> 🔔 `{item['short_date']}（{item['weekday']}）` {' / '.join(item['events'])}"
-            for item in intervening
-        ]
-        desc_parts.append("**期間特別校曆日程（非循環課表日）：**\n" + "\n".join(iv_lines))
-
-    embed = discord.Embed(
-        title=f"{prefix} · {short_d}（{wd}）｜ {status_pill}",
-        description="\n".join(desc_parts) if desc_parts else None,
-        color=color,
-    )
-    embed.set_author(name=author_line)
-
-    if lessons:
-        if info["is_compressed"] and (bell_cfg.get("compressed") or {}).get("sections"):
-            for sec in bell_cfg["compressed"]["sections"]:
-                p_set = set(sec.get("periods") or [])
-                rows = [_format_lesson_row(x, config) for x in lessons if x["period"] in p_set]
-                if rows:
-                    embed.add_field(name=sec["label"], value="\n".join(rows), inline=False)
-        else:
-            reg = bell_cfg.get("regular") or {}
-            split_p = int(reg.get("afternoon_start_period") or 6)
-            morning = [_format_lesson_row(x, config) for x in lessons if x["period"] < split_p]
-            afternoon = [_format_lesson_row(x, config) for x in lessons if x["period"] >= split_p]
-            if morning:
-                embed.add_field(name=reg.get("morning_label", "☀️ 上午課表"), value="\n".join(morning), inline=False)
-            if afternoon:
-                embed.add_field(name=reg.get("afternoon_label", "🌤️ 下午課表"), value="\n".join(afternoon), inline=False)
-        if info.get("tip"):
-            embed.add_field(name="💡 課表小提醒", value=info["tip"], inline=False)
-    else:
-        if info["is_holiday"]:
-            rest_msg = "🛏️ 今天是假期，無需按循環課表上課。"
-        elif info["is_exam"]:
-            rest_msg = "📝 今天是考試日程，請按考卷時間表應考。"
-        elif info["is_weekend"] and info["events"]:
-            rest_msg = "🟢 今天是週末無常規課表（上方為公開校曆活動記錄，請依學校通告為準）。"
-        elif info["events"]:
-            rest_msg = "🎒 今天是校園特別活動日，無常規循環課表，請留意班主任通知。"
-        elif info["is_weekend"]:
-            rest_msg = "🟢 今天是週末，好好休息！"
-        else:
-            rest_msg = "暫無常規循環課表，可在下方拉表選擇「🔄 刷新官網校曆」或輸入 `Day 1` 查看示例課表。"
-        embed.add_field(name="🗓️ 今日安排", value=rest_msg, inline=False)
-
-    embed.set_footer(text=f"🌐 同步於 {info.get('synced_at_local', '未知')} · 下方拉表可隨時切換")
-    return embed
+    async def close(self) -> None:
+        if self._bg_task is not None and not self._bg_task.done():
+            self._bg_task.cancel()
+        await super().close()
 
 
 def main() -> None:
     load_dotenv()
     token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-    if not token:
-        raise SystemExit("請先於 .env 填寫 DISCORD_BOT_TOKEN！")
+    if not token or token == "your_discord_bot_token_here":
+        raise SystemExit("請先於 .env 填寫 DISCORD_BOT_TOKEN！（建議以 chmod 600 .env 保護金鑰）")
 
     raw_channels = os.getenv("ALLOWED_CHANNEL_IDS", "").strip()
     allowed_channel_ids = {int(x.strip()) for x in raw_channels.split(",") if x.strip().isdigit()}
-    config = load_config()
 
-    intents = discord.Intents.default()
-    client = discord.Client(intents=intents)
-    tree = app_commands.CommandTree(client)
-    synced_once = False
+    raw_dev_guild = os.getenv("DEV_GUILD_ID", "").strip()
+    dev_guild_id = int(raw_dev_guild) if raw_dev_guild.isdigit() else None
 
-    class TimetableSelect(discord.ui.Select):
-        def __init__(self, active_mode: str = "next_school") -> None:
-            options = [
-                discord.SelectOption(
-                    label=label,
-                    value=val,
-                    emoji=emoji,
-                    description=desc,
-                    default=(val == active_mode),
-                )
-                for val, label, emoji, desc in TIMETABLE_MENU_OPTIONS
-            ]
-            super().__init__(
-                placeholder="📋 切換課表視角（預設下一個上課天 / 本周 / 刷新）...",
-                min_values=1,
-                max_values=1,
-                options=options,
-            )
-
-        async def callback(self, select_interaction: discord.Interaction) -> None:
-            chosen = self.values[0]
-            await select_interaction.response.defer()
-            payload = await asyncio.to_thread(build_schedule_payload, config, chosen, "", get_local_now())
-            embed = build_timetable_embed(payload, config)
-            next_active = "next_school" if chosen == "refresh" else chosen
-            await select_interaction.edit_original_response(
-                embed=embed,
-                view=TimetableView(active_mode=next_active),
-            )
-
-    class TimetableView(discord.ui.View):
-        def __init__(self, active_mode: str = "next_school") -> None:
-            super().__init__(timeout=900)
-            self.add_item(TimetableSelect(active_mode=active_mode))
-
-    @tree.command(
-        name="timetable",
-        description="即時校曆與循環課表卡片（預設下一個上課天，下拉可選今天/明天/後天/本周/刷新）",
+    db = TimetableDB()
+    cooldowns = CooldownManager()
+    client = TimetableBotClient(
+        db=db,
+        cooldowns=cooldowns,
+        allowed_channel_ids=allowed_channel_ids,
+        dev_guild_id=dev_guild_id,
     )
-    @app_commands.rename(option="選項", custom="指定日期")
-    @app_commands.describe(
-        option="下拉選擇視角（留空預設顯示「下一個上課天」）",
-        custom="可選：手動輸入 Day 3、12-07 或 2027-01-05",
-    )
-    @app_commands.choices(
-        option=[
-            app_commands.Choice(name="🎒 下一個上課天（預設）", value="next_school"),
-            app_commands.Choice(name="📅 今天", value="today"),
-            app_commands.Choice(name="🌅 明天", value="tomorrow"),
-            app_commands.Choice(name="🗓️ 後天", value="day_after"),
-            app_commands.Choice(name="📆 本周（未來 7 天）", value="week"),
-            app_commands.Choice(name="🔄 刷新官網校曆", value="refresh"),
-        ]
-    )
-    async def slash_timetable(
-        interaction: discord.Interaction,
-        option: app_commands.Choice[str] | None = None,
-        custom: str | None = None,
-    ) -> None:
-        if allowed_channel_ids and interaction.guild is not None and interaction.channel_id not in allowed_channel_ids:
-            await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        mode_val = option.value if option is not None else "next_school"
-        payload = await asyncio.to_thread(
-            build_schedule_payload,
-            config,
-            mode_val,
-            (custom or "").strip(),
-            get_local_now(),
-        )
-        embed = build_timetable_embed(payload, config)
-        active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
-        await interaction.followup.send(embed=embed, view=TimetableView(active_mode=active))
 
-    @client.event
-    async def on_ready() -> None:
-        nonlocal synced_once
-        print(f"✅ HK Cycle Timetable Bot online as {client.user}")
-        if not synced_once:
-            await asyncio.to_thread(sync_calendar, config, False)
-            for guild in client.guilds:
-                tree.copy_global_to(guild=guild)
-                await tree.sync(guild=guild)
-            if not client.guilds:
-                await tree.sync()
-            synced_once = True
-
-    client.run(token)
+    try:
+        client.run(token)
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":

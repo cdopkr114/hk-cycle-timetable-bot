@@ -1,0 +1,252 @@
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from db import TimetableDB
+from hk_holidays import get_default_bell_schedule
+from schedule_engine import (
+    build_user_schedule_payload,
+    compute_offline_cycle_day,
+    discover_school_ics,
+    expand_date_ranges,
+    get_day_info,
+    parse_date_ranges_text,
+    parse_flexible_date,
+    parse_ics_events,
+)
+from ssrf_guard import SafeFetchResult
+
+
+class TestCalendarAndCalibration(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db = TimetableDB(Path(self.tmpdir.name) / "cal.db")
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmpdir.cleanup()
+
+    def test_parse_ics_events_folded_all_day_and_utc_z(self) -> None:
+        sample_ics = (
+            "BEGIN:VCALENDAR\r\n"
+            "BEGIN:VEVENT\r\n"
+            "DTSTART;VALUE=DATE:20261207\r\n"
+            "DTEND;VALUE=DATE:20261209\r\n"
+            "SUMMARY:Compressed Timetable \r\n"
+            " (Learning Week)\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VEVENT\r\n"
+            "DTSTART:20261209T170000Z\r\n"
+            "DTEND:20261209T180000Z\r\n"
+            "SUMMARY:Day 4\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VEVENT\r\n"
+            "STATUS:CANCELLED\r\n"
+            "DTSTART;VALUE=DATE:20261215\r\n"
+            "SUMMARY:Day 7\r\n"
+            "END:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        events = parse_ics_events(sample_ics)
+        self.assertEqual(len(events), 2)
+        # All-day DTEND 20261209 is exclusive -> closed interval ends 2026-12-08
+        self.assertEqual(events[0]["start"], "2026-12-07")
+        self.assertEqual(events[0]["end"], "2026-12-08")
+        self.assertEqual(events[0]["summary"], "Compressed Timetable (Learning Week)")
+        # 2026-12-09 17:00 UTC is 2026-12-10 01:00 HKT
+        self.assertEqual(events[1]["start"], "2026-12-10")
+
+    def test_offline_cycle_forward_backward_weekends_and_hk_holidays(self) -> None:
+        # 2026-12-24 (Thu) = Day 5, 2026-12-25..26 = Christmas HK Holidays, 2026-12-27 = Sun -> next school day 2026-12-28 (Mon) = Day 6
+        offline_cfg = {
+            "cycle_length": 6,
+            "anchor_date": "2026-12-24",
+            "anchor_day": 5,
+            "use_hk_holidays": True,
+            "school_weekdays": [0, 1, 2, 3, 4],
+            "holidays": parse_date_ranges_text("2026-12-31 School Holiday"),
+            "exams": [],
+            "compressed": parse_date_ranges_text("2026-12-28 Compressed Schedule"),
+        }
+        d_hol, ev_hol, tags_hol = compute_offline_cycle_day(date(2026, 12, 25), offline_cfg)
+        self.assertIsNone(d_hol)
+        self.assertIn("holiday", tags_hol)
+        self.assertTrue(any("Christmas" in e for e in ev_hol))
+
+        d_mon, ev_mon, tags_mon = compute_offline_cycle_day(date(2026, 12, 28), offline_cfg)
+        self.assertEqual(d_mon, 6)
+        self.assertIn("compressed", tags_mon)
+
+        d_tue, _, _ = compute_offline_cycle_day(date(2026, 12, 29), offline_cfg)
+        self.assertEqual(d_tue, 1)
+
+        # Backward calculation: 2026-12-23 (Wed) should be Day 4
+        d_prev, _, _ = compute_offline_cycle_day(date(2026, 12, 23), offline_cfg)
+        self.assertEqual(d_prev, 4)
+
+    def test_typhoon_calibration_overrides_ics_and_resets_cleanly(self) -> None:
+        self.db.upsert_school(
+            school_key="mock-ics-school",
+            name="Mock College",
+            short_name="MC",
+            calendar_mode="ics",
+            cycle_ics_url="https://calendar.google.com/calendar/ical/mock/public/basic.ics",
+            cycle_length=6,
+        )
+        self.db.update_school_cache(
+            "mock-ics-school",
+            cycle_days={
+                "2026-10-12": 1,
+                "2026-10-13": 2,
+                "2026-10-14": 3,
+                "2026-10-15": 4,
+            },
+            event_ranges=[
+                {"start": "2026-10-14", "end": "2026-10-14", "summary": "Compressed Day", "tags": ["compressed"]}
+            ],
+            synced_at_ts=9999999999.0,
+            synced_at_local="2026-10-11 08:00 HKT",
+        )
+        bell = get_default_bell_schedule("hk_7p")
+        self.db.upsert_user(
+            "u_typhoon",
+            school_key="mock-ics-school",
+            class_name="4A",
+            bell_schedule=bell,
+            cycle_days={
+                "1": [{"period": 1, "subject": "CHIN", "teacher": "T01", "room": "R301"}],
+                "2": [{"period": 1, "subject": "ENG", "teacher": "T02", "room": "R301"}],
+                "3": [{"period": 1, "subject": "MATH", "teacher": "T03", "room": "R301"}],
+            },
+        )
+
+        # Suppose typhoon hit on Oct 13 and school shifts Oct 14 to Day 2 instead of Day 3
+        self.db.update_user_calibration(
+            "u_typhoon",
+            {
+                "anchor_date": "2026-10-14",
+                "anchor_day": 2,
+                "cycle_length": 6,
+                "suspended_dates": ["2026-10-13"],
+            },
+        )
+
+        hkt = timezone(timedelta(hours=8))
+        payload, cfg = build_user_schedule_payload(
+            self.db,
+            "u_typhoon",
+            mode="today",
+            now_dt=datetime(2026, 10, 14, 7, 30, tzinfo=hkt),
+        )
+        self.assertEqual(payload["info"]["cycle_day"], 2)
+        self.assertTrue(payload["info"]["calibration_applied"])
+        # Compressed timetable from .ics event is still applied!
+        self.assertTrue(payload["info"]["is_compressed"])
+        self.assertEqual(payload["info"]["lessons"][0]["time"], "08:15-08:50")
+
+        # Next school day check after dismissal (13:00 on compressed day -> jumps to Oct 15 Day 3)
+        next_payload, _ = build_user_schedule_payload(
+            self.db,
+            "u_typhoon",
+            mode="next_school",
+            now_dt=datetime(2026, 10, 14, 13, 0, tzinfo=hkt),
+        )
+        self.assertEqual(next_payload["info"]["date"], "2026-10-15")
+        self.assertEqual(next_payload["info"]["cycle_day"], 3)
+
+        # Reset calibration -> Oct 14 returns to official .ics Day 3
+        self.db.update_user_calibration("u_typhoon", None)
+        reset_payload, _ = build_user_schedule_payload(
+            self.db,
+            "u_typhoon",
+            mode="today",
+            now_dt=datetime(2026, 10, 14, 7, 30, tzinfo=hkt),
+        )
+        self.assertEqual(reset_payload["info"]["cycle_day"], 3)
+        self.assertFalse(reset_payload["info"]["calibration_applied"])
+
+    def test_discover_school_ics_with_mocked_same_origin_js(self) -> None:
+        html_page = (
+            "<html><head><title>Sample School Calendar</title>"
+            "<script src='/js/cal.js'></script></head><body><div id='calendar'></div></body></html>"
+        )
+        js_text = (
+            "var a = 'sample_cycle@group.calendar.google.com';\n"
+            "var b = 'sample_events@group.calendar.google.com';"
+        )
+        cycle_ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20261207\nSUMMARY:Day 1\nEND:VEVENT\nEND:VCALENDAR"
+        events_ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20261218\nSUMMARY:Christmas Celebration\nEND:VEVENT\nEND:VCALENDAR"
+
+        def fake_fetch(url: str, **kwargs):
+            if url == "https://sample.edu.hk/calendar/":
+                return SafeFetchResult(url, 200, "text/html", html_page)
+            if url == "https://sample.edu.hk/js/cal.js":
+                return SafeFetchResult(url, 200, "application/javascript", js_text)
+            if "sample_cycle" in url:
+                return SafeFetchResult(url, 200, "text/calendar", cycle_ics)
+            if "sample_events" in url:
+                return SafeFetchResult(url, 200, "text/calendar", events_ics)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch("schedule_engine.safe_fetch_text", side_effect=fake_fetch):
+            res = discover_school_ics("https://sample.edu.hk/calendar/")
+            self.assertEqual(res["name_hint"], "Sample School Calendar")
+            self.assertIn("sample_cycle", res["cycle_ics_url"])
+            self.assertIn("sample_events", res["events_ics_url"])
+            self.assertEqual(res["cycle_days_count"], 1)
+            self.assertEqual(res["events_count"], 1)
+
+    def test_flexible_non_padded_dates_and_range_expansion(self) -> None:
+        self.assertEqual(parse_flexible_date("2026-9-2"), date(2026, 9, 2))
+        ranges = parse_date_ranges_text("2026-9-2..2026-9-4 Typhoon, 2026-9-5 Holiday")
+        self.assertEqual(len(ranges), 2)
+        self.assertEqual(
+            expand_date_ranges(ranges),
+            ["2026-09-02", "2026-09-03", "2026-09-04", "2026-09-05"],
+        )
+
+    def test_discover_school_ics_preserves_events_feed_even_when_scanned_first_with_sports_day(self) -> None:
+        html_page = (
+            "<html><head><title>Dual Feed School</title></head><body>"
+            "<iframe src='https://calendar.google.com/calendar/embed?src=events_cal@group.calendar.google.com"
+            "&src=cycle_cal@group.calendar.google.com'></iframe></body></html>"
+        )
+        events_ics = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261105\nSUMMARY:Sports Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261106\nSUMMARY:Day after Sports Day\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261110\nSUMMARY:Compressed Timetable\nEND:VEVENT\n"
+            "END:VCALENDAR"
+        )
+        cycle_ics = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261102\nSUMMARY:Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261103\nSUMMARY:Day 2\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261104\nSUMMARY:Day 3\nEND:VEVENT\n"
+            "END:VCALENDAR"
+        )
+
+        def fake_fetch(url: str, **kwargs):
+            if url == "https://dual.edu.hk/cal/":
+                return SafeFetchResult(url, 200, "text/html", html_page)
+            if "events_cal" in url:
+                return SafeFetchResult(url, 200, "text/calendar", events_ics)
+            if "cycle_cal" in url:
+                return SafeFetchResult(url, 200, "text/calendar", cycle_ics)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch("schedule_engine.safe_fetch_text", side_effect=fake_fetch):
+            res = discover_school_ics("https://dual.edu.hk/cal/")
+            self.assertIn("cycle_cal", res["cycle_ics_url"])
+            self.assertIn("events_cal", res["events_ics_url"])
+            self.assertEqual(res["cycle_days_count"], 3)
+            self.assertEqual(res["events_count"], 3)
+            self.assertNotIn("2026-11-05", res["cycle_days"])
+
+
+if __name__ == "__main__":
+    unittest.main()

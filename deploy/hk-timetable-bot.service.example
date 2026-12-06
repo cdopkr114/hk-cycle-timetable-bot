@@ -1,0 +1,20 @@
+[Unit]
+Description=HK Cycle Timetable Bot (Discord + SQLite Single-Process Service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/hk-cycle-timetable-bot
+ExecStart=/path/to/hk-cycle-timetable-bot/.venv/bin/python /path/to/hk-cycle-timetable-bot/bot.py
+Restart=on-failure
+RestartSec=10
+StandardOutput=append:/path/to/hk-cycle-timetable-bot/bot.log
+StandardError=append:/path/to/hk-cycle-timetable-bot/bot.log
+
+# Lightweight RAM guardrails suitable for 1 GB VPS hosts
+MemoryHigh=128M
+MemoryMax=192M
+
+[Install]
+WantedBy=default.target

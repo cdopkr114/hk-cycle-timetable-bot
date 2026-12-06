@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""
+hk_holidays.py
+Built-in Hong Kong statutory public holiday presets (2025-2027), common HK secondary
+school subject metadata, and default regular/compressed bell schedule presets.
+All data here is generic Hong Kong public information with zero personal/school PII.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+HK_PUBLIC_HOLIDAYS: list[dict[str, str]] = [
+    # 2025-2026 School Year
+    {"start": "2025-10-01", "end": "2025-10-01", "label": "國慶日 (National Day)"},
+    {"start": "2025-10-07", "end": "2025-10-07", "label": "中秋節翌日 (Day after Mid-Autumn)"},
+    {"start": "2025-10-29", "end": "2025-10-29", "label": "重陽節 (Chung Yeung Festival)"},
+    {"start": "2025-12-25", "end": "2025-12-26", "label": "聖誕節假期 (Christmas Holiday)"},
+    {"start": "2026-01-01", "end": "2026-01-01", "label": "元旦 (New Year's Day)"},
+    {"start": "2026-02-17", "end": "2026-02-19", "label": "農曆新年 (Lunar New Year)"},
+    {"start": "2026-04-03", "end": "2026-04-07", "label": "復活節及清明節假期 (Easter & Ching Ming)"},
+    {"start": "2026-05-01", "end": "2026-05-01", "label": "勞動節 (Labour Day)"},
+    {"start": "2026-05-25", "end": "2026-05-25", "label": "佛誕翌日 (Day following Buddha's Birthday)"},
+    {"start": "2026-06-19", "end": "2026-06-19", "label": "端午節 (Tuen Ng Festival)"},
+    {"start": "2026-07-01", "end": "2026-07-01", "label": "香港特區成立紀念日 (HKSAR Establishment Day)"},
+    # 2026-2027 School Year
+    {"start": "2026-09-26", "end": "2026-09-26", "label": "中秋節翌日 (Day after Mid-Autumn)"},
+    {"start": "2026-10-01", "end": "2026-10-01", "label": "國慶日 (National Day)"},
+    {"start": "2026-10-19", "end": "2026-10-19", "label": "重陽節翌日 (Day following Chung Yeung)"},
+    {"start": "2026-12-25", "end": "2026-12-26", "label": "聖誕節假期 (Christmas Holiday)"},
+    {"start": "2027-01-01", "end": "2027-01-01", "label": "元旦 (New Year's Day)"},
+    {"start": "2027-02-06", "end": "2027-02-09", "label": "農曆新年 (Lunar New Year)"},
+    {"start": "2027-03-26", "end": "2027-03-29", "label": "復活節假期 (Easter Holiday)"},
+    {"start": "2027-04-05", "end": "2027-04-05", "label": "清明節 (Ching Ming Festival)"},
+    {"start": "2027-05-01", "end": "2027-05-01", "label": "勞動節 (Labour Day)"},
+    {"start": "2027-05-13", "end": "2027-05-13", "label": "佛誕 (Birthday of the Buddha)"},
+    {"start": "2027-06-09", "end": "2027-06-09", "label": "端午節 (Tuen Ng Festival)"},
+    {"start": "2027-07-01", "end": "2027-07-01", "label": "香港特區成立紀念日 (HKSAR Establishment Day)"},
+]
+
+DEFAULT_SUBJECTS: dict[str, dict[str, str]] = {
+    "CHIN": {"name": "中文", "emoji": "📖"},
+    "CHI": {"name": "中文", "emoji": "📖"},
+    "ENG": {"name": "英文", "emoji": "🔤"},
+    "ENGO": {"name": "英文口語", "emoji": "🗣️"},
+    "MATH": {"name": "數學", "emoji": "📐"},
+    "M1": {"name": "數學延伸(M1)", "emoji": "📊"},
+    "M2": {"name": "數學延伸(M2)", "emoji": "📈"},
+    "CS": {"name": "公社", "emoji": "🌏"},
+    "CSD": {"name": "公社", "emoji": "🌏"},
+    "PHY": {"name": "物理", "emoji": "⚡"},
+    "CHEM": {"name": "化學", "emoji": "🧪"},
+    "BIO": {"name": "生物", "emoji": "🧬"},
+    "ICT": {"name": "資訊科技", "emoji": "💻"},
+    "CHIS": {"name": "中史", "emoji": "📜"},
+    "HIST": {"name": "世界歷史", "emoji": "🏛️"},
+    "GEOG": {"name": "地理", "emoji": "🗺️"},
+    "ECON": {"name": "經濟", "emoji": "💹"},
+    "BAFS": {"name": "企會財", "emoji": "🧾"},
+    "VA": {"name": "視藝", "emoji": "🎨"},
+    "MUS": {"name": "音樂", "emoji": "🎵"},
+    "PE": {"name": "體育", "emoji": "👕"},
+    "RME": {"name": "宗教/倫理", "emoji": "🕊️"},
+    "ERS": {"name": "倫理與宗教", "emoji": "🕊️"},
+    "LWL": {"name": "全方位學習", "emoji": "🌱"},
+    "PTH": {"name": "普通話", "emoji": "🗣️"},
+    "DAT": {"name": "設計與應用科技", "emoji": "🛠️"},
+    "THS": {"name": "旅遊與款待", "emoji": "✈️"},
+    "HM": {"name": "班主任課", "emoji": "🏫"},
+    "IS": {"name": "綜合科學", "emoji": "🔬"},
+    "CL": {"name": "電腦", "emoji": "💻"},
+}
+
+BELL_PRESETS: dict[str, dict[str, Any]] = {
+    "hk_7p": {
+        "label": "標準 7 節制（08:30–15:35 · 壓縮 12:50 完課）",
+        "regular": {
+            "assembly": "08:00-08:30",
+            "morning_label": "☀️ 上午課表（08:00–08:30 早會 · 小息 09:15 / 11:05）",
+            "afternoon_label": "🌤️ 下午課表（午飯 12:50–13:55 · 15:35 放學）",
+            "dismissal_hm": [15, 35],
+            "afternoon_start_period": 6,
+            "periods": {
+                "1": "08:30-09:15",
+                "2": "09:30-10:15",
+                "3": "10:20-11:05",
+                "4": "11:15-12:00",
+                "5": "12:05-12:50",
+                "6": "14:00-14:45",
+                "7": "14:50-15:35",
+            },
+        },
+        "compressed": {
+            "assembly": "08:00-08:15",
+            "summary_note": "已按壓縮時間表排時（08:00 早會 · 每節 35 分鐘 · 12:50 完課）",
+            "dismissal_hm": [12, 50],
+            "sections": [
+                {"label": "☀️ 第一段（08:00–08:15 早會 · P1–P3）", "periods": [1, 2, 3]},
+                {"label": "🌤️ 第二段（10:00–10:15 小息 · P4–P5）", "periods": [4, 5]},
+                {"label": "🕛 第三段（11:25–11:40 小息 · P6–P7 · 12:50 完課）", "periods": [6, 7]},
+            ],
+            "periods": {
+                "1": "08:15-08:50",
+                "2": "08:50-09:25",
+                "3": "09:25-10:00",
+                "4": "10:15-10:50",
+                "5": "10:50-11:25",
+                "6": "11:40-12:15",
+                "7": "12:15-12:50",
+            },
+        },
+    },
+    "hk_8p": {
+        "label": "標準 8 節制（08:20–15:35 · 壓縮 13:05 完課）",
+        "regular": {
+            "assembly": "08:00-08:20",
+            "morning_label": "☀️ 上午課表（P1–P5）",
+            "afternoon_label": "🌤️ 下午課表（P6–P8 · 15:35 放學）",
+            "dismissal_hm": [15, 35],
+            "afternoon_start_period": 6,
+            "periods": {
+                "1": "08:20-09:00",
+                "2": "09:00-09:40",
+                "3": "09:55-10:35",
+                "4": "10:35-11:15",
+                "5": "11:30-12:10",
+                "6": "13:25-14:05",
+                "7": "14:05-14:45",
+                "8": "14:55-15:35",
+            },
+        },
+        "compressed": {
+            "assembly": "08:00-08:15",
+            "summary_note": "已按壓縮時間表排時（每節 30 分鐘 · 13:05 完課）",
+            "dismissal_hm": [13, 5],
+            "sections": [
+                {"label": "☀️ 第一段（P1–P3）", "periods": [1, 2, 3]},
+                {"label": "🌤️ 第二段（P4–P6）", "periods": [4, 5, 6]},
+                {"label": "🕛 第三段（P7–P8 · 13:05 完課）", "periods": [7, 8]},
+            ],
+            "periods": {
+                "1": "08:15-08:45",
+                "2": "08:45-09:15",
+                "3": "09:15-09:45",
+                "4": "10:00-10:30",
+                "5": "10:30-11:00",
+                "6": "11:00-11:30",
+                "7": "11:45-12:15",
+                "8": "12:15-12:45",
+            },
+        },
+    },
+    "hk_9p": {
+        "label": "標準 9 節制（08:15–15:40 · 壓縮 13:00 完課）",
+        "regular": {
+            "assembly": "08:00-08:15",
+            "morning_label": "☀️ 上午課表（P1–P6）",
+            "afternoon_label": "🌤️ 下午課表（P7–P9 · 15:40 放學）",
+            "dismissal_hm": [15, 40],
+            "afternoon_start_period": 7,
+            "periods": {
+                "1": "08:15-08:50",
+                "2": "08:50-09:25",
+                "3": "09:40-10:15",
+                "4": "10:15-10:50",
+                "5": "11:05-11:40",
+                "6": "11:40-12:15",
+                "7": "13:30-14:05",
+                "8": "14:05-14:40",
+                "9": "14:55-15:40",
+            },
+        },
+        "compressed": {
+            "assembly": "08:00-08:15",
+            "summary_note": "已按壓縮時間表排時（每節 28 分鐘 · 13:00 完課）",
+            "dismissal_hm": [13, 0],
+            "sections": [
+                {"label": "☀️ 第一段（P1–P3）", "periods": [1, 2, 3]},
+                {"label": "🌤️ 第二段（P4–P6）", "periods": [4, 5, 6]},
+                {"label": "🕛 第三段（P7–P9 · 13:00 完課）", "periods": [7, 8, 9]},
+            ],
+            "periods": {
+                "1": "08:15-08:43",
+                "2": "08:43-09:11",
+                "3": "09:11-09:39",
+                "4": "09:54-10:22",
+                "5": "10:22-10:50",
+                "6": "10:50-11:18",
+                "7": "11:33-12:01",
+                "8": "12:01-12:29",
+                "9": "12:29-12:57",
+            },
+        },
+    },
+}
+
+
+def get_default_bell_schedule(preset_key: str = "hk_7p") -> dict[str, Any]:
+    preset = BELL_PRESETS.get(preset_key) or BELL_PRESETS["hk_7p"]
+    return {
+        "regular": deepcopy(preset["regular"]),
+        "compressed": deepcopy(preset["compressed"]),
+    }
+
+
+def merge_subject_metadata(custom_subjects: dict[str, Any] | None = None) -> dict[str, dict[str, str]]:
+    merged = deepcopy(DEFAULT_SUBJECTS)
+    if isinstance(custom_subjects, dict):
+        for code, meta in custom_subjects.items():
+            if not isinstance(code, str) or not code.strip():
+                continue
+            key = code.strip().upper()
+            if isinstance(meta, dict):
+                base = merged.get(key, {"name": key, "emoji": "📘"})
+                merged[key] = {
+                    "name": str(meta.get("name") or base["name"]),
+                    "emoji": str(meta.get("emoji") or base["emoji"]),
+                }
+            elif isinstance(meta, str) and meta.strip():
+                merged[key] = {"name": meta.strip(), "emoji": merged.get(key, {}).get("emoji", "📘")}
+    return merged
