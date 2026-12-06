@@ -36,32 +36,16 @@ COMMON_ROOM_RE = re.compile(
     re.I,
 )
 
-AI_CONVERSION_PROMPT = """請幫我把這張香港中學課表圖片／PDF 轉換成嚴格的純 JSON 格式，只輸出 JSON（不要多餘解釋文字）。
+AI_CONVERSION_PROMPT = """請幫我把這張香港中學課表圖片／PDF 轉換成嚴格的純 JSON 格式，只輸出單行緊湊 JSON（不要多餘解釋文字、縮進空格或換行，確保總字數小於 3800 字）。
 規則：
 1. 若這是我個人的課表，填在 `cycle_days`（鍵為 "1", "2"...）；若這是全班課表（含選修組別），請把選修選項填進 `elective_groups`，並把每日節次填進 `grid`。
-2. 若某節選修課在特定日子使用「特例課室」（例如平時在實驗室，但 Day 1 第 1 節改在普通課室），請在該節加上 `room_override`: `{"CHEM": "R302"}`。
-3. 雙老師或分班課室請保留斜線格式，例如 `"teacher": "T02/T09", "room": "R301/R501"`。
+2. 若某節選修課在特定日子使用「特例課室」（例如平時在實驗室，但 Day 1 第 1 節改在普通課室），請在該節加上 `room_override`: `{"CHEM":"R302"}`。
+3. 雙老師或分班課室請保留斜線格式，例如 `"teacher":"T02/T09","room":"R301/R501"`。
+4. 務必壓縮成單行輸出（不要縮進與換行），避免超過 Discord 彈窗 4000 字上限！
 
-請嚴格套用以下 JSON 結構：
+請嚴格套用以下單行緊湊 JSON 結構：
 ```json
-{
-  "class_name": "4A",
-  "homeroom": "R301",
-  "cycle_length": 6,
-  "elective_groups": {
-    "Elective 1": [
-      {"subject": "CHEM", "teacher": "T05", "room": "C.LAB"},
-      {"subject": "PHY", "teacher": "T08", "room": "P.LAB"}
-    ]
-  },
-  "grid": {
-    "1": [
-      {"period": 1, "subject": "Elective 1", "room_override": {"CHEM": "R302"}},
-      {"period": 2, "subject": "ENG", "teacher": "T02", "room": "R301"},
-      {"period": 3, "subject": "PE", "teacher": "T10", "room": "GYM"}
-    ]
-  }
-}
+{"class_name":"4A","homeroom":"R301","cycle_length":6,"elective_groups":{"Elective 1":[{"subject":"CHEM","teacher":"T05","room":"C.LAB"},{"subject":"PHY","teacher":"T08","room":"P.LAB"}]},"grid":{"1":[{"period":1,"subject":"Elective 1","room_override":{"CHEM":"R302"}},{"period":2,"subject":"ENG","teacher":"T02","room":"R301"},{"period":3,"subject":"PE","teacher":"T10","room":"GYM"}]}}
 ```"""
 
 
@@ -134,12 +118,23 @@ def parse_period_and_time(cell_text: str) -> tuple[int | None, str]:
     return None, tm
 
 
-def _extract_inline_room_overrides(text: str) -> tuple[str, dict[str, str]]:
+ELECTIVE_SLOT_RE = re.compile(
+    r"^(?:Elective|Block|Opt|X|E)\s*\d+|選修組?\s*[一二三四五1-5]$",
+    re.I,
+)
+
+
+def _extract_inline_room_overrides(
+    text: str,
+    *,
+    allow_space_override: bool = False,
+) -> tuple[str, dict[str, str]]:
     """
     Detect inline per-period special room overrides such as:
       'Elective 1\\nCHEM: R302'
       'Elective 1 (CHEM R302)'
       'X1 [CHEM=R302]'
+      'Elective 1\\nCHEM R302' (when allow_space_override=True inside elective slots)
     Returns (cleaned_text, {SUBJECT: ROOM}).
     """
     overrides: dict[str, str] = {}
@@ -161,10 +156,20 @@ def _extract_inline_room_overrides(text: str) -> tuple[str, dict[str, str]]:
         line = raw_line.strip()
         if not line:
             continue
-        m_ov = re.match(r"^([A-Z]{2,6})\s*[:=@]\s*([A-Z0-9./-]{2,14})$", line, re.I)
+        m_ov = re.match(r"^([A-Z0-9]{2,6})\s*[:=@]\s*([A-Z0-9./-]{2,14})$", line, re.I)
         if m_ov:
             overrides[m_ov.group(1).upper()] = m_ov.group(2).upper()
             continue
+        if allow_space_override:
+            m_sp = re.match(r"^([A-Z0-9]{2,6})\s+([A-Z0-9./-]{2,14})$", line, re.I)
+            if m_sp:
+                cand_subj = m_sp.group(1).upper()
+                cand_room = m_sp.group(2).upper()
+                if cand_subj not in KNOWN_TEACHER_SKIP and (
+                    COMMON_ROOM_RE.match(cand_room) or any(ch.isdigit() for ch in cand_room)
+                ):
+                    overrides[cand_subj] = cand_room
+                    continue
         cleaned_lines.append(line)
 
     return "\n".join(cleaned_lines).strip(), overrides
@@ -185,7 +190,17 @@ def _parse_lesson_cell(
     if not raw or NON_LESSON_RE.search(raw):
         return None
 
-    cleaned_txt, overrides = _extract_inline_room_overrides(raw)
+    raw_lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw.splitlines() if ln.strip()]
+    first_raw = raw_lines[0] if raw_lines else ""
+    looks_like_elective = (
+        _normalize_group_key(first_raw) in elective_group_keys
+        or bool(ELECTIVE_SLOT_RE.match(first_raw))
+    )
+
+    cleaned_txt, overrides = _extract_inline_room_overrides(
+        raw,
+        allow_space_override=looks_like_elective,
+    )
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in cleaned_txt.splitlines() if ln.strip()]
     if not lines:
         return None
@@ -194,7 +209,7 @@ def _parse_lesson_cell(
     norm_first = _normalize_group_key(first)
     is_elective_slot = (
         norm_first in elective_group_keys
-        or bool(re.fullmatch(r"(?:Elective|Block|Opt|X|E)\s*\d+|選修組?\s*[一二三四五1-5]", first, re.I))
+        or bool(ELECTIVE_SLOT_RE.match(first))
     )
 
     if is_elective_slot:
@@ -264,17 +279,79 @@ def _parse_lesson_cell(
     }
 
 
+def _parse_horizontal_elective_columns(table: list[list[str | None]]) -> dict[str, list[dict[str, str]]]:
+    """
+    Parse horizontal multi-column elective legend tables where each column is a block:
+      | Elective 1                  | Elective 2                |
+      | CHEM/PHY/BIO\nT05/T08/T09\nC.LAB/P.LAB/B.LAB | ...    |
+    """
+    groups: dict[str, list[dict[str, str]]] = {}
+    header_idx = -1
+    col_map: dict[int, str] = {}
+    for idx, row in enumerate(table[:2]):
+        cand: dict[int, str] = {}
+        for col_idx, cell in enumerate(row):
+            txt = re.sub(r"\s+", " ", (cell or "")).strip()
+            if txt and ELECTIVE_SLOT_RE.match(txt):
+                cand[col_idx] = _canonical_group_label(txt)
+        if len(cand) >= 2:
+            header_idx = idx
+            col_map = cand
+            break
+
+    if header_idx < 0:
+        return groups
+
+    for col_idx, grp_label in col_map.items():
+        lines: list[str] = []
+        for row in table[header_idx + 1:]:
+            if col_idx >= len(row) or not row[col_idx]:
+                continue
+            for ln in str(row[col_idx]).splitlines():
+                cleaned = re.sub(r"\s+", " ", ln).strip()
+                if cleaned:
+                    lines.append(cleaned)
+        if not lines:
+            continue
+
+        slash_rows = [[p.strip().upper() for p in ln.split("/") if p.strip()] for ln in lines if "/" in ln]
+        if slash_rows:
+            subjects = slash_rows[0]
+            teachers = slash_rows[1] if len(slash_rows) > 1 and len(slash_rows[1]) == len(subjects) else []
+            rooms = slash_rows[2] if len(slash_rows) > 2 and len(slash_rows[2]) == len(subjects) else []
+            if not rooms and len(slash_rows) == 2 and len(slash_rows[1]) == len(subjects):
+                if all(COMMON_ROOM_RE.match(tok) for tok in slash_rows[1]):
+                    rooms = slash_rows[1]
+                    teachers = []
+            for idx, subj in enumerate(subjects):
+                opt = {
+                    "subject": subj,
+                    "teacher": teachers[idx] if idx < len(teachers) else "",
+                    "room": rooms[idx] if idx < len(rooms) else "",
+                }
+                groups.setdefault(grp_label, [])
+                if opt not in groups[grp_label]:
+                    groups[grp_label].append(opt)
+    return groups
+
+
 def _parse_elective_legend_table(table: list[list[str | None]]) -> dict[str, list[dict[str, str]]]:
     """
     Parse an elective group legend table such as:
     | Group | Subject | Teacher | Room |
     | Elective 1 | CHEM | T05 | C.LAB |
     | Elective 1 | PHY  | T08 | P.LAB |
+    or horizontal multi-column slash-aligned blocks,
     or compact cells like 'Elective 1: CHEM (T05 / C.LAB), PHY (T08 / P.LAB)'.
     """
-    groups: dict[str, list[dict[str, str]]] = {}
     if not table:
-        return groups
+        return {}
+
+    horiz = _parse_horizontal_elective_columns(table)
+    if horiz:
+        return horiz
+
+    groups: dict[str, list[dict[str, str]]] = {}
 
     current_group = ""
     for row in table:
@@ -341,6 +418,18 @@ def _extract_metadata_from_text(full_text: str) -> tuple[str, str]:
     m_rm = re.search(r"(?:Homeroom|Home\s*Room|Room|班房)\s*[:：]\s*([A-Z0-9.-]{2,12})", full_text, re.I)
     if m_rm:
         homeroom = m_rm.group(1).upper()
+    if not class_name or not homeroom:
+        for ln in (full_text or "").splitlines():
+            clean_ln = ln.strip()
+            if not clean_ln or DAY_HEADER_RE.search(clean_ln) or "period" in clean_ln.lower():
+                continue
+            m_hdr = re.match(r"^([1-6][A-Z])\s+.+?\s+([A-Z]?\d{3,4}[A-Z]?)$", clean_ln, re.I)
+            if m_hdr:
+                if not class_name:
+                    class_name = m_hdr.group(1).upper()
+                if not homeroom:
+                    homeroom = m_hdr.group(2).upper()
+                break
     return class_name, homeroom
 
 
@@ -427,23 +516,27 @@ def parse_timetable_tables(
             continue
 
         p_num, p_time = parse_period_and_time(meta_text)
+        cell_map = {
+            day_num: str(row[col_idx] or "").strip()
+            for col_idx, day_num in day_col_map.items()
+            if col_idx < len(row) and str(row[col_idx] or "").strip()
+        }
         if p_num is not None:
             if p_time:
                 regular_periods[str(p_num)] = p_time
-            cell_map = {
-                day_num: str(row[col_idx] or "").strip()
-                for col_idx, day_num in day_col_map.items()
-                if col_idx < len(row) and str(row[col_idx] or "").strip()
-            }
             stitched_rows.append((p_num, p_time, cell_map))
+        elif p_time and cell_map:
+            # Time-only period column (no explicit 'P1'/'1' label): skip Assembly/Recess/Break/Lunch rows
+            if all(NON_LESSON_RE.search(val) for val in cell_map.values()):
+                continue
+            auto_p = len(stitched_rows) + 1
+            regular_periods[str(auto_p)] = p_time
+            stitched_rows.append((auto_p, p_time, cell_map))
         elif stitched_rows and not meta_text:
             # Continuation sub-row (e.g. subject on row A, teacher/room on row B)
             _, _, prev_cells = stitched_rows[-1]
-            for col_idx, day_num in day_col_map.items():
-                if col_idx < len(row):
-                    extra = str(row[col_idx] or "").strip()
-                    if extra:
-                        prev_cells[day_num] = (prev_cells.get(day_num, "") + "\n" + extra).strip()
+            for day_num, extra in cell_map.items():
+                prev_cells[day_num] = (prev_cells.get(day_num, "") + "\n" + extra).strip()
 
     # 3. Parse every lesson cell
     elective_keys = {_normalize_group_key(k) for k in elective_groups.keys()}
@@ -481,7 +574,7 @@ def parse_timetable_tables(
             "warnings": warnings,
             "error": (
                 f"PDF 只辨識到 {len(grid)} 個循環日、共 {total_lessons} 節課，資料不完整（可能是純掃描圖片或合併儲存格過於複雜）。\n"
-                "💡 建議直接使用 **「🤖 拍照/任意格式（免費 AI 轉 JSON）」** 通道，零成本保證 100% 準確！"
+                "💡 建議直接使用 **「🤖 AI 匯入」**（免費 AI 轉 JSON）通道，零成本保證 100% 準確！"
             ),
             "template": {},
         }
@@ -752,6 +845,10 @@ def _strip_code_fences(raw_text: str) -> str:
     s = (raw_text or "").strip()
     if s.startswith("```"):
         s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.I | re.S).strip()
+        return s
+    m_block = re.search(r"```(?:json)?\s*(\{.*\})\s*```", s, flags=re.I | re.S)
+    if m_block:
+        return m_block.group(1).strip()
     return s
 
 

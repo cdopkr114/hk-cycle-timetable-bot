@@ -204,6 +204,55 @@ class TestTimetableParser(unittest.TestCase):
         self.assertFalse(bad_cycle["ok"])
         self.assertIn("cycle_length", bad_cycle["error"])
 
+    def test_time_only_rows_horizontal_elective_columns_and_space_room_override(self) -> None:
+        main_table = [
+            ["Period", "Day 1", "Day 2", "Day 3"],
+            ["08:00-08:30", "Assembly", "Assembly", "Assembly"],
+            ["08:30-09:15", "Elective 1\nCHEM R302", "CS\nT04\nR301", "RME\nT07\nR301"],
+            ["09:15-09:30", "Recess", None, None],
+            ["09:30-10:15", "ENG\nT02\nR301", "Elective 1\nBIO R302", "Elective 2"],
+            ["10:15-10:20", "Break", None, None],
+            ["10:20-11:05", "MATH\nT03\nR301", "Elective 2", "CHIN\nT01\nR301"],
+        ]
+        horiz_legend = [
+            ["Elective 1", "Elective 2"],
+            [
+                "BIO/CHEM/ERS\nT09/T05/T10\nB.LAB/C.LAB/R303",
+                "CHEM/ICT/PHY\nT05/T06/T08\nC.LAB/COMP/P.LAB",
+            ],
+        ]
+        parsed = parse_timetable_tables(
+            [main_table, horiz_legend],
+            full_text="EXAMPLE SECONDARY SCHOOL\n4A  TEACHER SAMPLE  R301",
+        )
+        self.assertTrue(parsed["ok"])
+        tpl = parsed["template"]
+        self.assertEqual(tpl["class_name"], "4A")
+        self.assertEqual(tpl["homeroom"], "R301")
+        self.assertEqual(
+            [o["subject"] for o in tpl["elective_groups"]["Elective 1"]],
+            ["BIO", "CHEM", "ERS"],
+        )
+        self.assertEqual(
+            [o["subject"] for o in tpl["elective_groups"]["Elective 2"]],
+            ["CHEM", "ICT", "PHY"],
+        )
+        self.assertEqual([it["period"] for it in tpl["grid"]["1"]], [1, 2, 3])
+        self.assertEqual(tpl["bell_schedule"]["regular"]["periods"]["1"], "08:30-09:15")
+        self.assertEqual(tpl["bell_schedule"]["regular"]["periods"]["3"], "10:20-11:05")
+
+        resolved = resolve_template_with_electives(tpl, {"Elective 1": "CHEM", "Elective 2": "ICT"})
+        self.assertEqual(resolved["cycle_days"]["1"][0]["subject"], "CHEM")
+        self.assertEqual(resolved["cycle_days"]["1"][0]["room"], "R302")
+        self.assertEqual(resolved["cycle_days"]["2"][2]["subject"], "ICT")
+        self.assertEqual(resolved["cycle_days"]["2"][2]["room"], "COMP")
+
+    def test_strip_code_fences_extracts_fenced_json_with_preface(self) -> None:
+        raw = '以下是轉換結果：\n```json\n{"grid":{"1":[{"period":1,"subject":"ENG"}]}}\n```'
+        parsed = parse_ai_json_timetable(raw)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["template"]["grid"]["1"][0]["subject"], "ENG")
+
 
 if __name__ == "__main__":
     unittest.main()

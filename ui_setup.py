@@ -648,7 +648,13 @@ class PasteCalendarJsonModal(discord.ui.Modal, title="📥 貼上校曆 AI JSON�
             default_source_url=self.source_url_input.value,
         )
         if not res["ok"]:
-            await interaction.response.send_message(res["error"], ephemeral=True)
+            err_msg = res["error"]
+            if len((self.json_input.value or "").strip()) >= 3900:
+                err_msg += (
+                    "\n\n⚠️ **偵測到貼入內容已達 Discord 彈窗 4000 字上限（極可能已被截斷）！**\n"
+                    "👉 請叫 AI 重新輸出成 **「單行緊湊 JSON（無換行無縮進）」** 再貼上，或直接用 **`/setup 校曆檔:<PDF或圖片>`** 上傳。"
+                )
+            await interaction.response.send_message(err_msg, ephemeral=True)
             return
 
         draft = res["draft"]
@@ -739,8 +745,16 @@ class PasteAiJsonModal(discord.ui.Modal, title="📥 貼上 AI 轉換後的課�
     async def on_submit(self, interaction: discord.Interaction) -> None:
         parsed = parse_ai_json_timetable(self.json_input.value)
         if not parsed["ok"]:
+            err_msg = f"⚠️ **JSON 匯入失敗**：{parsed['error']}"
+            if len((self.json_input.value or "").strip()) >= 3900:
+                err_msg += (
+                    "\n\n⚠️ **偵測到貼入內容已達 Discord 彈窗 4000 字上限（後半段已被截斷）！**\n"
+                    "👉 請二選一解決：\n"
+                    "1️⃣ 請 AI 將這份 JSON **壓縮成單行無換行格式** 再貼入（可省約 1/3 字數）；\n"
+                    "2️⃣ 存成 `.json` 檔改用 **`/setup json檔案:<檔案>`** 上傳（或直接用 **`/setup 課表pdf:<PDF>`** 上傳原課表 PDF，無 4000 字限制）！"
+                )
             await interaction.response.send_message(
-                f"⚠️ **JSON 匯入失敗**：{parsed['error']}",
+                err_msg,
                 ephemeral=True,
             )
             return

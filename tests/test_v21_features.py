@@ -36,6 +36,7 @@ from ui_setup import (
     DmPushSettingsView,
     MoreMenuView,
     OddEvenCalendarModal,
+    PasteAiJsonModal,
     PersonalMenuView,
     SetupDashboardView,
     SnapshotPreviewConfirmView,
@@ -824,6 +825,16 @@ class TestV21Features(unittest.TestCase):
             self.assertTrue(share_content.startswith("/setup 同班分享碼:HK-"))
             self.assertNotIn("\n", share_content)
             self.assertIsInstance(inter_share.response.kwargs.get("embed"), discord.Embed)
+
+            # Truncated ~4000-char JSON triggers clear Discord 4000-char guidance
+            modal = PasteAiJsonModal(self.db, self.cooldowns, "u_copy")
+            modal.json_input._value = '{"grid":{"1":[{"period":1,"subject":"' + ("A" * 3965)
+            inter_trunc = _DummyInter()
+            await modal.on_submit(inter_trunc)
+            trunc_msg = str(inter_trunc.response.kwargs.get("content") or "")
+            self.assertIn("4000 字上限", trunc_msg)
+            self.assertIn("單行無換行格式", trunc_msg)
+            self.assertIn("json檔案", trunc_msg)
 
         asyncio.run(_run())
 
