@@ -587,11 +587,19 @@ class TestV21Features(unittest.TestCase):
         asyncio.run(_run())
 
     def test_v21_ui_views_and_dashboard_embed_instantiate_within_discord_limits(self) -> None:
-        self.db.upsert_user("u_ui", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+        self.db.upsert_user(
+            "u_ui",
+            class_name="4A",
+            bell_schedule=get_default_bell_schedule("hk_7p"),
+            cycle_days={"1": [{"period": 1, "subject": "ENG"}]},
+        )
         self.db.update_user_dm_push("u_ui", enabled=True, push_time="21:30")
         u_rec = self.db.get_user("u_ui")
         emb = build_setup_dashboard_embed(u_rec, None)
         self.assertIn("21:30", emb.description or "")
+        self.assertIn("4. 每晚私訊推送", emb.description or "")
+        self.assertNotIn("鐘點／壓縮時間表", emb.description or "")
+        self.assertIn("08:30–15:35", emb.description or "")
 
         draft = {
             "school_name": "Example Secondary School",
@@ -659,17 +667,22 @@ class TestV21Features(unittest.TestCase):
             self.assertIn("🔀 更換校曆", bound_labels)
             self.assertNotIn("🌐 官網/.ics", bound_labels)
 
-            # 3. Timetable user WITHOUT electives (DM push ON vs OFF)
+            # 3. Timetable user WITHOUT electives (DM push ON vs OFF) jumps straight to 🔔 每晚私訊 and offers ⏱️ 編輯鐘點
             v_dash = SetupDashboardView(self.db, "u_ui", self.cooldowns)
             self.assertEqual(v_dash.timeout, 1800)
             self.assertEqual(
                 [c.label for c in v_dash.children if isinstance(c, discord.ui.Button)],
-                ["📅 校曆設定", "📄 更新課表", "⚙️ 個人提醒", "🔗 分享更多"],
+                ["📅 校曆設定", "📄 更新課表", "🔔 每晚私訊", "🔗 分享更多"],
+            )
+            v_tt_saved = TimetableMenuView(self.db, self.cooldowns, "u_ui")
+            self.assertEqual(
+                [c.label for c in v_tt_saved.children if isinstance(c, discord.ui.Button)],
+                ["📋 AI Prompt", "📥 貼課表 JSON", "⏱️ 編輯鐘點", "⬅️ 返回主頁"],
             )
             v_per_no_elec = PersonalMenuView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
                 [c.label for c in v_per_no_elec.children if isinstance(c, discord.ui.Button)],
-                ["⏱️ 鐘點表", "🔔 每晚私訊", "⬅️ 返回主頁"],
+                ["🔔 每晚私訊", "⬅️ 返回主頁"],
             )
             v_more_full = MoreMenuView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
@@ -685,7 +698,7 @@ class TestV21Features(unittest.TestCase):
                 ["🔔 開啟每晚私訊推送", "⬅️ 返回設定主頁"],
             )
 
-            # 4. Timetable user WITH electives shows 🎯 選修科
+            # 4. Timetable user WITH electives shows ⚙️ 個人提醒 hub without hardcoded ⏱️ 鐘點表
             self.db.upsert_user(
                 "u_elec",
                 class_name="4A",
@@ -695,10 +708,15 @@ class TestV21Features(unittest.TestCase):
                     "grid": {"1": [{"period": 1, "subject": "Elective 1"}]},
                 },
             )
+            v_dash_elec = SetupDashboardView(self.db, "u_elec", self.cooldowns)
+            self.assertEqual(
+                [c.label for c in v_dash_elec.children if isinstance(c, discord.ui.Button)],
+                ["📅 校曆設定", "📄 更新課表", "⚙️ 個人提醒", "🔗 分享更多"],
+            )
             v_per_elec = PersonalMenuView(self.db, self.cooldowns, "u_elec")
             self.assertEqual(
                 [c.label for c in v_per_elec.children if isinstance(c, discord.ui.Button)],
-                ["🎯 選修科", "⏱️ 鐘點表", "🔔 每晚私訊", "⬅️ 返回主頁"],
+                ["🎯 選修科", "🔔 每晚私訊", "⬅️ 返回主頁"],
             )
 
             # 5. CalendarLibraryView hides search when empty & hides prompt button when show_prompt_btn=False
@@ -759,10 +777,12 @@ class TestV21Features(unittest.TestCase):
                 v_dash_new,
                 v_dash_bound,
                 v_dash,
+                v_dash_elec,
                 v_cal_unbound,
                 v_cal_bound,
                 v_tt_new,
                 v_tt_bound,
+                v_tt_saved,
                 v_per_no_elec,
                 v_per_elec,
                 v_more_new,

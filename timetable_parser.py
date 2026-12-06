@@ -42,10 +42,11 @@ AI_CONVERSION_PROMPT = """請幫我把這張香港中學課表圖片／PDF 轉�
 2. 若某節選修課在特定日子使用「特例課室」（例如平時在實驗室，但 Day 1 第 1 節改在普通課室），請在該節加上 `room_override`: `{"CHEM":"R302"}`。
 3. 雙老師或分班課室請保留斜線格式，例如 `"teacher":"T02/T09","room":"R301/R501"`。
 4. 務必壓縮成單行輸出（不要縮進與換行），避免超過 Discord 彈窗 4000 字上限！
+5. 若課表有寫每節時間，請一併填入 `bell`（如 `"bell":{"regular":{"1":"08:30-09:15",...}}`；若同時附有壓縮時間表可再加 `"compressed":{"1":"08:15-08:50",...}`）。
 
 請嚴格套用以下單行緊湊 JSON 結構：
 ```json
-{"class_name":"4A","homeroom":"R301","cycle_length":6,"elective_groups":{"Elective 1":[{"subject":"CHEM","teacher":"T05","room":"C.LAB"},{"subject":"PHY","teacher":"T08","room":"P.LAB"}]},"grid":{"1":[{"period":1,"subject":"Elective 1","room_override":{"CHEM":"R302"}},{"period":2,"subject":"ENG","teacher":"T02","room":"R301"},{"period":3,"subject":"PE","teacher":"T10","room":"GYM"}]}}
+{"class_name":"4A","homeroom":"R301","cycle_length":6,"bell":{"regular":{"1":"08:30-09:15","2":"09:30-10:15","3":"10:20-11:05"}},"elective_groups":{"Elective 1":[{"subject":"CHEM","teacher":"T05","room":"C.LAB"},{"subject":"PHY","teacher":"T08","room":"P.LAB"}]},"grid":{"1":[{"period":1,"subject":"Elective 1","room_override":{"CHEM":"R302"}},{"period":2,"subject":"ENG","teacher":"T02","room":"R301"},{"period":3,"subject":"PE","teacher":"T10","room":"GYM"}]}}
 ```"""
 
 
@@ -79,6 +80,181 @@ def normalize_time_range(raw: str) -> str:
         t2 = m_glued.group(2).replace(".", ":").zfill(5)
         return f"{t1}-{t2}"
     return ""
+
+
+def _parse_hm_minutes(hm: str) -> int | None:
+    m = re.fullmatch(r"(\d{2}):(\d{2})", (hm or "").strip())
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return hh * 60 + mm
+
+
+def _split_time_range_minutes(rng: str) -> tuple[int, int, str, str] | None:
+    norm = normalize_time_range(rng)
+    if not norm or "-" not in norm:
+        return None
+    start_s, end_s = norm.split("-", 1)
+    start_m = _parse_hm_minutes(start_s)
+    end_m = _parse_hm_minutes(end_s)
+    if start_m is None or end_m is None or start_m >= end_m:
+        return None
+    return start_m, end_m, start_s, end_s
+
+
+def parse_bell_periods_text(raw_text: str) -> dict[str, str]:
+    """
+    Parse user-entered bell period lines/items into normalized {'1': '08:30-09:15', ...}.
+    Supports newline, comma, or semicolon delimiters and optional 'P1' / '1:' prefixes.
+    """
+    cleaned = (raw_text or "").replace("，", "\n").replace(",", "\n").replace("；", "\n").replace(";", "\n")
+    periods: dict[str, str] = {}
+    next_p = 1
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        p_num, tm = parse_period_and_time(line)
+        if not tm or _split_time_range_minutes(tm) is None:
+            raise ValueError(f"無法辨識時段「{line}」，請用 `08:30-09:15` 格式且確保結束時間晚於開始時間。")
+        assigned_p = p_num if p_num is not None else next_p
+        periods[str(assigned_p)] = tm
+        next_p = max(next_p + 1, assigned_p + 1)
+    return periods
+
+
+def format_bell_periods_text(periods: dict[str, str] | None) -> str:
+    """Format {'1': '08:30-09:15', ...} sorted by period as clean multi-line text for Modal editing."""
+    if not isinstance(periods, dict):
+        return ""
+    items: list[tuple[int, str]] = []
+    for k, v in periods.items():
+        if str(k).strip().isdigit() and str(v or "").strip():
+            items.append((int(str(k).strip()), str(v).strip()))
+    items.sort(key=lambda x: x[0])
+    return "\n".join(rng for _, rng in items)
+
+
+def _normalize_periods_dict(raw_periods: Any) -> list[tuple[int, str, int, int, str, str]]:
+    if not isinstance(raw_periods, dict):
+        return []
+    parsed: list[tuple[int, str, int, int, str, str]] = []
+    for k, v in raw_periods.items():
+        m_p = re.fullmatch(r"(?:p|period)?\s*(\d{1,2})", str(k).strip(), re.I)
+        if not m_p:
+            continue
+        p_num = int(m_p.group(1))
+        if not (1 <= p_num <= 16):
+            continue
+        parts = _split_time_range_minutes(str(v or ""))
+        if parts is None:
+            continue
+        sm, em, s_str, e_str = parts
+        parsed.append((p_num, f"{s_str}-{e_str}", sm, em, s_str, e_str))
+    parsed.sort(key=lambda x: x[0])
+    return parsed
+
+
+def build_bell_schedule_from_periods(
+    regular_periods: dict[str, str],
+    compressed_periods: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """
+    Derive a complete school-specific bell_schedule (regular + optional compressed)
+    from actual period time ranges: computes dismissal_hm, lunch break split,
+    and compressed break sections dynamically without hardcoded school presets.
+    """
+    reg_items = _normalize_periods_dict(regular_periods)
+    if not reg_items:
+        return {"regular": {}, "compressed": {}}
+
+    reg_map = {str(p): rng for p, rng, _, _, _, _ in reg_items}
+    first_p, _, _, _, first_start, _ = reg_items[0]
+    last_p, _, _, last_end_m, _, last_end = reg_items[-1]
+    dismissal_hm = [last_end_m // 60, last_end_m % 60]
+
+    best_gap = -1
+    split_pair: tuple[tuple[int, str, int, int, str, str], tuple[int, str, int, int, str, str]] | None = None
+    for idx in range(len(reg_items) - 1):
+        a = reg_items[idx]
+        b = reg_items[idx + 1]
+        gap = b[2] - a[3]
+        if gap >= 35 and gap > best_gap:
+            best_gap = gap
+            split_pair = (a, b)
+
+    if split_pair is not None:
+        a, b = split_pair
+        afternoon_start_period = b[0]
+        morning_label = f"☀️ 上午課表（P{first_p}–P{a[0]} · {first_start}–{a[5]}）"
+        afternoon_label = f"🌤️ 下午課表（P{b[0]}–P{last_p} · {b[4]}–{last_end} 放學）"
+    else:
+        afternoon_start_period = last_p + 1
+        morning_label = f"☀️ 今日課表（P{first_p}–P{last_p} · {first_start}–{last_end} 放學）"
+        afternoon_label = "🌤️ 下午課表"
+
+    regular_block: dict[str, Any] = {
+        "morning_label": morning_label,
+        "afternoon_label": afternoon_label,
+        "dismissal_hm": dismissal_hm,
+        "afternoon_start_period": afternoon_start_period,
+        "periods": reg_map,
+    }
+
+    cmp_items = _normalize_periods_dict(compressed_periods)
+    compressed_block: dict[str, Any] = {}
+    if cmp_items:
+        cmp_map = {str(p): rng for p, rng, _, _, _, _ in cmp_items}
+        c_first_start = cmp_items[0][4]
+        c_last_end_m = cmp_items[-1][3]
+        c_last_end = cmp_items[-1][5]
+        c_dismissal_hm = [c_last_end_m // 60, c_last_end_m % 60]
+
+        groups: list[list[int]] = [[cmp_items[0][0]]]
+        for idx in range(len(cmp_items) - 1):
+            gap = cmp_items[idx + 1][2] - cmp_items[idx][3]
+            if gap >= 10:
+                groups.append([cmp_items[idx + 1][0]])
+            else:
+                groups[-1].append(cmp_items[idx + 1][0])
+
+        sec_icons = ["☀️", "🌤️", "🕛", "🕐"]
+        sec_names = ["第一段", "第二段", "第三段", "第四段"]
+        sections: list[dict[str, Any]] = []
+        if len(groups) == 1:
+            p_list = groups[0]
+            sections.append(
+                {
+                    "label": f"☀️ 壓縮課表（P{p_list[0]}–P{p_list[-1]} · {c_first_start}–{c_last_end} 完課）",
+                    "periods": p_list,
+                }
+            )
+        else:
+            for g_idx, p_list in enumerate(groups):
+                icon = sec_icons[min(g_idx, len(sec_icons) - 1)]
+                name = sec_names[g_idx] if g_idx < len(sec_names) else f"第 {g_idx + 1} 段"
+                p_span = f"P{p_list[0]}" if len(p_list) == 1 else f"P{p_list[0]}–P{p_list[-1]}"
+                end_suffix = f" · {c_last_end} 完課" if g_idx == len(groups) - 1 else ""
+                sections.append(
+                    {
+                        "label": f"{icon} {name}（{p_span}{end_suffix}）",
+                        "periods": p_list,
+                    }
+                )
+
+        compressed_block = {
+            "summary_note": f"已按壓縮時間表排時（{c_first_start}–{c_last_end} 完課）",
+            "dismissal_hm": c_dismissal_hm,
+            "sections": sections,
+            "periods": cmp_map,
+        }
+
+    return {
+        "regular": regular_block,
+        "compressed": compressed_block,
+    }
 
 
 def parse_period_and_time(cell_text: str) -> tuple[int | None, str]:
@@ -579,12 +755,15 @@ def parse_timetable_tables(
             "template": {},
         }
 
-    # Build bell schedule merging parsed period times onto default 7/8/9-period preset
+    # Build bell schedule directly from parsed PDF period times when available
     max_period = max((item["period"] for items in grid.values() for item in items), default=7)
     preset_key = "hk_9p" if max_period >= 9 else ("hk_8p" if max_period == 8 else "hk_7p")
-    bell = get_default_bell_schedule(preset_key)
-    for k, v in regular_periods.items():
-        bell["regular"]["periods"][k] = v
+    if regular_periods:
+        bell = build_bell_schedule_from_periods(regular_periods)
+        bell_from_source = True
+    else:
+        bell = get_default_bell_schedule(preset_key)
+        bell_from_source = False
 
     cycle_length = max(int(k) for k in grid.keys())
     confidence = "high" if total_lessons >= cycle_length * 5 else "medium"
@@ -596,6 +775,7 @@ def parse_timetable_tables(
         "homeroom": homeroom,
         "cycle_length": cycle_length,
         "bell_schedule": bell,
+        "bell_from_source": bell_from_source,
         "subjects": deepcopy(DEFAULT_SUBJECTS),
         "elective_groups": elective_groups,
         "grid": grid,
@@ -936,7 +1116,61 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
 
     max_p = max((it["period"] for items in normalized_grid.values() for it in items), default=7)
     preset_key = "hk_9p" if max_p >= 9 else ("hk_8p" if max_p == 8 else "hk_7p")
-    bell = data.get("bell_schedule") if isinstance(data.get("bell_schedule"), dict) else get_default_bell_schedule(preset_key)
+
+    bell: dict[str, Any] | None = None
+    bell_from_source = False
+
+    raw_bell = data.get("bell")
+    if isinstance(raw_bell, dict) and raw_bell:
+        if isinstance(raw_bell.get("regular"), dict):
+            reg_raw = raw_bell.get("regular") or {}
+            cmp_raw = raw_bell.get("compressed") if isinstance(raw_bell.get("compressed"), dict) else None
+        else:
+            reg_raw = raw_bell
+            cmp_raw = None
+        if _normalize_periods_dict(reg_raw):
+            bell = build_bell_schedule_from_periods(reg_raw, cmp_raw)
+            bell_from_source = True
+
+    if bell is None and isinstance(data.get("bell_schedule"), dict):
+        bs = deepcopy(data["bell_schedule"])
+        reg_p = ((bs.get("regular") or {}).get("periods")) if isinstance(bs.get("regular"), dict) else None
+        cmp_p = ((bs.get("compressed") or {}).get("periods")) if isinstance(bs.get("compressed"), dict) else None
+        if _normalize_periods_dict(reg_p):
+            built = build_bell_schedule_from_periods(reg_p, cmp_p)
+            reg_blk = bs.get("regular") or {}
+            if not reg_blk.get("dismissal_hm"):
+                reg_blk["dismissal_hm"] = built["regular"]["dismissal_hm"]
+            if not reg_blk.get("morning_label"):
+                reg_blk["morning_label"] = built["regular"]["morning_label"]
+            if not reg_blk.get("afternoon_label"):
+                reg_blk["afternoon_label"] = built["regular"]["afternoon_label"]
+            if not reg_blk.get("afternoon_start_period"):
+                reg_blk["afternoon_start_period"] = built["regular"]["afternoon_start_period"]
+            bs["regular"] = reg_blk
+            if built.get("compressed") and isinstance(bs.get("compressed"), dict):
+                cmp_blk = bs["compressed"]
+                for fld in ("summary_note", "dismissal_hm", "sections"):
+                    if not cmp_blk.get(fld):
+                        cmp_blk[fld] = built["compressed"][fld]
+            elif built.get("compressed") and not bs.get("compressed"):
+                bs["compressed"] = built["compressed"]
+            bell = bs
+            bell_from_source = True
+
+    if bell is None:
+        inferred_reg: dict[str, str] = {}
+        for items in normalized_grid.values():
+            for it in items:
+                norm_t = normalize_time_range(str(it.get("time", "")))
+                if norm_t and _split_time_range_minutes(norm_t) is not None:
+                    inferred_reg.setdefault(str(it["period"]), norm_t)
+        if inferred_reg:
+            bell = build_bell_schedule_from_periods(inferred_reg)
+            bell_from_source = True
+
+    if bell is None:
+        bell = get_default_bell_schedule(preset_key)
 
     student = data.get("student") if isinstance(data.get("student"), dict) else {}
     class_name = str(data.get("class_name") or student.get("class_name") or "").strip()
@@ -955,6 +1189,7 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
         "electives_summary": str(student.get("electives_summary") or data.get("electives_summary") or ""),
         "cycle_length": cycle_len,
         "bell_schedule": bell,
+        "bell_from_source": bell_from_source,
         "subjects": merge_subject_metadata(data.get("subjects")),
         "elective_groups": normalized_groups,
         "grid": normalized_grid,

@@ -12,9 +12,9 @@ from db import CooldownManager, TimetableDB
 from hk_holidays import BELL_PRESETS, get_default_bell_schedule
 from ui_embeds import build_timetable_embed
 from ui_setup import (
-    BellPresetView,
     CalibrationModal,
     CalibrationView,
+    CustomBellModal,
     ElectivePickerView,
     OfflineCalendarModal,
     apply_demo_profile,
@@ -185,8 +185,13 @@ class TestUIAndBot(unittest.TestCase):
         class _DummyResponse:
             def __init__(self) -> None:
                 self.last_msg = ""
+                self.edited = False
 
             async def send_message(self, content: str = "", **kwargs) -> None:
+                self.last_msg = content
+
+            async def edit_message(self, content: str = "", **kwargs) -> None:
+                self.edited = True
                 self.last_msg = content
 
         class _DummyUser:
@@ -198,9 +203,19 @@ class TestUIAndBot(unittest.TestCase):
                 self.response = _DummyResponse()
 
         async def _run() -> None:
-            bell_view = BellPresetView(self.db, self.cooldowns, "u_cal")
+            bell_modal = CustomBellModal(self.db, self.cooldowns, "u_cal")
+            bell_modal.regular_input._value = "08:10-08:50\n08:55-09:35\n11:00-11:45"
+            bell_modal.compressed_input._value = "08:10-08:40\n08:40-09:10\n09:25-09:55"
+            bell_inter = _DummyInteraction()
+            await bell_modal.on_submit(bell_inter)
+            self.assertTrue(bell_inter.response.edited)
+            self.assertIn("08:10–11:45", bell_inter.response.last_msg)
+            u_saved = self.db.get_user("u_cal")
+            self.assertIsNotNone(u_saved)
+            self.assertEqual(u_saved["bell_schedule"]["regular"]["dismissal_hm"], [11, 45])
+            self.assertEqual(u_saved["bell_schedule"]["compressed"]["dismissal_hm"], [9, 55])
+
             cal_setup_view = CalibrationView(self.db, "u_cal", self.cooldowns, from_setup=True)
-            self.assertTrue(any(getattr(it, "label", "") == "⬅️ 返回設定主頁" for it in bell_view.children))
             self.assertTrue(any(getattr(it, "label", "") == "⬅️ 返回設定主頁" for it in cal_setup_view.children))
 
             # Anchor date cannot also be inside suspended_dates

@@ -2,8 +2,11 @@ import io
 import unittest
 
 from timetable_parser import (
+    AI_CONVERSION_PROMPT,
+    build_bell_schedule_from_periods,
     build_elective_option_entries,
     parse_ai_json_timetable,
+    parse_bell_periods_text,
     parse_period_and_time,
     parse_timetable_pdf,
     parse_timetable_tables,
@@ -252,6 +255,52 @@ class TestTimetableParser(unittest.TestCase):
         parsed = parse_ai_json_timetable(raw)
         self.assertTrue(parsed["ok"])
         self.assertEqual(parsed["template"]["grid"]["1"][0]["subject"], "ENG")
+
+    def test_custom_bell_schedule_builder_and_ai_json_bell_integration(self) -> None:
+        self.assertLessEqual(len(AI_CONVERSION_PROMPT), 2000)
+
+        # Non-standard 8-period school: starts 08:10, lunch between P5 & P6, dismissal 15:15, compressed ends 12:35
+        reg_txt = "08:10-08:45\n08:45-09:20\n09:35-10:10\n10:10-10:45\n11:00-11:35\n12:55-13:45\n13:50-14:30\n14:35-15:15"
+        cmp_txt = "08:10-08:40, 08:40-09:10, 09:25-09:55, 09:55-10:25, 10:40-11:10, 11:10-11:40, 11:55-12:15, 12:15-12:35"
+        reg_map = parse_bell_periods_text(reg_txt)
+        cmp_map = parse_bell_periods_text(cmp_txt)
+        bell = build_bell_schedule_from_periods(reg_map, cmp_map)
+
+        self.assertEqual(bell["regular"]["dismissal_hm"], [15, 15])
+        self.assertEqual(bell["regular"]["afternoon_start_period"], 6)
+        self.assertIn("08:10–11:35", bell["regular"]["morning_label"])
+        self.assertIn("12:55–15:15", bell["regular"]["afternoon_label"])
+        self.assertEqual(bell["compressed"]["dismissal_hm"], [12, 35])
+        self.assertEqual(len(bell["compressed"]["sections"]), 4)
+        self.assertIn("12:35", bell["compressed"]["summary_note"])
+
+        # Track B AI JSON with compact "bell" field applies real school times directly
+        ai_json = (
+            '{"class_name":"4A","cycle_length":6,'
+            '"bell":{"regular":{"1":"08:10-08:50","2":"08:55-09:35","3":"10:50-11:30"},'
+            '"compressed":{"1":"08:10-08:40","2":"08:40-09:10","3":"09:25-09:55"}},'
+            '"grid":{"1":[{"period":1,"subject":"ENG"},{"period":2,"subject":"MATH"},{"period":3,"subject":"CS"}]}}'
+        )
+        parsed = parse_ai_json_timetable(ai_json)
+        self.assertTrue(parsed["ok"])
+        tpl = parsed["template"]
+        self.assertTrue(tpl["bell_from_source"])
+        self.assertEqual(tpl["bell_schedule"]["regular"]["dismissal_hm"], [11, 30])
+        self.assertEqual(tpl["bell_schedule"]["regular"]["afternoon_start_period"], 3)
+        self.assertEqual(tpl["bell_schedule"]["compressed"]["dismissal_hm"], [9, 55])
+
+        # Track A PDF parser builds real dismissal_hm from parsed PDF rows instead of hk_7p defaults
+        pdf_tbl = [
+            ["Period", "Day 1", "Day 2", "Day 3"],
+            ["08:10-08:50", "ENG\nT02\nR301", "MATH\nT03\nR301", "CS\nT04\nR301"],
+            ["08:55-09:35", "CHIN\nT01\nR301", "ENG\nT02\nR301", "MATH\nT03\nR301"],
+        ]
+        pdf_res = parse_timetable_tables([pdf_tbl], full_text="Class: 4A\nHomeroom: R301")
+        self.assertTrue(pdf_res["ok"])
+        self.assertTrue(pdf_res["template"]["bell_from_source"])
+        self.assertEqual(pdf_res["template"]["bell_schedule"]["regular"]["dismissal_hm"], [9, 35])
+        self.assertIn("08:10–09:35", pdf_res["template"]["bell_schedule"]["regular"]["morning_label"])
+        self.assertEqual(pdf_res["template"]["bell_schedule"]["compressed"], {})
 
 
 if __name__ == "__main__":

@@ -1199,10 +1199,11 @@ def _resolve_lessons(config: dict[str, Any], cycle_day: int, compressed: bool) -
     resolved: list[dict[str, Any]] = []
     for item in raw_items:
         p = int(item["period"])
+        time_val = str(times.get(str(p), "")) if compressed else str(times.get(str(p), item.get("time", "")))
         resolved.append(
             {
                 "period": p,
-                "time": str(times.get(str(p), item.get("time", ""))),
+                "time": time_val,
                 "subject": str(item["subject"]),
                 "teacher": str(item.get("teacher", "")),
                 "room": str(item.get("room", "")),

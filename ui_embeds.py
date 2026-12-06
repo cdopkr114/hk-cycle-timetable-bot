@@ -43,7 +43,8 @@ def _format_lesson_row(lesson: dict[str, Any], config: dict[str, Any]) -> str:
     room_badge = f"**`📍{room}`**" if room and room != homeroom else (f"`{room}`" if room else "")
     room_part = f" · {room_badge}" if room_badge else ""
     teacher_part = f" · {teacher}" if teacher else ""
-    return f"`P{lesson['period']} {lesson['time']}` {emoji} **{subj}** {zh}{room_part}{teacher_part}"
+    p_badge = f"P{lesson['period']} {lesson['time']}" if lesson.get("time") else f"P{lesson['period']}"
+    return f"`{p_badge}` {emoji} **{subj}** {zh}{room_part}{teacher_part}"
 
 
 def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None = None) -> discord.Embed:
@@ -242,6 +243,8 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         cmp_note = (bell_cfg.get("compressed") or {}).get("summary_note")
         if cmp_note:
             desc_parts.append(f"⏱️ *{_clamp(cmp_note, 300)}*")
+        else:
+            desc_parts.append("⏱️ *今日為壓縮時間表（可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*")
 
     intervening = payload.get("intervening_events") or []
     if intervening:
@@ -314,9 +317,24 @@ def build_setup_dashboard_embed(
         and user
         and (user.get("electives_summary") or not ((user.get("raw_class_template") or {}).get("elective_groups")))
     )
-    has_bell = bool(user and user.get("bell_schedule"))
-
     has_dm = bool(user and user.get("dm_push_enabled"))
+
+    def _bell_summary_part(usr: dict[str, Any] | None) -> str:
+        bell = (usr or {}).get("bell_schedule") or {}
+        reg_p = (bell.get("regular") or {}).get("periods") or {}
+        if not isinstance(reg_p, dict) or not reg_p:
+            return ""
+        items = sorted(
+            ((int(k), str(v)) for k, v in reg_p.items() if str(k).isdigit() and "-" in str(v)),
+            key=lambda x: x[0],
+        )
+        if not items:
+            return ""
+        start_s = items[0][1].split("-", 1)[0].strip()
+        end_s = items[-1][1].split("-", 1)[1].strip()
+        cmp_p = (bell.get("compressed") or {}).get("periods") or {}
+        cmp_tag = " · 含壓縮表" if isinstance(cmp_p, dict) and cmp_p else ""
+        return f" · {len(items)} 節 `{start_s}–{end_s}`{cmp_tag}"
 
     def _school_mode_desc(sch: dict[str, Any]) -> str:
         mode = sch.get("calendar_mode")
@@ -328,6 +346,7 @@ def build_setup_dashboard_embed(
             return f"離線循環周 · Day 1–{sch['cycle_length']}"
         return f"官網 .ics · Day 1–{sch['cycle_length']}"
 
+    bell_part = _bell_summary_part(user) if has_timetable else ""
     lines = [
         f"{'✅' if has_school else '⬜'} **1. 學校校曆**："
         + (
@@ -337,7 +356,7 @@ def build_setup_dashboard_embed(
         ),
         f"{'✅' if has_timetable else '⬜'} **2. 班別課表**："
         + (
-            f"{_clamp(user['class_name'] or '已匯入', 30)}（班房 `{_clamp(user['homeroom'] or '未指定', 20)}` · 共 {len(user.get('cycle_days') or {})} 天）"
+            f"{_clamp(user['class_name'] or '已匯入', 30)}（班房 `{_clamp(user['homeroom'] or '未指定', 20)}` · 共 {len(user.get('cycle_days') or {})} 天{bell_part}）"
             if has_timetable
             else "可用 `/setup 課表pdf:<課表>`、AI 轉 JSON、分享碼或示例體驗"
         ),
@@ -347,9 +366,7 @@ def build_setup_dashboard_embed(
             if (user and user.get("electives_summary"))
             else ("無須分組選修" if has_timetable else "匯入課表後點選下拉選單")
         ),
-        f"{'✅' if has_bell else '⬜'} **4. 鐘點／壓縮時間表**："
-        + ("已設定常規與壓縮時間表" if has_bell else "預設香港標準 7 節制（可一鍵切換 7/8/9 節）"),
-        f"{'🔔' if has_dm else '🔕'} **5. 每晚私訊推送**："
+        f"{'🔔' if has_dm else '🔕'} **4. 每晚私訊推送**："
         + (
             f"已開啟（每晚 `{_clamp(user.get('dm_push_time', '21:00'), 10)}` HKT 自動推播次日課表）"
             if (user and has_dm)
