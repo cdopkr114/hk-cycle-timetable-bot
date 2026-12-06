@@ -257,8 +257,8 @@ class ElectivePickerView(discord.ui.View):
 
 class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校曆 (.ics)"):
     url_input = discord.ui.TextInput(
-        label="貼上學校官網校曆頁網址（或公開 .ics 連結）",
-        placeholder="https://www.yourschool.edu.hk/school-calendar/",
+        label="輸入學校官網網址或公開 .ics（可省略 https:// 或 www.）",
+        placeholder="例如：yourschool.edu.hk 或 https://www.yourschool.edu.hk/calendar",
         required=True,
         max_length=500,
     )
@@ -290,16 +290,22 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
         try:
             info = await asyncio.to_thread(discover_school_ics, raw_url)
         except (SSRFBlockedError, FetchBlockedError, ValueError) as err:
+            err_txt = str(err)
+            header = (
+                "ℹ️ **已連線貴校日曆，但未能自動辨識循環周**"
+                if err_txt.startswith("已成功讀取")
+                else "⚠️ **未能自動綁定該校曆源**"
+            )
             await interaction.followup.send(
-                f"⚠️ **未能自動連線該校曆源**：\n{err}\n\n"
-                "👇 可直接點下方 **「📆 離線循環」**、**「🗓️ 單雙周」** 或 **「🏫 校曆庫」** 繼續設定：",
+                f"{header}：\n{err_txt}\n\n"
+                "👇 可點下方 **「📆 離線循環」**、**「🗓️ 單雙周」** 或 **「🏫 校曆庫」** 繼續設定：",
                 view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
                 ephemeral=True,
             )
             return
         except Exception as err:
             await interaction.followup.send(
-                f"⚠️ 探測校曆時發生未預期錯誤：`{err}`\n👇 建議改點下方 **「📆 離線循環」**：",
+                f"⚠️ **探測校曆時發生未預期錯誤**：`{err}`\n👇 建議點下方 **「📆 離線循環」** 或 **「🏫 校曆庫」**：",
                 view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
                 ephemeral=True,
             )
@@ -596,7 +602,8 @@ class CalendarSearchModal(discord.ui.Modal, title="🔎 搜尋本校現成校曆
         if not snaps:
             await interaction.response.send_message(
                 f"🔍 資料庫暫未收錄符合「`{q}`」的校曆快照。\n"
-                "👉 你可以點 **「📥 貼上校曆 AI JSON」**，或在訊息欄執行 **`/setup 校曆檔:<PDF或圖片>`** 成為本校第一位建檔同學！",
+                "👇 可直接點下方 **「📥 貼校曆 JSON」**、**「📋 校曆 Prompt」**，或在訊息欄執行 **`/setup 校曆檔:<PDF或圖片>`** 成為本校第一位建檔同學！",
+                view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
                 ephemeral=True,
             )
             return
@@ -1136,15 +1143,15 @@ class CalendarLibraryView(discord.ui.View):
         self.cooldowns = cooldowns
         self.user_id = user_id
 
-    @discord.ui.button(label="🔎 搜尋本校現成校曆庫", style=discord.ButtonStyle.primary, row=0)
+    @discord.ui.button(label="🔎 搜尋校曆庫", style=discord.ButtonStyle.primary, row=0)
     async def search_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.send_modal(CalendarSearchModal(self.db, self.cooldowns, self.user_id))
 
-    @discord.ui.button(label="📥 貼上校曆 AI JSON（含星期校驗）", style=discord.ButtonStyle.success, row=0)
+    @discord.ui.button(label="📥 貼校曆 JSON", style=discord.ButtonStyle.success, row=0)
     async def paste_cal_json_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.send_modal(PasteCalendarJsonModal(self.db, self.cooldowns, self.user_id))
 
-    @discord.ui.button(label="📋 複製校曆轉 JSON Prompt", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="📋 校曆 Prompt", style=discord.ButtonStyle.secondary, row=1)
     async def prompt_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         providers = get_configured_ai_providers()
         if providers:
@@ -1158,7 +1165,7 @@ class CalendarLibraryView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(

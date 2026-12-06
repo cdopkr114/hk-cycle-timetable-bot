@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
@@ -25,7 +26,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from db import TimetableDB
 from hk_holidays import HK_PUBLIC_HOLIDAYS, get_default_bell_schedule, merge_subject_metadata
-from ssrf_guard import MAX_ICS_BYTES, safe_fetch_text, validate_public_https_url
+from ssrf_guard import (
+    MAX_ICS_BYTES,
+    FetchBlockedError,
+    SSRFBlockedError,
+    safe_fetch_text,
+    validate_public_https_url,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "examples" / "timetable.example.json"
@@ -439,20 +446,73 @@ def make_school_key(identifier: str) -> str:
     return f"{host_slug}-{digest}"
 
 
+def _build_www_fallback_url(url: str) -> str | None:
+    """Return https://www.<host>... if *url* is a bare apex hostname eligible for www. fallback."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host.startswith("www.") or "." not in host:
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+    if parsed.username or parsed.password:
+        return None
+    netloc = f"www.{host}"
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, ""))
+
+
+def _clean_school_title(raw_title: str) -> str:
+    cleaned = re.sub(r"\s+", " ", html.unescape(raw_title or "")).strip()
+    cleaned = re.sub(
+        r"^(?:home(?:page)?|welcome|主頁|首頁)\s*[|\-–—:]\s*",
+        "",
+        cleaned,
+        flags=re.I,
+    ).strip()
+    return cleaned[:64]
+
+
 def discover_school_ics(raw_url: str) -> dict[str, Any]:
     """
     Auto-discover public cycle & event .ics feeds from either:
     - a direct .ics URL
     - a Google Calendar embed URL
-    - a school calendar webpage (HTML + up to 5 same-origin scripts)
-    Enforces SSRF validation on every network request.
+    - a school calendar webpage (HTML + up to 5 same-origin scripts + same-origin calendar subpages/iframes)
+    Supports bare domains (auto-prepending https://) and automatic www. DNS fallback for HK schools
+    whose DNS omits apex records, while enforcing strict SSRF validation on every network request.
     """
     url = (raw_url or "").strip()
     if url.startswith("webcal://"):
         url = "https://" + url[len("webcal://"):]
-    validate_public_https_url(url, resolve_dns=True)
+    elif "://" not in url and re.match(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/.*)?$", url):
+        url = "https://" + url
 
-    res = safe_fetch_text(url, max_bytes=MAX_ICS_BYTES)
+    try:
+        validate_public_https_url(url, resolve_dns=True)
+        res = safe_fetch_text(url, max_bytes=MAX_ICS_BYTES)
+    except (SSRFBlockedError, FetchBlockedError) as first_err:
+        err_msg = str(first_err)
+        can_try_www = isinstance(first_err, FetchBlockedError) or ("無法解析網域" in err_msg)
+        www_url = _build_www_fallback_url(url) if can_try_www else None
+        if not www_url:
+            raise
+        try:
+            validate_public_https_url(www_url, resolve_dns=True)
+            res = safe_fetch_text(www_url, max_bytes=MAX_ICS_BYTES)
+        except SSRFBlockedError as second_err:
+            if "無法解析網域" in str(second_err):
+                orig_host = urllib.parse.urlsplit(url).hostname or url
+                raise SSRFBlockedError(
+                    f"無法解析網域 `{orig_host}`（已自動嘗試 `www.{orig_host}`），請檢查網址是否拼寫正確。"
+                ) from second_err
+            raise
+        except FetchBlockedError:
+            raise first_err
+
     final_url = res.final_url
     body = res.body
 
@@ -461,7 +521,10 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
         events = parse_ics_events(body)
         cycle_days = _extract_cycle_days_from_events(events)
         if not cycle_days:
-            raise ValueError("已抓到 `.ics` 日曆檔，但裡面沒有偵測到 `Day 1–N` 循環日標記；若此連結僅含假期/活動，請改用「離線循環周推算」配合使用。")
+            raise ValueError(
+                "已成功讀取該 `.ics` 日曆檔，但裡面沒有標註 `Day 1–N` 循環日；"
+                "若此連結僅含假期／活動，建議改用「📆 離線循環」或「🗓️ 單雙周」。"
+            )
         cycle_len = max(cycle_days.values())
         parsed = urllib.parse.urlsplit(final_url)
         host_label = parsed.hostname or "School"
@@ -518,8 +581,7 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
 
     if not candidates:
         raise ValueError(
-            "在這個網頁沒有偵測到公開的 `.ics` 或 Google 日曆訂閱源（可能使用了內網登入、動態渲染或純 PDF 校曆）。\n"
-            "💡 建議直接使用 **「📆 離線循環周推算」**，只需填循環天數與今天是 Day X，一樣精準又免官網！"
+            "在這個網頁沒有偵測到公開的 `.ics` 或 Google 日曆訂閱源（可能使用了內網登入、動態渲染或純 PDF 校曆）。"
         )
 
     probed: list[tuple[str, list[dict[str, str]], dict[str, int]]] = []
@@ -542,12 +604,10 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
         total_events = sum(len(item[1]) for item in probed)
         if total_events > 0:
             raise ValueError(
-                f"已成功讀取貴校公開日曆（共 `{total_events}` 條活動／假期），但該日曆沒有標註 `Day 1–N` 循環日。\n"
-                "💡 建議改用 **「📆 離線循環周推算」**，填入循環天數與今天是 Day X，搭配內建香港假期即可精準使用！"
+                f"已成功讀取貴校公開日曆（共 `{total_events}` 條活動／假期），但該日曆沒有標註 `Day 1–N` 循環日。"
             )
         raise ValueError(
-            "找到了公開日曆連結，但裡面沒有包含 `Day 1–N` 循環日資料。\n"
-            "💡 建議改用 **「📆 離線循環周推算」**，搭配內建香港假期即可精準推算！"
+            "找到了公開日曆連結，但裡面沒有包含 `Day 1–N` 循環日資料。"
         )
 
     cycle_ics_url, _, best_cycle_days = max(cycle_entries, key=lambda x: len(x[2]))
@@ -562,10 +622,10 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
         best_event_ranges = _build_event_ranges(raw_evs)
 
     title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
-    page_title = re.sub(r"\s+", " ", html.unescape(title_m.group(1))).strip() if title_m else ""
+    page_title = _clean_school_title(title_m.group(1)) if title_m else ""
     parsed = urllib.parse.urlsplit(final_url)
     host_name = parsed.hostname or "School"
-    name_hint = page_title[:48] if page_title else host_name
+    name_hint = page_title if page_title else host_name
     cycle_len = max(best_cycle_days.values())
 
     return {

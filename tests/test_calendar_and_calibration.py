@@ -397,6 +397,52 @@ class TestCalendarAndCalibration(unittest.TestCase):
             self.assertEqual(res["cycle_days_count"], 3)
             self.assertEqual(res["cycle_length"], 3)
 
+    def test_discover_bare_domain_auto_https_www_dns_fallback_and_title_cleanup(self) -> None:
+        from ssrf_guard import SSRFBlockedError
+
+        home_html = (
+            "<html><head><title>Home | Example Catholic Secondary School 示例中學</title></head><body>"
+            "<iframe src='https://calendar.google.com/calendar/embed?src=www_cycle%40group.calendar.google.com'></iframe>"
+            "</body></html>"
+        )
+        cycle_ics = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260902\nSUMMARY:Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260903\nSUMMARY:Day 2\nEND:VEVENT\n"
+            "END:VCALENDAR"
+        )
+        seen_validated: list[str] = []
+
+        def fake_validate(u: str, **kw):
+            seen_validated.append(u)
+            if u == "https://nowww-apex.edu.hk":
+                raise SSRFBlockedError("無法解析網域 `nowww-apex.edu.hk`，請檢查網址是否正確。")
+            if u == "https://private-target.edu.hk":
+                raise SSRFBlockedError("已封鎖私有/內網 IP。")
+            return u
+
+        def fake_fetch(url: str, **kwargs):
+            if url == "https://www.nowww-apex.edu.hk":
+                return SafeFetchResult(url, 200, "text/html", home_html)
+            if "www_cycle" in url:
+                return SafeFetchResult(url, 200, "text/calendar", cycle_ics)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("schedule_engine.validate_public_https_url", side_effect=fake_validate), \
+             patch("schedule_engine.safe_fetch_text", side_effect=fake_fetch):
+            # 1. Bare apex domain (no https://, no www.) falls back safely to https://www.<host>
+            res = discover_school_ics("nowww-apex.edu.hk")
+            self.assertEqual(res["cycle_days_count"], 2)
+            self.assertEqual(res["name_hint"], "Example Catholic Secondary School 示例中學")
+            self.assertIn("https://nowww-apex.edu.hk", seen_validated)
+            self.assertIn("https://www.nowww-apex.edu.hk", seen_validated)
+
+            # 2. Private IP SSRF block NEVER falls back to www.
+            seen_validated.clear()
+            with self.assertRaises(SSRFBlockedError):
+                discover_school_ics("https://private-target.edu.hk")
+            self.assertEqual(seen_validated, ["https://private-target.edu.hk"])
+
     def test_roman_and_letter_cycle_day_formats_parsed_accurately(self) -> None:
         ics_roman = (
             "BEGIN:VCALENDAR\n"
