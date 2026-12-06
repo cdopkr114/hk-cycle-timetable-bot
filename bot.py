@@ -15,6 +15,7 @@ import secrets
 import sys
 import time
 import traceback
+from pathlib import Path
 from typing import Any
 
 import discord
@@ -714,7 +715,7 @@ class TimetableBotClient(discord.Client):
 
 
 def main() -> None:
-    load_dotenv()
+    load_dotenv(Path(__file__).resolve().parent / ".env")
     token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
     if not token or token == "your_discord_bot_token_here":
         raise SystemExit("請先於 .env 填寫 DISCORD_BOT_TOKEN！（建議以 chmod 600 .env 保護金鑰）")

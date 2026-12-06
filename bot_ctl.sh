@@ -20,9 +20,10 @@ run_check() {
   lock_perms
   "$VENV_PY" - <<'PY'
 import os, sys
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(".env"))
 tok = (os.getenv("DISCORD_BOT_TOKEN") or "").strip()
 tok_ok = bool(tok) and tok != "your_discord_bot_token_here"
 print(f"[{'OK' if tok_ok else 'MISSING'}] DISCORD_BOT_TOKEN in .env")
