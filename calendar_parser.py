@@ -82,14 +82,15 @@ WEEKDAY_TOKEN_MAP: dict[str, int] = {
 CALENDAR_AI_CONVERSION_PROMPT = """請幫我把這份香港中學校曆（PDF / 圖片 / 網頁截圖）轉換成嚴格的純 JSON 格式，只輸出 JSON（不要任何解釋文字或註解）。
 
 重要規則（防看錯欄位）：
-1. 請填寫學校英文或中文名稱 "school_name"，以及學年 "academic_year"（例如 "2026-27"）。
-2. "calendar_mode" 請視乎貴校制度選填：
-   - 循環周（Day 1–6 / Day 1–7 / 1-I~VI）：填 "cycle" 並寫清楚 "cycle_length"（例如 6 或 7）
-   - 固定單雙周（Week A / Week B，假期不順延）：填 "odd_even"，並填 "cycle_length": 10
-3. 如校曆明確標示了循環日或某基準日，請填入 "cycle_days"（例如 {"2026-09-02": {"day": 1, "weekday": "Wed"}}）或填 "anchor_date" + "anchor_day"（單雙周則填 "anchor_week": "A" 或 "B"）。
-4. 請務必從不同月份挑出 3 至 6 個日期填入 "weekday_checks"，同時寫下你在月曆格上看到的真實星期幾（Mon/Tue/Wed/Thu/Fri/Sat/Sun），供系統進行防串列交叉校驗！
+1. 請填寫學校英文或中文名稱 `school_name`，以及學年 `academic_year`（例如 "2026-27"）。
+2. `calendar_mode` 請視乎貴校制度選填：
+   - 循環周（Day 1–6 / Day 1–7 / 1-I~VI）：填 "cycle" 並寫清楚 `cycle_length`（例如 6 或 7）
+   - 固定單雙周（Week A / Week B，假期不順延）：填 "odd_even"，並填 `"cycle_length": 10`
+3. 如校曆明確標示了循環日或某基準日，請填入 `cycle_days`（例如 `{"2026-09-02": {"day": 1, "weekday": "Wed"}}`）或填 `anchor_date` + `anchor_day`（單雙周則填 `"anchor_week": "A"` 或 `"B"`）。
+4. 請務必從不同月份挑出 3 至 6 個日期填入 `weekday_checks`，同時寫下你在月曆格上看到的真實星期幾（Mon/Tue/Wed/Thu/Fri/Sat/Sun），供系統進行防串列交叉校驗！
 
 請嚴格套用以下 JSON 結構：
+```json
 {
   "school_name": "Example Secondary School",
   "academic_year": "2026-27",
@@ -114,7 +115,8 @@ CALENDAR_AI_CONVERSION_PROMPT = """請幫我把這份香港中學校曆（PDF / 
   "special_events": [
     {"start": "2026-10-22", "end": "2026-10-23", "label": "Sports Day"}
   ]
-}"""
+}
+```"""
 
 
 def parse_weekday_token(raw: str) -> int | None:

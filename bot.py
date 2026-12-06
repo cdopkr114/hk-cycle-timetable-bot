@@ -531,9 +531,18 @@ class TimetableBotClient(discord.Client):
                         ephemeral=True,
                     )
                 elif parsed.get("fallback_to_prompt"):
+                    guide_embed = discord.Embed(
+                        title="📋 改用免費自助 Prompt 建立校曆快照",
+                        description=(
+                            f"{parsed['error']}\n\n"
+                            "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt，連同校曆丟給任意免費 AI\n"
+                            "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕 **「📥 貼校曆 JSON」** 匯入！"
+                        ),
+                        color=0xF5A623,
+                    )
                     await interaction.followup.send(
-                        f"{parsed['error']}\n\n📋 **請複製以下 Prompt 連同校曆丟給免費 AI，再點下方綠色按鈕貼回 JSON：**\n"
-                        f"```text\n{CALENDAR_AI_CONVERSION_PROMPT}\n```",
+                        content=CALENDAR_AI_CONVERSION_PROMPT,
+                        embed=guide_embed,
                         view=CalendarLibraryView(db, cooldowns, uid, show_prompt_btn=False),
                         ephemeral=True,
                     )

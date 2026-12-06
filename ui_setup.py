@@ -1268,17 +1268,22 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
 
     async def _on_prompt(self, interaction: discord.Interaction) -> None:
         providers = get_configured_ai_providers()
+        desc = (
+            "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt（不會夾帶這張說明卡），再連同校曆 PDF／截圖丟給任意免費 AI\n"
+            "2️⃣ 複製 AI 輸出的 JSON，點下方 **「📥 貼校曆 JSON」** 驗證並建檔！"
+        )
         if providers:
             chain_txt = " ＋ ".join("Gemini (優先)" if p == "gemini" else "DeepSeek (PDF 備援)" for p in providers)
-            ai_note = f"\n\n✨ **本伺服器已啟用限額內建 AI（`{chain_txt}`）**：亦可直接使用 `/setup 校曆檔:<PDF或圖片>` 5 秒解析預覽！"
-        else:
-            ai_note = ""
+            desc += f"\n\n✨ **本伺服器已啟用限額內建 AI（`{chain_txt}`）**：亦可直接使用 `/setup 校曆檔:<PDF或圖片>` 5 秒解析預覽！"
+        embed = discord.Embed(
+            title="📋 校曆轉 JSON 操作步驟",
+            description=desc,
+            color=0x5865F2,
+        )
+        embed.set_footer(text="🛡️ 內含日期＋星期交叉指紋校驗，防止 AI 讀表串列")
         await interaction.response.edit_message(
-            content=(
-                "📋 **把校曆 PDF / 官網截圖連同這段 Prompt 丟給任何免費 AI**（含日期＋星期交叉指紋防看錯）：\n"
-                f"```text\n{CALENDAR_AI_CONVERSION_PROMPT}\n```{ai_note}"
-            ),
-            embed=None,
+            content=CALENDAR_AI_CONVERSION_PROMPT,
+            embed=embed,
             view=CalendarLibraryView(self.db, self.cooldowns, self.user_id, show_prompt_btn=False),
         )
 
@@ -1576,14 +1581,18 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         self.add_item(back_btn)
 
     async def _on_ai_json(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(
-            content=(
-                "🤖 **Track B — 萬能零 AI 成本匯入法（支援 eClass / aSc / WebSAMS / 手機拍照截圖）**\n"
-                "1️⃣ **長按複製下面這段 Prompt**，連同你的課表截圖或 PDF 丟給任何你常用的免費 AI：\n"
-                f"```text\n{AI_CONVERSION_PROMPT}\n```\n"
+        embed = discord.Embed(
+            title="🤖 Track B — 萬能零 AI 成本匯入步驟",
+            description=(
+                "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt（不會夾帶這張說明卡），連同課表截圖或 PDF 丟給任意免費 AI\n"
                 "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕貼回匯入（若 JSON 太長，也可存成 `.json` 檔用 `/setup json檔案:<檔案>` 上傳）！"
             ),
-            embed=None,
+            color=0x5865F2,
+        )
+        embed.set_footer(text="💡 支援 eClass / aSc / WebSAMS / 手機拍照截圖")
+        await interaction.response.edit_message(
+            content=AI_CONVERSION_PROMPT,
+            embed=embed,
             view=AiTrackBView(self.db, self.cooldowns, self.user_id),
         )
 
@@ -1716,10 +1725,17 @@ class MoreMenuView(_OwnerScopedSubMenu):
             "day_tips": user.get("day_tips") or {},
         }
         code = self.db.create_share_code(self.user_id, school_key, {"template": tpl})
+        embed = discord.Embed(
+            title=f"🔗 同班 10 秒分享碼已產生：{code}",
+            description=(
+                "**長按本訊息 → 點「複製文字」**，即可只複製上方純指令傳給同班同學（**不含你個人的選修或隱私**）！\n"
+                f"或讓同學在 `/setup` 點「🔗 輸分享碼」直接輸入 `{code}`。"
+            ),
+            color=0x22C55E,
+        )
         await interaction.response.send_message(
-            f"🔗 **你的同班 10 秒分享碼已產生：`{code}`**\n"
-            f"把這句複製給同班同學即可（**不含你個人的選修或隱私**）：\n"
-            f"```text\n/setup 同班分享碼:{code}\n```",
+            content=f"/setup 同班分享碼:{code}",
+            embed=embed,
             ephemeral=True,
         )
 

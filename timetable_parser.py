@@ -38,11 +38,12 @@ COMMON_ROOM_RE = re.compile(
 
 AI_CONVERSION_PROMPT = """請幫我把這張香港中學課表圖片／PDF 轉換成嚴格的純 JSON 格式，只輸出 JSON（不要多餘解釋文字）。
 規則：
-1. 若這是我個人的課表，填在 "cycle_days"（鍵為 "1", "2"...）；若這是全班課表（含選修組別），請把選修選項填進 "elective_groups"，並把每日節次填進 "grid"。
-2. 若某節選修課在特定日子使用「特例課室」（例如平時在實驗室，但 Day 1 第 1 節改在普通課室），請在該節加上 "room_override": {"CHEM": "R302"}。
-3. 雙老師或分班課室請保留斜線格式，例如 "teacher": "T02/T09", "room": "R301/R501"。
+1. 若這是我個人的課表，填在 `cycle_days`（鍵為 "1", "2"...）；若這是全班課表（含選修組別），請把選修選項填進 `elective_groups`，並把每日節次填進 `grid`。
+2. 若某節選修課在特定日子使用「特例課室」（例如平時在實驗室，但 Day 1 第 1 節改在普通課室），請在該節加上 `room_override`: `{"CHEM": "R302"}`。
+3. 雙老師或分班課室請保留斜線格式，例如 `"teacher": "T02/T09", "room": "R301/R501"`。
 
 請嚴格套用以下 JSON 結構：
+```json
 {
   "class_name": "4A",
   "homeroom": "R301",
@@ -60,7 +61,8 @@ AI_CONVERSION_PROMPT = """請幫我把這張香港中學課表圖片／PDF 轉�
       {"period": 3, "subject": "PE", "teacher": "T10", "room": "GYM"}
     ]
   }
-}"""
+}
+```"""
 
 
 def _normalize_group_key(name: str) -> str:

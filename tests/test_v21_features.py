@@ -15,7 +15,10 @@ from ai_calendar_client import (
     parse_calendar_file_with_capped_ai,
 )
 from bot import TimetableBotClient
-from calendar_parser import validate_calendar_json_with_weekday_crosscheck
+from calendar_parser import (
+    CALENDAR_AI_CONVERSION_PROMPT,
+    validate_calendar_json_with_weekday_crosscheck,
+)
 from db import CooldownManager, TimetableDB, infer_academic_year
 from hk_holidays import get_default_bell_schedule
 from schedule_engine import (
@@ -24,6 +27,7 @@ from schedule_engine import (
     format_cycle_slot_label,
 )
 from tests.test_timetable_parser import _build_minimal_pdf_with_text
+from timetable_parser import AI_CONVERSION_PROMPT
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup import (
     CalendarLibraryView,
@@ -771,6 +775,57 @@ class TestV21Features(unittest.TestCase):
             self.assertGreaterEqual(len(m_oe.children), 4)
 
         asyncio.run(_check())
+
+    def test_mobile_copyable_prompts_and_share_code_keep_pure_content_and_guide_embed(self) -> None:
+        self.db.upsert_user("u_copy", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+
+        class _DummyResp:
+            def __init__(self) -> None:
+                self.kwargs: dict[str, object] = {}
+
+            async def edit_message(self, **kwargs) -> None:
+                self.kwargs = kwargs
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.kwargs = {"content": content, **kwargs}
+
+        class _DummyUser:
+            id = "u_copy"
+
+        class _DummyInter:
+            def __init__(self) -> None:
+                self.user = _DummyUser()
+                self.response = _DummyResp()
+
+        async def _run() -> None:
+            v_tt = TimetableMenuView(self.db, self.cooldowns, "u_copy")
+            inter_tt = _DummyInter()
+            await v_tt._on_ai_json(inter_tt)
+            tt_content = str(inter_tt.response.kwargs.get("content") or "")
+            self.assertEqual(tt_content, AI_CONVERSION_PROMPT)
+            self.assertLessEqual(len(tt_content), 2000)
+            self.assertNotIn("Track B", tt_content)
+            self.assertNotIn("```text", tt_content)
+            self.assertIsInstance(inter_tt.response.kwargs.get("embed"), discord.Embed)
+
+            v_lib = CalendarLibraryView(self.db, self.cooldowns, "u_copy")
+            inter_lib = _DummyInter()
+            await v_lib._on_prompt(inter_lib)
+            lib_content = str(inter_lib.response.kwargs.get("content") or "")
+            self.assertEqual(lib_content, CALENDAR_AI_CONVERSION_PROMPT)
+            self.assertLessEqual(len(lib_content), 2000)
+            self.assertNotIn("```text", lib_content)
+            self.assertIsInstance(inter_lib.response.kwargs.get("embed"), discord.Embed)
+
+            v_more = MoreMenuView(self.db, self.cooldowns, "u_copy")
+            inter_share = _DummyInter()
+            await v_more._on_create_share(inter_share)
+            share_content = str(inter_share.response.kwargs.get("content") or "")
+            self.assertTrue(share_content.startswith("/setup 同班分享碼:HK-"))
+            self.assertNotIn("\n", share_content)
+            self.assertIsInstance(inter_share.response.kwargs.get("embed"), discord.Embed)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":
