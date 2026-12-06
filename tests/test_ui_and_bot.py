@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,11 +13,14 @@ from db import CooldownManager, TimetableDB
 from hk_holidays import BELL_PRESETS, get_default_bell_schedule
 from ui_embeds import build_timetable_embed
 from ui_setup import (
+    CalendarMenuView,
     CalibrationModal,
     CalibrationView,
     CustomBellModal,
     ElectivePickerView,
     OfflineCalendarModal,
+    SetupDashboardView,
+    WebsiteIcsModal,
     apply_demo_profile,
 )
 
@@ -378,6 +382,113 @@ class TestUIAndBot(unittest.TestCase):
             self.assertIn(err_id, err_inter.response.sent)
             self.assertTrue(err_inter.response.ephemeral)
             await client.close()
+
+        asyncio.run(_run())
+
+    def test_website_ics_modal_and_refresh_use_thinking_defer_with_followup_fallback(self) -> None:
+        fake_ics = {
+            "school_key": "example-edu-hk",
+            "name_hint": "Example Secondary School",
+            "calendar_page_url": "https://example.edu.hk/cal",
+            "cycle_ics_url": "https://example.edu.hk/cycle.ics",
+            "events_ics_url": "",
+            "cycle_length": 6,
+            "cycle_days": {"2026-09-01": 1},
+            "event_ranges": [],
+            "cycle_days_count": 1,
+            "events_count": 0,
+        }
+
+        class _FakeResp:
+            def __init__(self) -> None:
+                self.defer_calls: list[tuple[bool, bool]] = []
+                self.done = False
+
+            def is_done(self) -> bool:
+                return self.done
+
+            async def defer(self, *, ephemeral: bool = False, thinking: bool = False) -> None:
+                self.defer_calls.append((ephemeral, thinking))
+                self.done = True
+
+            async def send_message(self, content: str = "", *, ephemeral: bool = False) -> None:
+                self.done = True
+
+        class _FakeFollowup:
+            def __init__(self) -> None:
+                self.sent_calls: list[dict] = []
+
+            async def send(self, content: str = "", **kwargs) -> None:
+                self.sent_calls.append({"content": content, **kwargs})
+
+        class _FakeInter:
+            def __init__(self, uid: str, *, guild: object | None, fail_edit: bool = False) -> None:
+                self.user = types.SimpleNamespace(id=uid)
+                self.guild = guild
+                self.response = _FakeResp()
+                self.followup = _FakeFollowup()
+                self.edit_calls: list[dict] = []
+                self._fail_edit = fail_edit
+
+            async def edit_original_response(self, **kwargs) -> None:
+                if self._fail_edit:
+                    raise discord.HTTPException(
+                        types.SimpleNamespace(status=404, reason="Not Found"),
+                        {"code": 10008, "message": "Unknown Message"},
+                    )
+                self.edit_calls.append(kwargs)
+
+        async def _run() -> None:
+            # 1. Server channel (guild present): ephemeral thinking defer + edit_original_response
+            modal_guild = WebsiteIcsModal(self.db, self.cooldowns, "u_ics_guild")
+            modal_guild.url_input._value = "example.edu.hk"
+            modal_guild.school_name_input._value = ""
+            inter_guild = _FakeInter("u_ics_guild", guild=object())
+
+            with patch("ui_setup.discover_school_ics", return_value=fake_ics):
+                await modal_guild.on_submit(inter_guild)
+
+            self.assertEqual(inter_guild.response.defer_calls, [(True, True)])
+            self.assertEqual(len(inter_guild.edit_calls), 1)
+            self.assertIn("✅", inter_guild.edit_calls[0]["content"])
+            self.assertIsInstance(inter_guild.edit_calls[0]["view"], SetupDashboardView)
+            user_rec = self.db.get_user("u_ics_guild")
+            self.assertIsNotNone(user_rec)
+            self.assertEqual(user_rec["school_key"], "example-edu-hk")
+
+            # 2. DM (guild=None) + HTTPException on edit_original_response -> falls back to followup.send cleanly
+            modal_dm = WebsiteIcsModal(self.db, self.cooldowns, "u_ics_dm")
+            modal_dm.url_input._value = "example.edu.hk"
+            modal_dm.school_name_input._value = ""
+            inter_dm = _FakeInter("u_ics_dm", guild=None, fail_edit=True)
+
+            with patch("ui_setup.discover_school_ics", return_value=fake_ics):
+                await modal_dm.on_submit(inter_dm)
+
+            self.assertEqual(inter_dm.response.defer_calls, [(False, True)])
+            self.assertEqual(len(inter_dm.followup.sent_calls), 1)
+            fb_call = inter_dm.followup.sent_calls[0]
+            self.assertFalse(fb_call["ephemeral"])
+            self.assertIn("✅", fb_call["content"])
+            self.assertIsInstance(fb_call["view"], SetupDashboardView)
+            self.assertIsNotNone(fb_call.get("embed"))
+            self.assertIsNotNone(fb_call.get("view"))
+
+            # 3. CalendarMenuView._on_refresh also uses thinking defer(ephemeral=True, thinking=True)
+            cal_view = CalendarMenuView(self.db, self.cooldowns, "u_ics_guild")
+            inter_refresh = _FakeInter("u_ics_guild", guild=object())
+            sync_res = {
+                "live_ok": True,
+                "cycle_days_count": 1,
+                "event_ranges_count": 0,
+                "synced_at_local": "2026-12-06 23:54 HKT",
+            }
+            with patch("ui_setup.sync_school_calendar", return_value=sync_res):
+                await cal_view._on_refresh(inter_refresh)
+
+            self.assertEqual(inter_refresh.response.defer_calls, [(True, True)])
+            self.assertEqual(len(inter_refresh.edit_calls), 1)
+            self.assertIn("✅", inter_refresh.edit_calls[0]["content"])
 
         asyncio.run(_run())
 

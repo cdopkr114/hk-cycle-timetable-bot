@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import date
 from typing import Any
 
 import discord
+
+_LOGGER = logging.getLogger(__name__)
 
 from ai_calendar_client import get_configured_ai_providers, is_builtin_ai_enabled
 from calendar_parser import (
@@ -267,6 +270,28 @@ class ElectivePickerView(discord.ui.View):
         )
 
 
+async def _finish_deferred_response(
+    interaction: discord.Interaction,
+    *,
+    content: str | None = None,
+    embed: discord.Embed | None = None,
+    view: discord.ui.View | None = None,
+) -> None:
+    """Complete a deferred(thinking=True) interaction, falling back to followup on HTTPException."""
+    try:
+        await interaction.edit_original_response(content=content, embed=embed, view=view)
+    except discord.HTTPException:
+        kwargs: dict[str, Any] = {
+            "content": content or "",
+            "ephemeral": getattr(interaction, "guild", None) is not None,
+        }
+        if embed is not None:
+            kwargs["embed"] = embed
+        if view is not None:
+            kwargs["view"] = view
+        await interaction.followup.send(**kwargs)
+
+
 # ==================== Modals ====================
 
 
@@ -299,7 +324,8 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
             )
             return
 
-        await interaction.response.defer()
+        is_ephemeral = getattr(interaction, "guild", None) is not None
+        await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
         raw_url = self.url_input.value.strip()
         custom_name = self.school_name_input.value.strip()
         try:
@@ -311,7 +337,8 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
                 if err_txt.startswith("已成功讀取")
                 else "⚠️ **未能自動綁定該校曆源**"
             )
-            await interaction.edit_original_response(
+            await _finish_deferred_response(
+                interaction,
                 content=(
                     f"{header}：\n{err_txt}\n\n"
                     "👇 可點下方 **「📆 離線循環」**、**「🗓️ 單雙周」** 或 **「🏫 校曆庫」** 繼續設定："
@@ -321,7 +348,8 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
             )
             return
         except Exception as err:
-            await interaction.edit_original_response(
+            await _finish_deferred_response(
+                interaction,
                 content=f"⚠️ **探測校曆時發生未預期錯誤**：`{err}`\n👇 建議點下方 **「📆 離線循環」** 或 **「🏫 校曆庫」**：",
                 embed=None,
                 view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=True),
@@ -350,11 +378,27 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
         )
         self.db.upsert_user(self.user_id, school_key=school["school_key"])
         embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.edit_original_response(
+        await _finish_deferred_response(
+            interaction,
             content=f"✅ **成功綁定學校公開校曆！** 已自動抓回 `{info['cycle_days_count']}` 天循環日（Day 1–{info['cycle_length']}）與 `{info['events_count']}` 條活動。",
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        _LOGGER.exception("WebsiteIcsModal failed: %s", error)
+        msg = (
+            f"⚠️ **處理校曆網址時發生未預期錯誤**：`{type(error).__name__}: {error}`\n"
+            "請稍後再試或改用「📆 離線循環」。"
+        )
+        is_ephemeral = getattr(interaction, "guild", None) is not None
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=is_ephemeral)
+            else:
+                await interaction.response.send_message(msg, ephemeral=is_ephemeral)
+        except discord.HTTPException:
+            pass
 
 
 class OfflineCalendarModal(discord.ui.Modal, title="📆 離線循環周設定（無需官網 .ics）"):
@@ -1584,7 +1628,8 @@ class CalendarMenuView(_OwnerScopedSubMenu):
         if not self.bound_school:
             await self._go_home(interaction)
             return
-        await interaction.response.defer()
+        is_ephemeral = getattr(interaction, "guild", None) is not None
+        await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
         res = await asyncio.to_thread(sync_school_calendar, self.db, self.bound_school["school_key"], force=True)
         banner = _format_bound_school_banner(self.bound_school)
         if res.get("live_ok"):
@@ -1594,7 +1639,8 @@ class CalendarMenuView(_OwnerScopedSubMenu):
             )
         else:
             status_line = f"⚠️ 本次刷新未能連線官網（`{res.get('last_error') or '暫時無法存取'}`），已自動沿用本地快取。"
-        await interaction.edit_original_response(
+        await _finish_deferred_response(
+            interaction,
             content=f"{status_line}\n\n{banner}",
             embed=None,
             view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=False),
