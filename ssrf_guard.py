@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import re
 import socket
 import ssl
 import urllib.error
@@ -238,10 +239,13 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | None = None) -> str | None:
     """
-    Detect Cloudflare anti-bot challenges or school intranet login walls.
+    Detect Cloudflare anti-bot challenges or dedicated school intranet login walls.
+    Avoids false positives on normal public HK school websites that merely have an
+    'eClass' or 'Student Login' navigation link in their header/footer.
     Returns a reason code ('cloudflare' | 'login_wall') or None.
     """
-    low = (body or "").lower()
+    text = body or ""
+    low = text.lower()
     hdrs = {k.lower(): v.lower() for k, v in (headers or {}).items()}
     has_cf_hdr = "cf-ray" in hdrs or "cloudflare" in hdrs.get("server", "")
 
@@ -250,9 +254,32 @@ def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | 
     if status in (403, 503) and has_cf_hdr:
         return "cloudflare"
 
-    if "calendar.google.com" not in low and ".ics" not in low:
-        if any(sig in low for sig in LOGIN_WALL_SIGNATURES):
-            return "login_wall"
+    # Never flag a page that already exposes public calendar / iCal markers
+    if (
+        "calendar.google.com" in low
+        or "google.com/calendar" in low
+        or ".ics" in low
+        or "begin:vcalendar" in low
+    ):
+        return None
+
+    has_login_sig = any(sig in low for sig in LOGIN_WALL_SIGNATURES)
+    if not has_login_sig:
+        return None
+
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    title_low = title_m.group(1).lower() if title_m else ""
+    title_is_login = any(
+        kw in title_low for kw in ("login", "sign in", "eclass", "intranet", "登入", "內聯網")
+    )
+    has_pw_input = bool(re.search(r"<input[^>]+type\s*=\s*['\"]?password", text, re.I))
+
+    if title_is_login:
+        return "login_wall"
+    if has_pw_input and len(text) < 30000:
+        return "login_wall"
+    if len(text) < 4000:
+        return "login_wall"
     return None
 
 

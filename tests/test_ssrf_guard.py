@@ -77,6 +77,21 @@ class TestSSRFGuard(unittest.TestCase):
             detect_blocked_page("<html><iframe src='https://calendar.google.com/calendar/embed?src=abc'></iframe></html>", status=200)
         )
 
+    def test_public_school_page_with_eclass_navbar_not_flagged_as_login_wall(self) -> None:
+        public_html = (
+            "<html><head><title>Example Secondary School - School Calendar</title></head>"
+            "<body><nav><a href='https://eclass.example.edu.hk'>eClass 學生登入</a></nav>"
+            + ("<p>School news and calendar content.</p>" * 200)
+            + "</body></html>"
+        )
+        self.assertIsNone(detect_blocked_page(public_html, status=200))
+
+        real_eclass_login = (
+            "<html><head><title>eClass Integrated Platform</title></head>"
+            "<body><form><input name='user'><input type='password' name='pw'></form></body></html>"
+        )
+        self.assertEqual(detect_blocked_page(real_eclass_login, status=200), "login_wall")
+
     def test_dns_rebinding_toctou_blocked_on_pinned_connect(self) -> None:
         public_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
         rebind_loopback = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]

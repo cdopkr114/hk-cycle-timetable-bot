@@ -288,6 +288,96 @@ class TestCalendarAndCalibration(unittest.TestCase):
             self.assertEqual(res["events_count"], 3)
             self.assertNotIn("2026-11-05", res["cycle_days"])
 
+    def test_discover_www_google_embed_homepage_1hop_and_term_day1_exclusion(self) -> None:
+        home_html = (
+            "<html><head><title>Legacy College</title></head>"
+            "<body><nav><a href='https://eclass.legacy.edu.hk'>eClass</a>"
+            "<a href='/school-calendar'>School Calendar</a></nav></body></html>"
+        )
+        cal_html = (
+            "<html><head><title>Legacy College Calendar</title></head><body>"
+            "<iframe src='https://www.google.com/calendar/embed?"
+            "src=calendar@legacy.edu.hk&amp;src=cycle_feed@group.calendar.google.com'></iframe>"
+            "</body></html>"
+        )
+        events_ics = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260901\nSUMMARY:Term 1 - Students' Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20270104\nSUMMARY:Term 2 - Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20270412\nSUMMARY:Term 3 - Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261001\nSUMMARY:National Day\nEND:VEVENT\n"
+            "END:VCALENDAR"
+        )
+        cycle_ics = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260902\nSUMMARY:Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260903\nSUMMARY:Day 2\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260904\nSUMMARY:Day 3\nEND:VEVENT\n"
+            "END:VCALENDAR"
+        )
+
+        def fake_fetch(url: str, **kwargs):
+            if url == "https://legacy.edu.hk/":
+                return SafeFetchResult(url, 200, "text/html", home_html)
+            if url == "https://legacy.edu.hk/school-calendar":
+                return SafeFetchResult(url, 200, "text/html", cal_html)
+            if "calendar%40legacy.edu.hk" in url:
+                return SafeFetchResult(url, 200, "text/calendar", events_ics)
+            if "cycle_feed" in url:
+                return SafeFetchResult(url, 200, "text/calendar", cycle_ics)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch("schedule_engine.safe_fetch_text", side_effect=fake_fetch):
+            res = discover_school_ics("https://legacy.edu.hk/")
+            self.assertIn("cycle_feed", res["cycle_ics_url"])
+            self.assertIn("calendar%40legacy.edu.hk", res["events_ics_url"])
+            self.assertEqual(res["cycle_days_count"], 3)
+            self.assertEqual(res["events_count"], 4)
+            self.assertNotIn("2027-01-04", res["cycle_days"])
+
+    def test_events_only_google_calendar_reports_event_count_gracefully(self) -> None:
+        cal_html = (
+            "<html><body><iframe src='https://www.google.com/calendar/embed?src=ev@only.edu.hk'></iframe></body></html>"
+        )
+        events_only_ics = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260901\nSUMMARY:Term 1 - Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261001\nSUMMARY:National Day\nEND:VEVENT\n"
+            "END:VCALENDAR"
+        )
+
+        def fake_fetch(url: str, **kwargs):
+            if url == "https://only.edu.hk/cal":
+                return SafeFetchResult(url, 200, "text/html", cal_html)
+            if "ev%40only.edu.hk" in url:
+                return SafeFetchResult(url, 200, "text/calendar", events_only_ics)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch("schedule_engine.safe_fetch_text", side_effect=fake_fetch):
+            with self.assertRaises(ValueError) as ctx:
+                discover_school_ics("https://only.edu.hk/cal")
+            self.assertIn("已成功讀取貴校公開日曆", str(ctx.exception))
+
+    def test_roman_and_letter_cycle_day_formats_parsed_accurately(self) -> None:
+        ics_roman = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260902\nSUMMARY:1-I\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260903\nSUMMARY:1-IV\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260904\nSUMMARY:1-VI\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260907\nSUMMARY:Day B\nEND:VEVENT\n"
+            "END:VCALENDAR"
+        )
+        evs = parse_ics_events(ics_roman)
+        from schedule_engine import _extract_cycle_days_from_events
+
+        cy = _extract_cycle_days_from_events(evs)
+        self.assertEqual(cy["2026-09-02"], 1)
+        self.assertEqual(cy["2026-09-03"], 4)
+        self.assertEqual(cy["2026-09-04"], 6)
+        self.assertEqual(cy["2026-09-07"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

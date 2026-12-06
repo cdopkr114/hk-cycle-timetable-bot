@@ -206,26 +206,80 @@ def _classify_event_tags(summary: str) -> list[str]:
 
 
 NON_CYCLE_DAY_RE = re.compile(
-    r"\b(?:sports\s*day|open\s*day|speech\s*day|swimming\s*gala|athletics|camp\s*day|picnic\s*day|parents|holiday|day\s*after|day\s*following)\b",
+    r"\b(?:sports\s*day|open\s*day|speech\s*day|swimming\s*gala|athletics|camp\s*day|picnic\s*day|"
+    r"parents|holiday|day\s*after|day\s*following|term\s*\d+|semester\s*\d+|first\s*day|last\s*day|"
+    r"student'?s?\s*day|orientation|graduation)\b",
     re.I,
 )
+
+
+ROMAN_DAY_MAP: dict[str, int] = {
+    "I": 1,
+    "II": 2,
+    "III": 3,
+    "IV": 4,
+    "V": 5,
+    "VI": 6,
+    "VII": 7,
+    "VIII": 8,
+    "IX": 9,
+    "X": 10,
+}
+
+LETTER_DAY_MAP: dict[str, int] = {
+    "A": 1,
+    "B": 2,
+    "C": 3,
+    "D": 4,
+    "E": 5,
+    "F": 6,
+    "G": 7,
+    "H": 8,
+}
 
 
 def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, int]:
     cycle_days: dict[str, int] = {}
     for ev in events:
         summary = ev["summary"].strip()
-        m_explicit = re.match(r"^(?:Cycle\s*)?Day\s*([1-9]|1[0-4])\b", summary, re.I)
+        day_num: int | None = None
+
+        # Pattern 1: Explicit 'Day 1', 'Cycle Day 3', 'Cycle 2 Day 4'
+        m_explicit = re.match(r"^(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*([1-9]|1[0-4])\b", summary, re.I)
         if m_explicit:
             day_num = int(m_explicit.group(1))
         else:
-            if NON_CYCLE_DAY_RE.search(summary):
-                continue
-            m = re.search(r"\bDay\s*([1-9]|1[0-4])\b", summary, re.I)
-            if not m:
-                continue
-            day_num = int(m.group(1))
-        if not (1 <= day_num <= 14):
+            # Pattern 2: Roman numeral cycle markers such as '1-I', '12-VI', 'C1-IV', 'Day IV'
+            m_roman_cycle = re.fullmatch(
+                r"(?:C(?:ycle)?\s*)?\d{1,2}\s*[-/]\s*(VIII|VII|VI|IV|IX|III|II|I|V|X)",
+                summary,
+                re.I,
+            )
+            m_roman_day = re.match(
+                r"^(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*(VIII|VII|VI|IV|IX|III|II|I|V|X)\b",
+                summary,
+                re.I,
+            )
+            # Pattern 3: Letter cycle markers such as 'Day A'..'Day H' or 'Cycle 1 Day B'
+            m_letter_day = re.match(
+                r"^(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*([A-H])(?:\b|$)",
+                summary,
+            )
+            if m_roman_cycle:
+                day_num = ROMAN_DAY_MAP.get(m_roman_cycle.group(1).upper())
+            elif m_roman_day:
+                day_num = ROMAN_DAY_MAP.get(m_roman_day.group(1).upper())
+            elif m_letter_day and not NON_CYCLE_DAY_RE.search(summary):
+                day_num = LETTER_DAY_MAP.get(m_letter_day.group(1).upper())
+            else:
+                if NON_CYCLE_DAY_RE.search(summary):
+                    continue
+                m = re.search(r"\bDay\s*([1-9]|1[0-4])\b", summary, re.I)
+                if not m:
+                    continue
+                day_num = int(m.group(1))
+
+        if day_num is None or not (1 <= day_num <= 14):
             continue
         d_cur = date.fromisoformat(ev["start"])
         d_end = date.fromisoformat(ev["end"])
@@ -269,6 +323,10 @@ def _extract_candidate_ics_urls(page_url: str, body_text: str) -> list[str]:
         u = html.unescape(url_str.strip().strip("'\""))
         if u.startswith("webcal://"):
             u = "https://" + u[len("webcal://"):]
+        elif u.startswith("//"):
+            u = "https:" + u
+        elif u.startswith("http://"):
+            u = "https://" + u[len("http://"):]
         if not u or u in seen:
             return
         try:
@@ -279,28 +337,85 @@ def _extract_candidate_ics_urls(page_url: str, body_text: str) -> list[str]:
         candidates.append(u)
 
     parsed_page = urllib.parse.urlsplit(page_url)
-    # 1. If page_url itself is a Google Calendar embed URL
-    if "calendar.google.com" in parsed_page.netloc.lower() and "/embed" in parsed_page.path:
+    page_netloc = parsed_page.netloc.lower()
+    # 1. If page_url itself is a Google Calendar embed URL (both calendar.google.com and www.google.com)
+    if (
+        ("calendar.google.com" in page_netloc or "www.google.com" in page_netloc)
+        and "/calendar/" in parsed_page.path.lower()
+        and "/embed" in parsed_page.path.lower()
+    ):
         qs = urllib.parse.parse_qs(parsed_page.query)
         for src in qs.get("src", []):
             _add(_google_cal_id_to_ics(src))
 
-    # 2. Direct .ics or webcal:// links in HTML/JS
+    # 2. Direct .ics or webcal:// links (absolute or relative href) in HTML/JS
     for raw_m in re.findall(r"(?:https?|webcal)://[^\s'\"<>]+?\.ics(?:\?[^\s'\"<>]*)?", body_text, re.I):
         _add(raw_m)
+    for rel_ics in re.findall(r"href\s*=\s*['\"]([^'\"\s<>]+?\.ics(?:\?[^'\"\s<>]*)?)['\"]", body_text, re.I):
+        _add(urllib.parse.urljoin(page_url, html.unescape(rel_ics)))
 
-    # 3. Google Calendar embed iframes in HTML
-    for iframe_url in re.findall(r"https://calendar\.google\.com/calendar/embed\?[^\s'\"<>]+", body_text, re.I):
+    # 3. Google Calendar embed iframes/links in HTML (supports calendar.google.com, www.google.com, /u/0/, //, http://)
+    for iframe_url in re.findall(
+        r"(?:https?:)?//(?:calendar|www)\.google\.com/calendar/(?:u/\d+/)?embed\?[^\s'\"<>]+",
+        body_text,
+        re.I,
+    ):
         unescaped = html.unescape(iframe_url)
+        if unescaped.startswith("//"):
+            unescaped = "https:" + unescaped
         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(unescaped).query)
         for src in qs.get("src", []):
             _add(_google_cal_id_to_ics(src))
 
-    # 4. Raw Google calendar IDs in HTML/JS (e.g. FullCalendar googleCalendarId)
-    for cal_id in re.findall(r"['\"]([A-Za-z0-9._%+-]+@(?:group\.calendar|import\.calendar)\.google\.com|[^'\"\s]+@gmail\.com)['\"]", body_text):
+    # 4. Raw Google calendar IDs in HTML/JS (e.g. FullCalendar googleCalendarId or group/import IDs)
+    for cal_id in re.findall(
+        r"['\"]([A-Za-z0-9._%+-]+@(?:group\.calendar|import\.calendar)\.google\.com|[^'\"\s]+@gmail\.com)['\"]",
+        body_text,
+    ):
+        _add(_google_cal_id_to_ics(cal_id))
+    for cal_id in re.findall(
+        r"googleCalendarId\s*[:=]\s*['\"]([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})['\"]",
+        body_text,
+        re.I,
+    ):
         _add(_google_cal_id_to_ics(cal_id))
 
     return candidates
+
+
+def _find_same_origin_calendar_subpages(page_url: str, body_text: str, limit: int = 2) -> list[str]:
+    """Find up to *limit* same-origin HTML subpage URLs likely to be the school's calendar page."""
+    base_host = (urllib.parse.urlsplit(page_url).hostname or "").lower()
+    norm_self = page_url.rstrip("/")
+    links: list[str] = []
+    seen: set[str] = {norm_self}
+
+    for m in re.finditer(r"<a[^>]+href\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>", body_text, re.I | re.S):
+        raw_href = html.unescape(m.group(1).strip())
+        if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        anchor_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(2))).strip().lower()
+        combined = f"{raw_href.lower()} {anchor_txt}"
+        if not any(kw in combined for kw in ("school-calendar", "school_calendar", "calendar", "校曆", "行事曆")):
+            continue
+        if any(bad in combined for bad in ("login", "eclass", "intranet", "webmail")):
+            continue
+        abs_url = urllib.parse.urljoin(page_url, raw_href)
+        if abs_url.startswith("http://"):
+            abs_url = "https://" + abs_url[len("http://"):]
+        parsed = urllib.parse.urlsplit(abs_url)
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() != base_host:
+            continue
+        clean_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+        if clean_url.lower().endswith((".pdf", ".jpg", ".jpeg", ".png", ".gif", ".doc", ".docx", ".xls", ".xlsx")):
+            continue
+        if clean_url.rstrip("/") in seen:
+            continue
+        seen.add(clean_url.rstrip("/"))
+        links.append(clean_url)
+        if len(links) >= limit:
+            break
+    return links
 
 
 def make_school_key(identifier: str) -> str:
@@ -374,6 +489,21 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
             except Exception:
                 continue
 
+    # If user pasted a school homepage, follow up to 2 same-origin "School Calendar / 校曆表" subpages
+    if not candidates:
+        for sub_url in _find_same_origin_calendar_subpages(final_url, body, limit=2):
+            try:
+                sub_res = safe_fetch_text(sub_url, timeout=8)
+            except Exception:
+                continue
+            for c in _extract_candidate_ics_urls(sub_res.final_url, sub_res.body):
+                if c not in candidates:
+                    candidates.append(c)
+            if candidates:
+                final_url = sub_res.final_url
+                body = sub_res.body
+                break
+
     if not candidates:
         raise ValueError(
             "在這個網頁沒有偵測到公開的 `.ics` 或 Google 日曆訂閱源（可能使用了內網登入、動態渲染或純 PDF 校曆）。\n"
@@ -390,10 +520,19 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
             continue
         evs = parse_ics_events(feed.body)
         c_days = _extract_cycle_days_from_events(evs)
+        # Guard against event-only calendars that happen to contain 1-2 stray "Day 1" events
+        if len(evs) >= 10 and len(set(c_days.values())) < 2:
+            c_days = {}
         probed.append((cand_url, evs, c_days))
 
     cycle_entries = [item for item in probed if item[2]]
     if not cycle_entries:
+        total_events = sum(len(item[1]) for item in probed)
+        if total_events > 0:
+            raise ValueError(
+                f"已成功讀取貴校公開日曆（共 `{total_events}` 條活動／假期），但該日曆沒有標註 `Day 1–N` 循環日。\n"
+                "💡 建議改用 **「📆 離線循環周推算」**，填入循環天數與今天是 Day X，搭配內建香港假期即可精準使用！"
+            )
         raise ValueError(
             "找到了公開日曆連結，但裡面沒有包含 `Day 1–N` 循環日資料。\n"
             "💡 建議改用 **「📆 離線循環周推算」**，搭配內建香港假期即可精準推算！"
@@ -404,7 +543,10 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
     best_event_ranges: list[dict[str, Any]] = []
     other_entries = [item for item in probed if item[0] != cycle_ics_url and item[1]]
     if other_entries:
-        events_ics_url, raw_evs, _ = max(other_entries, key=lambda x: len(x[1]))
+        # Prefer school-specific event feeds over Google's generic public holiday feed when both exist
+        school_specific = [item for item in other_entries if "holiday%40group.v.calendar.google.com" not in item[0].lower()]
+        pick_pool = school_specific or other_entries
+        events_ics_url, raw_evs, _ = max(pick_pool, key=lambda x: len(x[1]))
         best_event_ranges = _build_event_ranges(raw_evs)
 
     title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
