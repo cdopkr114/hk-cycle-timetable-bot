@@ -599,7 +599,7 @@ class TestV21Features(unittest.TestCase):
 
         async def _check() -> None:
             v_dash = SetupDashboardView(self.db, "u_ui", self.cooldowns)
-            v_cal = CalendarMenuView(self.db, self.cooldowns, "u_ui")
+            v_cal_unbound = CalendarMenuView(self.db, self.cooldowns, "u_ui")
             v_tt = TimetableMenuView(self.db, self.cooldowns, "u_ui")
             v_per = PersonalMenuView(self.db, self.cooldowns, "u_ui")
             v_more = MoreMenuView(self.db, self.cooldowns, "u_ui")
@@ -612,11 +612,36 @@ class TestV21Features(unittest.TestCase):
             dash_buttons = [c for c in v_dash.children if isinstance(c, discord.ui.Button)]
             self.assertEqual(len(dash_selects), 0)
             self.assertEqual(len(dash_buttons), 4)
-            self.assertEqual(len(v_cal.children), 6)
+            # Unbound calendar menu shows 4 bind options + back (5 buttons, no calibrate clutter yet)
+            self.assertFalse(v_cal_unbound.is_manage_mode)
+            self.assertEqual(len(v_cal_unbound.children), 5)
+
+            # Once user binds an .ics school, dashboard adapts & calendar menu enters clean manage mode
+            self.db.upsert_school(
+                school_key="sch_ics_ui",
+                name="Example Secondary School",
+                short_name="ESS",
+                calendar_mode="ics",
+                cycle_length=7,
+            )
+            self.db.upsert_user("u_bound_only", school_key="sch_ics_ui")
+            emb_no_tt = build_setup_dashboard_embed(self.db.get_user("u_bound_only"), self.db.get_school("sch_ics_ui"))
+            # 3. 個人選修 must NOT show ✅ before any timetable is imported
+            self.assertIn("⬜ **3. 個人選修**", emb_no_tt.description or "")
+            v_dash_bound = SetupDashboardView(self.db, "u_bound_only", self.cooldowns)
+            self.assertEqual(v_dash_bound.open_calendar_hub.label, "📅 管理校曆")
+            v_cal_bound = CalendarMenuView(self.db, self.cooldowns, "u_bound_only")
+            self.assertTrue(v_cal_bound.is_manage_mode)
+            self.assertEqual(len(v_cal_bound.children), 4)
+            bound_labels = [c.label for c in v_cal_bound.children if isinstance(c, discord.ui.Button)]
+            self.assertIn("🔄 刷新校曆", bound_labels)
+            self.assertIn("🔀 更換校曆", bound_labels)
+            self.assertNotIn("🌐 官網/.ics", bound_labels)
+
             self.assertEqual(len(v_tt.children), 4)
             self.assertEqual(len(v_per.children), 4)
             self.assertEqual(len(v_more.children), 4)
-            for hub in (v_dash, v_cal, v_tt, v_per, v_more):
+            for hub in (v_dash, v_dash_bound, v_cal_unbound, v_cal_bound, v_tt, v_per, v_more):
                 for btn in hub.children:
                     self.assertIsInstance(btn, discord.ui.Button)
                     self.assertLessEqual(len(btn.label or ""), 12)

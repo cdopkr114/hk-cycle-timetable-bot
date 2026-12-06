@@ -303,7 +303,11 @@ def build_setup_dashboard_embed(
     """Build the private /setup dashboard checklist embed."""
     has_school = school is not None
     has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
-    has_electives = bool(user and (user.get("electives_summary") or not ((user.get("raw_class_template") or {}).get("elective_groups"))))
+    has_electives = bool(
+        has_timetable
+        and user
+        and (user.get("electives_summary") or not ((user.get("raw_class_template") or {}).get("elective_groups")))
+    )
     has_bell = bool(user and user.get("bell_schedule"))
 
     has_dm = bool(user and user.get("dm_push_enabled"))

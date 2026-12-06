@@ -38,6 +38,7 @@ from schedule_engine import (
     normalize_week_parity,
     parse_date_ranges_text,
     parse_flexible_date,
+    sync_school_calendar,
 )
 from ssrf_guard import FetchBlockedError, SSRFBlockedError
 from timetable_parser import (
@@ -284,7 +285,7 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
             )
             return
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer()
         raw_url = self.url_input.value.strip()
         custom_name = self.school_name_input.value.strip()
         try:
@@ -296,18 +297,20 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
                 if err_txt.startswith("已成功讀取")
                 else "⚠️ **未能自動綁定該校曆源**"
             )
-            await interaction.followup.send(
-                f"{header}：\n{err_txt}\n\n"
-                "👇 可點下方 **「📆 離線循環」**、**「🗓️ 單雙周」** 或 **「🏫 校曆庫」** 繼續設定：",
-                view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
-                ephemeral=True,
+            await interaction.edit_original_response(
+                content=(
+                    f"{header}：\n{err_txt}\n\n"
+                    "👇 可點下方 **「📆 離線循環」**、**「🗓️ 單雙周」** 或 **「🏫 校曆庫」** 繼續設定："
+                ),
+                embed=None,
+                view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=True),
             )
             return
         except Exception as err:
-            await interaction.followup.send(
-                f"⚠️ **探測校曆時發生未預期錯誤**：`{err}`\n👇 建議點下方 **「📆 離線循環」** 或 **「🏫 校曆庫」**：",
-                view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
-                ephemeral=True,
+            await interaction.edit_original_response(
+                content=f"⚠️ **探測校曆時發生未預期錯誤**：`{err}`\n👇 建議點下方 **「📆 離線循環」** 或 **「🏫 校曆庫」**：",
+                embed=None,
+                view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=True),
             )
             return
 
@@ -333,11 +336,10 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
         )
         self.db.upsert_user(self.user_id, school_key=school["school_key"])
         embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.followup.send(
-            f"✅ **成功綁定學校公開校曆！** 已自動抓回 `{info['cycle_days_count']}` 天循環日（Day 1–{info['cycle_length']}）與 `{info['events_count']}` 條活動。",
+        await interaction.edit_original_response(
+            content=f"✅ **成功綁定學校公開校曆！** 已自動抓回 `{info['cycle_days_count']}` 天循環日（Day 1–{info['cycle_length']}）與 `{info['events_count']}` 條活動。",
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
-            ephemeral=True,
         )
 
 
@@ -600,11 +602,13 @@ class CalendarSearchModal(discord.ui.Modal, title="🔎 搜尋本校現成校曆
         if not snaps and yr:
             snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=25)
         if not snaps:
-            await interaction.response.send_message(
-                f"🔍 資料庫暫未收錄符合「`{q}`」的校曆快照。\n"
-                "👇 可直接點下方 **「📥 貼校曆 JSON」**、**「📋 校曆 Prompt」**，或在訊息欄執行 **`/setup 校曆檔:<PDF或圖片>`** 成為本校第一位建檔同學！",
+            await interaction.response.edit_message(
+                content=(
+                    f"🔍 資料庫暫未收錄符合「`{q}`」的校曆快照。\n"
+                    "👇 可直接點下方 **「📥 貼校曆 JSON」**、**「📋 校曆 Prompt」**，或在訊息欄執行 **`/setup 校曆檔:<PDF或圖片>`** 成為本校第一位建檔同學！"
+                ),
+                embed=None,
                 view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
-                ephemeral=True,
             )
             return
         await interaction.response.edit_message(
@@ -1307,39 +1311,146 @@ class _OwnerScopedSubMenu(discord.ui.View):
         )
 
 
-class CalendarMenuView(_OwnerScopedSubMenu):
-    """Focused 3x2 mobile hub for school calendar setup & typhoon calibration."""
+def _format_bound_school_banner(school: dict[str, Any]) -> str:
+    mode = school.get("calendar_mode")
+    if mode == "odd_even":
+        mode_desc = "固定單雙周 (Week A/B)"
+    elif mode == "snapshot":
+        mode_desc = f"校曆快照 · Day 1–{school['cycle_length']}"
+    elif mode == "offline":
+        mode_desc = f"離線循環周 · Day 1–{school['cycle_length']}"
+    else:
+        mode_desc = f"官網 .ics · Day 1–{school['cycle_length']}"
+    name = school.get("name") or school.get("short_name") or "已綁定學校"
+    return (
+        f"📅 **目前已綁定校曆**：**{name}**（{mode_desc}）\n"
+        "如需刷新、颱風停課後手動校準，或更換其他學校校曆，請點下方按鈕："
+    )
 
-    @discord.ui.button(label="🌐 官網/.ics", style=discord.ButtonStyle.primary, row=0)
-    async def web_ics_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+
+class CalendarMenuView(_OwnerScopedSubMenu):
+    """Context-aware mobile calendar hub: shows bind options when unbound, or clean manage actions once bound."""
+
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager | None,
+        user_id: str,
+        *,
+        force_bind: bool = False,
+    ) -> None:
+        super().__init__(db, cooldowns, user_id)
+        user = db.get_user(self.user_id)
+        school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+        self.bound_school = school
+        self.is_manage_mode = bool(school is not None and not force_bind)
+
+        if self.is_manage_mode:
+            assert school is not None
+            if school.get("calendar_mode") == "ics":
+                refresh_btn = discord.ui.Button(label="🔄 刷新校曆", style=discord.ButtonStyle.primary, row=0)
+                refresh_btn.callback = self._on_refresh  # type: ignore[method-assign]
+                self.add_item(refresh_btn)
+
+                cal_btn = discord.ui.Button(label="🌀 颱風校準", style=discord.ButtonStyle.primary, row=0)
+                cal_btn.callback = self._on_calibrate  # type: ignore[method-assign]
+                self.add_item(cal_btn)
+
+                switch_btn = discord.ui.Button(label="🔀 更換校曆", style=discord.ButtonStyle.secondary, row=1)
+                switch_btn.callback = self._on_switch_calendar  # type: ignore[method-assign]
+                self.add_item(switch_btn)
+
+                back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+                back_btn.callback = self._on_back  # type: ignore[method-assign]
+                self.add_item(back_btn)
+            else:
+                cal_btn = discord.ui.Button(label="🌀 颱風校準", style=discord.ButtonStyle.primary, row=0)
+                cal_btn.callback = self._on_calibrate  # type: ignore[method-assign]
+                self.add_item(cal_btn)
+
+                switch_btn = discord.ui.Button(label="🔀 更換校曆", style=discord.ButtonStyle.secondary, row=0)
+                switch_btn.callback = self._on_switch_calendar  # type: ignore[method-assign]
+                self.add_item(switch_btn)
+
+                back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+                back_btn.callback = self._on_back  # type: ignore[method-assign]
+                self.add_item(back_btn)
+        else:
+            web_btn = discord.ui.Button(label="🌐 官網/.ics", style=discord.ButtonStyle.primary, row=0)
+            web_btn.callback = self._on_web_ics  # type: ignore[method-assign]
+            self.add_item(web_btn)
+
+            off_btn = discord.ui.Button(label="📆 離線循環", style=discord.ButtonStyle.primary, row=0)
+            off_btn.callback = self._on_offline  # type: ignore[method-assign]
+            self.add_item(off_btn)
+
+            oe_btn = discord.ui.Button(label="🗓️ 單雙周", style=discord.ButtonStyle.primary, row=1)
+            oe_btn.callback = self._on_odd_even  # type: ignore[method-assign]
+            self.add_item(oe_btn)
+
+            lib_btn = discord.ui.Button(label="🏫 校曆庫", style=discord.ButtonStyle.success, row=1)
+            lib_btn.callback = self._on_cal_library  # type: ignore[method-assign]
+            self.add_item(lib_btn)
+
+            back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=2)
+            back_btn.callback = self._on_back  # type: ignore[method-assign]
+            self.add_item(back_btn)
+
+    async def _on_web_ics(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(WebsiteIcsModal(self.db, self.cooldowns, self.user_id))
 
-    @discord.ui.button(label="📆 離線循環", style=discord.ButtonStyle.primary, row=0)
-    async def offline_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def _on_offline(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(OfflineCalendarModal(self.db, self.cooldowns, self.user_id))
 
-    @discord.ui.button(label="🗓️ 單雙周", style=discord.ButtonStyle.primary, row=1)
-    async def odd_even_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def _on_odd_even(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(OddEvenCalendarModal(self.db, self.cooldowns, self.user_id))
 
-    @discord.ui.button(label="🏫 校曆庫", style=discord.ButtonStyle.success, row=1)
-    async def cal_library_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def _on_cal_library(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
             content="🏫 **校級校曆快照庫（一人建檔、全校秒共用，絕不覆寫現有快照防投毒）**：",
             embed=None,
             view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
         )
 
-    @discord.ui.button(label="🌀 颱風校準", style=discord.ButtonStyle.secondary, row=2)
-    async def calibrate_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def _on_calibrate(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
             content="🌀 **颱風／黑雨／特別停課後手動校準**：可手動指定某日起實際為 Day X（或單雙周 Week A/B），或一鍵恢復跟隨官網。",
             embed=None,
             view=CalibrationView(self.db, self.user_id, self.cooldowns, from_setup=True),
         )
 
-    @discord.ui.button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=2)
-    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def _on_switch_calendar(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(
+            content="🔀 **更換學校校曆**：請選擇新的校曆來源（切換後會自動覆蓋舊校曆綁定）：",
+            embed=None,
+            view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=True),
+        )
+
+    async def _on_refresh(self, interaction: discord.Interaction) -> None:
+        wait_s = self.cooldowns.check_and_touch(self.user_id, "ics_refresh", 10.0)
+        if wait_s > 0:
+            await interaction.response.send_message(f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", ephemeral=True)
+            return
+        if not self.bound_school:
+            await self._go_home(interaction)
+            return
+        await interaction.response.defer()
+        res = await asyncio.to_thread(sync_school_calendar, self.db, self.bound_school["school_key"], force=True)
+        banner = _format_bound_school_banner(self.bound_school)
+        if res.get("live_ok"):
+            status_line = (
+                f"✅ **已刷新官網校曆！**（共 `{res['cycle_days_count']}` 天循環日 · "
+                f"`{res['event_ranges_count']}` 條活動 · `{res['synced_at_local']}`）"
+            )
+        else:
+            status_line = f"⚠️ 本次刷新未能連線官網（`{res.get('last_error') or '暫時無法存取'}`），已自動沿用本地快取。"
+        await interaction.edit_original_response(
+            content=f"{status_line}\n\n{banner}",
+            embed=None,
+            view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=False),
+        )
+
+    async def _on_back(self, interaction: discord.Interaction) -> None:
         await self._go_home(interaction)
 
 
@@ -1491,6 +1602,13 @@ class SetupDashboardView(discord.ui.View):
         self.db = db
         self.user_id = str(user_id)
         self.cooldowns = cooldowns or CooldownManager()
+        user = db.get_user(self.user_id)
+        has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
+        has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
+        self.open_calendar_hub.label = "📅 管理校曆" if has_school else "📅 校曆設定"
+        self.open_calendar_hub.style = discord.ButtonStyle.secondary if has_school else discord.ButtonStyle.primary
+        self.open_timetable_hub.label = "📄 更新課表" if has_timetable else "📄 課表匯入"
+        self.open_timetable_hub.style = discord.ButtonStyle.secondary if has_timetable else discord.ButtonStyle.primary
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:
@@ -1500,10 +1618,16 @@ class SetupDashboardView(discord.ui.View):
 
     @discord.ui.button(label="📅 校曆設定", style=discord.ButtonStyle.primary, row=0)
     async def open_calendar_hub(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        user = self.db.get_user(self.user_id)
+        school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+        if school is not None:
+            content = _format_bound_school_banner(school)
+        else:
+            content = "📅 **綁定學校校曆**：請選擇適合貴校的校曆來源："
         await interaction.response.edit_message(
-            content="📅 **校曆設定**：選擇綁定官網 `.ics`、離線循環周、固定單雙周 (A/B)、同校校曆庫或颱風手動校準：",
+            content=content,
             embed=None,
-            view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
+            view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=False),
         )
 
     @discord.ui.button(label="📄 課表匯入", style=discord.ButtonStyle.primary, row=0)
