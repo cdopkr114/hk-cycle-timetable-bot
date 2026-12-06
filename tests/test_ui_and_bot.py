@@ -20,6 +20,7 @@ from ui_setup import (
     ElectivePickerView,
     OfflineCalendarModal,
     SetupDashboardView,
+    UploadTimetablePdfModal,
     WebsiteIcsModal,
     apply_demo_profile,
 )
@@ -489,6 +490,120 @@ class TestUIAndBot(unittest.TestCase):
             self.assertEqual(inter_refresh.response.defer_calls, [(True, True)])
             self.assertEqual(len(inter_refresh.edit_calls), 1)
             self.assertIn("✅", inter_refresh.edit_calls[0]["content"])
+
+        asyncio.run(_run())
+
+    def test_upload_timetable_pdf_modal_file_upload_component_and_routes(self) -> None:
+        class _FakeAttachment:
+            def __init__(self, filename: str, content_type: str, data: bytes, size: int | None = None) -> None:
+                self.filename = filename
+                self.content_type = content_type
+                self._data = data
+                self.size = len(data) if size is None else size
+
+            async def read(self) -> bytes:
+                return self._data
+
+        class _FakeResp:
+            def __init__(self) -> None:
+                self.defer_calls: list[tuple[bool, bool]] = []
+                self.sent_msgs: list[tuple[str, bool]] = []
+                self.done = False
+
+            def is_done(self) -> bool:
+                return self.done
+
+            async def defer(self, *, ephemeral: bool = False, thinking: bool = False) -> None:
+                self.defer_calls.append((ephemeral, thinking))
+                self.done = True
+
+            async def send_message(self, content: str = "", *, ephemeral: bool = False) -> None:
+                self.sent_msgs.append((content, ephemeral))
+                self.done = True
+
+        class _FakeInter:
+            def __init__(self, uid: str, *, guild: object | None) -> None:
+                self.user = types.SimpleNamespace(id=uid)
+                self.guild = guild
+                self.response = _FakeResp()
+                self.edit_calls: list[dict] = []
+
+            async def edit_original_response(self, **kwargs) -> None:
+                self.edit_calls.append(kwargs)
+
+        async def _run() -> None:
+            # 1. Modal serializes with Discord Label (type 18) + FileUpload (type 19)
+            modal = UploadTimetablePdfModal(self.db, self.cooldowns, "u_pdf_modal")
+            payload = modal.to_dict()
+            self.assertEqual(payload["components"][0]["type"], 18)
+            inner = payload["components"][0]["component"]
+            self.assertEqual(inner["type"], 19)
+            self.assertEqual(inner["min_values"], 1)
+            self.assertEqual(inner["max_values"], 1)
+            self.assertTrue(inner["required"])
+
+            # 2. Image screenshot gets redirected to AI Prompt cleanly
+            modal.pdf_upload._values = [_FakeAttachment("timetable.png", "image/png", b"PNG")]
+            inter_img = _FakeInter("u_pdf_modal", guild=object())
+            await modal.on_submit(inter_img)
+            self.assertEqual(len(inter_img.response.sent_msgs), 1)
+            self.assertIn("AI Prompt", inter_img.response.sent_msgs[0][0])
+
+            # 3. Oversized PDF (> 2 MB) is rejected before deferring
+            modal.pdf_upload._values = [_FakeAttachment("huge.pdf", "application/pdf", b"%PDF", size=3 * 1024 * 1024)]
+            inter_big = _FakeInter("u_pdf_modal", guild=object())
+            await modal.on_submit(inter_big)
+            self.assertEqual(len(inter_big.response.sent_msgs), 1)
+            self.assertIn("2 MB", inter_big.response.sent_msgs[0][0])
+            self.assertEqual(inter_big.response.defer_calls, [])
+
+            # 4. Valid PDF parses via local pdfplumber and opens ElectivePickerView when electives exist
+            fake_pdf_parsed = {
+                "ok": True,
+                "warnings": [],
+                "template": {
+                    "class_name": "4A",
+                    "homeroom": "R301",
+                    "cycle_length": 6,
+                    "elective_groups": {
+                        "Elective 1": [
+                            {"subject": "CHEM", "teacher": "T05", "room": "C.LAB"},
+                            {"subject": "PHY", "teacher": "T08", "room": "P.LAB"},
+                        ]
+                    },
+                    "grid": {
+                        "1": [
+                            {"period": 1, "subject": "Elective 1"},
+                            {"period": 2, "subject": "ENG", "teacher": "T02", "room": "R301"},
+                        ]
+                    },
+                },
+            }
+            modal_ok = UploadTimetablePdfModal(self.db, CooldownManager(), "u_pdf_modal")
+            modal_ok.pdf_upload._values = [_FakeAttachment("4A.pdf", "application/pdf", b"%PDF-1.4 mock")]
+            inter_pdf = _FakeInter("u_pdf_modal", guild=object())
+            with patch("ui_setup.parse_timetable_pdf", return_value=fake_pdf_parsed):
+                await modal_ok.on_submit(inter_pdf)
+
+            self.assertEqual(inter_pdf.response.defer_calls, [(True, True)])
+            self.assertEqual(len(inter_pdf.edit_calls), 1)
+            self.assertIn("PDF 課表解析成功", inter_pdf.edit_calls[0]["content"])
+            self.assertIsInstance(inter_pdf.edit_calls[0]["view"], ElectivePickerView)
+
+            # 5. Valid .json file upload also works inside the same modal
+            json_bytes = (
+                '{"class_name":"4A","homeroom":"R301","cycle_length":6,'
+                '"cycle_days":{"1":[{"period":1,"subject":"ENG","teacher":"T02","room":"R301"}]}}'
+            ).encode("utf-8")
+            modal_json = UploadTimetablePdfModal(self.db, CooldownManager(), "u_json_modal")
+            modal_json.pdf_upload._values = [_FakeAttachment("4A.json", "application/json", json_bytes)]
+            inter_json = _FakeInter("u_json_modal", guild=None)
+            await modal_json.on_submit(inter_json)
+
+            self.assertEqual(inter_json.response.defer_calls, [(False, True)])
+            self.assertEqual(len(inter_json.edit_calls), 1)
+            self.assertIn("JSON 課表匯入成功", inter_json.edit_calls[0]["content"])
+            self.assertIsInstance(inter_json.edit_calls[0]["view"], SetupDashboardView)
 
         asyncio.run(_run())
 

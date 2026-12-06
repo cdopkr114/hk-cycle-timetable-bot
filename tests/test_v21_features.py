@@ -620,7 +620,7 @@ class TestV21Features(unittest.TestCase):
             v_tt_new = TimetableMenuView(self.db, self.cooldowns, "u_new")
             self.assertEqual(v_tt_new.timeout, 1800)
             tt_new_labels = [c.label for c in v_tt_new.children if isinstance(c, discord.ui.Button)]
-            self.assertEqual(tt_new_labels, ["📋 AI Prompt", "📥 貼課表 JSON", "✨ 體驗示例", "⬅️ 返回主頁"])
+            self.assertEqual(tt_new_labels, ["📄 上傳 PDF", "📋 AI Prompt", "📥 貼課表 JSON", "✨ 體驗示例", "⬅️ 返回主頁"])
             self.assertNotIn("📄 PDF 方法", tt_new_labels)
             v_more_new = MoreMenuView(self.db, self.cooldowns, "u_new")
             self.assertEqual(
@@ -649,7 +649,7 @@ class TestV21Features(unittest.TestCase):
             v_tt_bound = TimetableMenuView(self.db, self.cooldowns, "u_bound_only")
             self.assertEqual(
                 [c.label for c in v_tt_bound.children if isinstance(c, discord.ui.Button)],
-                ["📋 AI Prompt", "📥 貼課表 JSON", "⬅️ 返回主頁"],
+                ["📄 上傳 PDF", "📋 AI Prompt", "📥 貼課表 JSON", "⬅️ 返回主頁"],
             )
             v_more_bound = MoreMenuView(self.db, self.cooldowns, "u_bound_only")
             self.assertEqual(
@@ -677,7 +677,7 @@ class TestV21Features(unittest.TestCase):
             v_tt_saved = TimetableMenuView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
                 [c.label for c in v_tt_saved.children if isinstance(c, discord.ui.Button)],
-                ["📋 AI Prompt", "📥 貼課表 JSON", "⏱️ 編輯鐘點", "⬅️ 返回主頁"],
+                ["📄 上傳 PDF", "📋 AI Prompt", "📥 貼課表 JSON", "⏱️ 編輯鐘點", "⬅️ 返回主頁"],
             )
             v_per_no_elec = PersonalMenuView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(

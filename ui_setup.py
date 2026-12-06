@@ -46,14 +46,18 @@ from schedule_engine import (
 from ssrf_guard import FetchBlockedError, SSRFBlockedError
 from timetable_parser import (
     AI_CONVERSION_PROMPT,
+    MAX_PDF_BYTES,
     build_bell_schedule_from_periods,
     build_elective_option_entries,
     format_bell_periods_text,
     parse_ai_json_timetable,
     parse_bell_periods_text,
+    parse_timetable_pdf,
     resolve_template_with_electives,
 )
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
+
+MAX_JSON_BYTES = 512 * 1024  # 512 KB
 
 
 def load_example_template() -> dict[str, Any]:
@@ -829,6 +833,142 @@ class PasteAiJsonModal(discord.ui.Modal, title="📥 貼上 AI 轉換後的課�
                 embed=embed,
                 view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
             )
+
+
+class UploadTimetablePdfModal(discord.ui.Modal, title="📄 上傳班別課表 PDF（本地免費解析）"):
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__()
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.pdf_upload = discord.ui.FileUpload(min_values=1, max_values=1, required=True)
+        self.add_item(
+            discord.ui.Label(
+                text="選擇班別課表 PDF（亦支援 .json 檔案）",
+                description="上限 2 MB；PDF 採本地 pdfplumber 零 AI 費用自動辨識每節時間與選修組別",
+                component=self.pdf_upload,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        files = self.pdf_upload.values
+        if not files:
+            await interaction.response.send_message(
+                "⚠️ 請先選擇一個課表 `.pdf`（或 `.json`）檔案再送出哦！",
+                ephemeral=True,
+            )
+            return
+
+        att = files[0]
+        fname = (getattr(att, "filename", "") or "").lower()
+        ctype = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
+        size = int(getattr(att, "size", 0) or 0)
+        is_ephemeral = getattr(interaction, "guild", None) is not None
+
+        if fname.endswith(".json") or ctype == "application/json":
+            if size > MAX_JSON_BYTES:
+                await interaction.response.send_message(
+                    "⚠️ JSON 檔案超過 `512 KB` 上限，請確認沒有貼入多餘內容。",
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
+            raw_txt = (await att.read()).decode("utf-8", errors="replace")
+            parsed = parse_ai_json_timetable(raw_txt)
+            if not parsed["ok"]:
+                await _finish_deferred_response(
+                    interaction,
+                    content=f"⚠️ **JSON 匯入失敗**：{parsed['error']}",
+                    embed=None,
+                    view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+                )
+                return
+            tpl = parsed["template"]
+            _, needs_picker = apply_template_to_user(self.db, self.user_id, tpl)
+            if needs_picker:
+                await _finish_deferred_response(
+                    interaction,
+                    content="✅ **JSON 課表匯入成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
+                    embed=None,
+                    view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns),
+                )
+            else:
+                embed, _ = _dashboard_for_user(self.db, self.user_id)
+                await _finish_deferred_response(
+                    interaction,
+                    content="✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
+                    embed=embed,
+                    view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+                )
+            return
+
+        if fname.endswith((".png", ".jpg", ".jpeg", ".webp", ".heic", ".gif")) or ctype.startswith("image/"):
+            await interaction.response.send_message(
+                "ℹ️ **截圖／照片無法由本地 `pdfplumber` 直接讀表哦！**\n"
+                "👉 請點 **「📋 AI Prompt」** 複製指令連同課表圖片丟給任意免費 AI，再點 **「📥 貼課表 JSON」** 貼回匯入！",
+                ephemeral=True,
+            )
+            return
+
+        wait_s = self.cooldowns.check_and_touch(self.user_id, "pdf_parse", 12.0)
+        if wait_s > 0:
+            await interaction.response.send_message(f"⏳ 請 `{wait_s}` 秒後再上傳 PDF。", ephemeral=True)
+            return
+        if size > MAX_PDF_BYTES:
+            await interaction.response.send_message(
+                "⚠️ PDF 檔案超過 `2 MB` 上限，請只匯出課表那一頁再上傳！",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
+        raw_bytes = await att.read()
+        parsed = await asyncio.to_thread(parse_timetable_pdf, raw_bytes)
+        if not parsed["ok"]:
+            await _finish_deferred_response(
+                interaction,
+                content=f"⚠️ **PDF 解析未完整**：\n{parsed['error']}",
+                embed=None,
+                view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+            )
+            return
+
+        tpl = parsed["template"]
+        _, needs_picker = apply_template_to_user(self.db, self.user_id, tpl)
+        warn_txt = ("\n⚠️ " + "\n⚠️ ".join(parsed["warnings"])) if parsed.get("warnings") else ""
+        if needs_picker:
+            await _finish_deferred_response(
+                interaction,
+                content=(
+                    f"✅ **PDF 課表解析成功！**（識別出 `{len(tpl['grid'])}` 個循環日、共 `{len(tpl['elective_groups'])}` 組選修）{warn_txt}\n"
+                    "👇 請點選你的個人選修科目："
+                ),
+                embed=None,
+                view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns),
+            )
+        else:
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            await _finish_deferred_response(
+                interaction,
+                content=f"✅ **PDF 課表匯入成功！**（識別出 `{len(tpl['grid'])}` 個循環日）{warn_txt}",
+                embed=embed,
+                view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+            )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        _LOGGER.exception("UploadTimetablePdfModal failed: %s", error)
+        msg = (
+            f"⚠️ **讀取課表檔案時發生未預期錯誤**：`{type(error).__name__}: {error}`\n"
+            "若為舊版 Discord 客戶端，亦可改用 `/setup 課表pdf:<檔案>` 或點「📋 AI Prompt」匯入。"
+        )
+        is_ephemeral = getattr(interaction, "guild", None) is not None
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=is_ephemeral)
+            else:
+                await interaction.response.send_message(msg, ephemeral=is_ephemeral)
+        except discord.HTTPException:
+            pass
 
 
 class CalibrationModal(discord.ui.Modal, title="🌀 颱風 / 黑雨後手動校準 Day"):
@@ -1659,7 +1799,11 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
         has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
 
-        ai_btn = discord.ui.Button(label="📋 AI Prompt", style=discord.ButtonStyle.primary, row=0)
+        pdf_btn = discord.ui.Button(label="📄 上傳 PDF", style=discord.ButtonStyle.primary, row=0)
+        pdf_btn.callback = self._on_upload_pdf  # type: ignore[method-assign]
+        self.add_item(pdf_btn)
+
+        ai_btn = discord.ui.Button(label="📋 AI Prompt", style=discord.ButtonStyle.secondary, row=0)
         ai_btn.callback = self._on_ai_json  # type: ignore[method-assign]
         self.add_item(ai_btn)
 
@@ -1679,6 +1823,9 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._on_back  # type: ignore[method-assign]
         self.add_item(back_btn)
+
+    async def _on_upload_pdf(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(UploadTimetablePdfModal(self.db, self.cooldowns, self.user_id))
 
     async def _on_ai_json(self, interaction: discord.Interaction) -> None:
         embed = discord.Embed(
@@ -1940,20 +2087,20 @@ class SetupDashboardView(discord.ui.View):
         if has_timetable:
             content = (
                 "📄 **課表匯入／更新**：\n"
-                "• **PDF 匯入**：直接輸入 `/setup 課表pdf:<檔案>` 上傳班別課表 PDF（會自動抓取每節時間）\n"
+                "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`；舊版客戶端可用 `/setup 課表pdf:<檔案>`）\n"
                 "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**\n"
                 "• **貴校鐘點時間**：點 **「⏱️ 編輯鐘點」** 自訂常規與壓縮時間表："
             )
         elif not has_school:
             content = (
                 "📄 **課表匯入**：\n"
-                "• **PDF 匯入**：直接輸入 `/setup 課表pdf:<檔案>` 上傳班別課表 PDF（會自動抓取每節時間）\n"
+                "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`）\n"
                 "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**（或先點「✨ 體驗示例」試玩）："
             )
         else:
             content = (
                 "📄 **課表匯入／更新**：\n"
-                "• **PDF 匯入**：直接輸入 `/setup 課表pdf:<檔案>` 上傳班別課表 PDF（會自動抓取每節時間）\n"
+                "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`）\n"
                 "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**："
             )
         await interaction.response.edit_message(
