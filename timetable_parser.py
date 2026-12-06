@@ -393,7 +393,7 @@ def parse_timetable_tables(
             "warnings": warnings,
             "error": (
                 "未能從 PDF 表格辨識出標準的 `Day 1–N` 課表欄（可能是掃描圖片 PDF、eClass 特殊排版或自製格式）。\n"
-                "💡 建議使用 **「🤖 拍照/任意格式（免費 AI 轉 JSON）」**：點按鈕複製 Prompt 丟給任意免費 AI，10 秒轉成 JSON 貼回就能 100% 匯入！"
+                "💡 建議點下方 **「🤖 AI 匯入」**（免費 AI 轉 JSON）：複製 Prompt 丟給任意免費 AI，10 秒轉成 JSON 貼回就能 100% 匯入！"
             ),
             "template": {},
         }
@@ -587,7 +587,7 @@ def parse_timetable_pdf(
             "warnings": [],
             "error": (
                 "這份 PDF 看起來是掃描圖片（沒有可讀取的文字或表格）。\n"
-                "💡 請改用 **「🤖 拍照/任意格式（免費 AI 轉 JSON）」**：把這份檔案直接丟給免費 AI 轉成 JSON 再貼回來就行！"
+                "💡 請改點下方 **「🤖 AI 匯入」**（免費 AI 轉 JSON）：把這份檔案直接丟給免費 AI 轉成 JSON 再貼回來就行！"
             ),
             "template": {},
         }

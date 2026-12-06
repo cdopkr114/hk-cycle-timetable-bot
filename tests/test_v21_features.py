@@ -599,7 +599,31 @@ class TestV21Features(unittest.TestCase):
             v_prev = SnapshotPreviewConfirmView(self.db, self.cooldowns, "u_ui", draft)
             v_dm = DmPushSettingsView(self.db, self.cooldowns, "u_ui")
             m_oe = OddEvenCalendarModal(self.db, self.cooldowns, "u_ui")
-            self.assertLessEqual(len(v_dash.children), 25)
+            # Mobile-first anti-clutter layout: 1 categorized Select (13 options) + <= 3 compact shortcut buttons
+            selects = [c for c in v_dash.children if isinstance(c, discord.ui.Select)]
+            buttons = [c for c in v_dash.children if isinstance(c, discord.ui.Button)]
+            self.assertEqual(len(selects), 1)
+            self.assertLessEqual(len(buttons), 3)
+            self.assertLessEqual(len(v_dash.children), 4)
+            opt_vals = [o.value for o in selects[0].options]
+            self.assertEqual(len(opt_vals), 13)
+            self.assertEqual(len(set(opt_vals)), 13)
+            for required_action in (
+                "web_ics",
+                "offline",
+                "odd_even",
+                "cal_library",
+                "pdf_hint",
+                "ai_json",
+                "electives",
+                "bell",
+                "redeem_share",
+                "create_share",
+                "dm_push",
+                "calibrate",
+                "delete",
+            ):
+                self.assertIn(required_action, opt_vals)
             self.assertGreaterEqual(len(v_lib.children), 4)
             self.assertGreaterEqual(len(v_prev.children), 2)
             self.assertGreaterEqual(len(v_dm.children), 4)

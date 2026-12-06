@@ -358,7 +358,7 @@ def build_setup_dashboard_embed(
         description=_clamp(
             "所有設定均只對你自己可見（不會洗版群組）！\n\n"
             + "\n".join(lines)
-            + "\n\n💡 **有同班同學已設定好？** 直接點「🔗 輸入同班 10 秒分享碼」或用 `/setup 同班分享碼:HK-XXXXXX`，選完選修科 10 秒搞定！",
+            + "\n\n💡 **所有功能已收納於下方選單**；下方 3 顆捷徑鍵可一鍵輸入分享碼、AI 匯入課表或載入示例！",
             3500,
         ),
         color=0x22C55E if (has_school and has_timetable) else 0x5865F2,
