@@ -21,7 +21,7 @@ from typing import Any
 
 import discord
 
-from ai_calendar_client import is_builtin_ai_enabled
+from ai_calendar_client import get_configured_ai_providers, is_builtin_ai_enabled
 from calendar_parser import (
     CALENDAR_AI_CONVERSION_PROMPT,
     validate_calendar_json_with_weekday_crosscheck,
@@ -537,13 +537,23 @@ def build_snapshot_preview_text(
     warnings: list[str] | None = None,
     checked_weekdays: int = 0,
     ai_used: bool = False,
+    ai_provider: str = "",
 ) -> str:
     """Format the 5-second human confirmation preview card before publishing an immutable snapshot."""
     s = draft.get("summary") or {}
     mode_txt = "單雙周 (Week A/B)" if draft.get("calendar_mode") == "odd_even" else f"循環周 Day 1–{draft.get('cycle_length', 6)}"
     src_url = draft.get("source_url") or "未填（僅結構化日曆資料）"
+    if ai_used:
+        if ai_provider == "gemini":
+            source_tag = "Gemini AI 解析"
+        elif ai_provider == "deepseek":
+            source_tag = "DeepSeek AI 備援解析"
+        else:
+            source_tag = "內建 AI 解析"
+    else:
+        source_tag = "JSON 驗證"
     lines = [
-        f"🔍 **請花 5 秒核對校曆摘要（{'內建 AI 解析' if ai_used else 'JSON 驗證'} · 未核對前不會存入資料庫）：**",
+        f"🔍 **請花 5 秒核對校曆摘要（{source_tag} · 未核對前不會存入資料庫）：**",
         f"- 🏫 學校：**{draft['school_name']}**（學年 `{draft['academic_year']}` · {mode_txt}）",
         f"- 🌐 來源：`{src_url[:140]}`",
         f"- 📅 已解析：循環日 `{s.get('cycle_days', 0)}` 天 · 假期 `{s.get('holidays', 0)}` 段 · 考試 `{s.get('exams', 0)}` 段 · 壓縮 `{s.get('compressed', 0)}` 段 · 活動 `{s.get('events', 0)}` 條",
@@ -1134,11 +1144,12 @@ class CalendarLibraryView(discord.ui.View):
 
     @discord.ui.button(label="📋 複製校曆轉 JSON Prompt", style=discord.ButtonStyle.secondary, row=1)
     async def prompt_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        ai_note = (
-            "\n\n✨ **本伺服器已啟用限額內建 AI**：亦可直接使用 `/setup 校曆檔:<PDF或圖片>` 5 秒解析預覽！"
-            if is_builtin_ai_enabled()
-            else "\n\n💡 亦可在有啟用內建 AI 的實例上用 `/setup 校曆檔:<PDF或圖片>` 一鍵識別。"
-        )
+        providers = get_configured_ai_providers()
+        if providers:
+            chain_txt = " ＋ ".join("Gemini (優先)" if p == "gemini" else "DeepSeek (PDF 備援)" for p in providers)
+            ai_note = f"\n\n✨ **本伺服器已啟用限額內建 AI（`{chain_txt}`）**：亦可直接使用 `/setup 校曆檔:<PDF或圖片>` 5 秒解析預覽！"
+        else:
+            ai_note = "\n\n💡 亦可在有啟用內建 AI（Gemini 優先 + DeepSeek 備援）的實例上用 `/setup 校曆檔:<PDF或圖片>` 一鍵識別。"
         await interaction.response.send_message(
             "📋 **把校曆 PDF / 官網截圖連同這段 Prompt 丟給任何免費 AI**（含日期＋星期交叉指紋防看錯）：\n"
             f"```text\n{CALENDAR_AI_CONVERSION_PROMPT}\n```{ai_note}",

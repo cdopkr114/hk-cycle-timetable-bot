@@ -486,6 +486,7 @@ class TimetableBotClient(discord.Client):
                         warnings=parsed.get("warnings"),
                         checked_weekdays=int(parsed.get("checked_weekdays") or 0),
                         ai_used=True,
+                        ai_provider=str(parsed.get("ai_provider") or ""),
                     )
                     await interaction.followup.send(
                         content=preview,

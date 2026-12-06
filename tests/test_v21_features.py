@@ -3,13 +3,17 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import urllib.error
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import discord
 
-from ai_calendar_client import parse_calendar_file_with_capped_ai
+from ai_calendar_client import (
+    get_configured_ai_providers,
+    parse_calendar_file_with_capped_ai,
+)
 from bot import TimetableBotClient
 from calendar_parser import validate_calendar_json_with_weekday_crosscheck
 from db import CooldownManager, TimetableDB, infer_academic_year
@@ -19,6 +23,7 @@ from schedule_engine import (
     compute_odd_even_day,
     format_cycle_slot_label,
 )
+from tests.test_timetable_parser import _build_minimal_pdf_with_text
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup import (
     CalendarLibraryView,
@@ -26,6 +31,7 @@ from ui_setup import (
     OddEvenCalendarModal,
     SetupDashboardView,
     SnapshotPreviewConfirmView,
+    build_snapshot_preview_text,
 )
 
 
@@ -250,8 +256,9 @@ class TestV21Features(unittest.TestCase):
 
         exact_sha = hashlib.sha256(sample_bytes).hexdigest()
 
-        # 1. Default (GEMINI_API_KEY unset) -> graceful fallback to prompt mode without calling network
-        with patch.dict("os.environ", {"GEMINI_API_KEY": ""}, clear=False):
+        # 1. Default (both keys unset) -> graceful fallback to prompt mode without calling network
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "", "DEEPSEEK_API_KEY": ""}, clear=False):
+            self.assertEqual(get_configured_ai_providers(), [])
             res_no_key = parse_calendar_file_with_capped_ai(
                 self.db,
                 "u_ai",
@@ -262,7 +269,7 @@ class TestV21Features(unittest.TestCase):
             self.assertTrue(res_no_key["fallback_to_prompt"])
             self.assertFalse(res_no_key["ai_called"])
 
-        # 2. Mocked Gemini response with valid weekday checks -> needs_confirmation=True, NOT auto-saved!
+        # 2. Both keys set -> Gemini strictly runs FIRST; DeepSeek is not called when Gemini succeeds
         ai_json = json.dumps(
             {
                 "school_name": "Gemini Verified College",
@@ -280,18 +287,27 @@ class TestV21Features(unittest.TestCase):
         )
         with patch.dict(
             "os.environ",
-            {"GEMINI_API_KEY": "dummy-key", "AI_USER_WEEKLY_LIMIT": "1", "AI_DAILY_GLOBAL_LIMIT": "5"},
+            {
+                "GEMINI_API_KEY": "dummy-gem-key",
+                "DEEPSEEK_API_KEY": "dummy-ds-key",
+                "AI_USER_WEEKLY_LIMIT": "1",
+                "AI_DAILY_GLOBAL_LIMIT": "5",
+            },
             clear=False,
-        ), patch("ai_calendar_client._call_gemini_multimodal", return_value=ai_json) as mock_call:
+        ), patch("ai_calendar_client._call_gemini_multimodal", return_value=ai_json) as mock_gem, \
+             patch("ai_calendar_client._call_deepseek_chat") as mock_ds:
+            self.assertEqual(get_configured_ai_providers(), ["gemini", "deepseek"])
             res_ok = parse_calendar_file_with_capped_ai(
                 self.db,
                 "u_ai",
                 sample_bytes,
                 mime_type="application/pdf",
             )
-            mock_call.assert_called_once()
+            mock_gem.assert_called_once()
+            mock_ds.assert_not_called()
             self.assertTrue(res_ok["ok"])
             self.assertTrue(res_ok["ai_called"])
+            self.assertEqual(res_ok["ai_provider"], "gemini")
             self.assertTrue(res_ok["needs_confirmation"])
             self.assertEqual(res_ok["draft"]["source_sha256"], exact_sha)
             # Human confirmation gate: snapshot MUST NOT exist in DB yet!
@@ -324,8 +340,98 @@ class TestV21Features(unittest.TestCase):
             )
             self.assertTrue(res_cached["ok"])
             self.assertFalse(res_cached["ai_called"])
+            self.assertEqual(res_cached["ai_provider"], "cache")
             self.assertIsNotNone(res_cached["cached_snapshot"])
-            self.assertEqual(mock_call.call_count, 1)
+            self.assertEqual(mock_gem.call_count, 1)
+
+    def test_gemini_priority_and_deepseek_fallback_on_pdf_and_image(self) -> None:
+        text_pdf_bytes = _build_minimal_pdf_with_text(
+            [
+                "Example Secondary School Calendar 2026-2027",
+                "2026-09-02 Wednesday Day 1 First Day of Cycle",
+                "2026-10-15 Thursday Normal School Day",
+                "2026-12-25..2026-12-26 Christmas Holiday",
+            ]
+        )
+        valid_ds_json = json.dumps(
+            {
+                "school_name": "DeepSeek Fallback School",
+                "academic_year": "2026-27",
+                "calendar_mode": "cycle",
+                "cycle_length": 6,
+                "anchor_date": "2026-09-02",
+                "anchor_day": 1,
+                "weekday_checks": [
+                    {"date": "2026-09-02", "weekday": "Wed"},
+                    {"date": "2026-10-15", "weekday": "Thu"},
+                ],
+                "holidays": [{"start": "2026-12-25", "end": "2026-12-26", "label": "Christmas"}],
+            }
+        )
+
+        # Case A & B: Both keys set; Gemini hits 429 rate limit -> automatic failover to DeepSeek via pdfplumber text
+        http_429 = urllib.error.HTTPError("https://generativelanguage.googleapis.com", 429, "Rate Limit", None, None)
+        with patch.dict(
+            "os.environ",
+            {"GEMINI_API_KEY": "gem-k", "DEEPSEEK_API_KEY": "ds-k", "AI_USER_WEEKLY_LIMIT": "5"},
+            clear=False,
+        ), patch("ai_calendar_client._call_gemini_multimodal", side_effect=http_429) as mock_gem, \
+             patch("ai_calendar_client._call_deepseek_chat", return_value=valid_ds_json) as mock_ds:
+            res_fb = parse_calendar_file_with_capped_ai(
+                self.db,
+                "u_fb",
+                text_pdf_bytes,
+                mime_type="application/pdf",
+            )
+            mock_gem.assert_called_once()
+            mock_ds.assert_called_once()
+            # Ensure extracted PDF text actually passed to DeepSeek prompt
+            self.assertIn("Example Secondary School Calendar", mock_ds.call_args[0][4])
+            self.assertTrue(res_fb["ok"])
+            self.assertEqual(res_fb["ai_provider"], "deepseek")
+            self.assertTrue(res_fb["needs_confirmation"])
+            preview_txt = build_snapshot_preview_text(
+                res_fb["draft"],
+                warnings=res_fb["warnings"],
+                checked_weekdays=res_fb["checked_weekdays"],
+                ai_used=True,
+                ai_provider=res_fb["ai_provider"],
+            )
+            self.assertIn("DeepSeek AI 備援解析", preview_txt)
+
+        # Case C: Only DeepSeek configured, image uploaded -> never sends image binary to text endpoint, graceful prompt fallback
+        with patch.dict(
+            "os.environ",
+            {"GEMINI_API_KEY": "", "DEEPSEEK_API_KEY": "ds-k", "AI_USER_WEEKLY_LIMIT": "5"},
+            clear=False,
+        ), patch("ai_calendar_client._call_deepseek_chat") as mock_ds_img:
+            self.assertEqual(get_configured_ai_providers(), ["deepseek"])
+            res_img = parse_calendar_file_with_capped_ai(
+                self.db,
+                "u_ds_only",
+                b"\x89PNG\r\n\x1a\nfakepng",
+                mime_type="image/png",
+            )
+            mock_ds_img.assert_not_called()
+            self.assertFalse(res_img["ok"])
+            self.assertTrue(res_img["fallback_to_prompt"])
+            self.assertIn("文字型 PDF", res_img["error"])
+
+        # Case D: Only DeepSeek configured, text PDF uploaded -> works cleanly on DeepSeek alone
+        with patch.dict(
+            "os.environ",
+            {"GEMINI_API_KEY": "", "DEEPSEEK_API_KEY": "ds-k", "AI_USER_WEEKLY_LIMIT": "5"},
+            clear=False,
+        ), patch("ai_calendar_client._call_deepseek_chat", return_value=valid_ds_json) as mock_ds_only:
+            res_ds_only = parse_calendar_file_with_capped_ai(
+                self.db,
+                "u_ds_only",
+                text_pdf_bytes + b" ",
+                mime_type="application/pdf",
+            )
+            mock_ds_only.assert_called_once()
+            self.assertTrue(res_ds_only["ok"])
+            self.assertEqual(res_ds_only["ai_provider"], "deepseek")
 
     def test_legacy_db_migration_and_nightly_dm_push_dispatch(self) -> None:
         # Simulate a legacy pre-v2.1 SQLite DB without dm_push_* columns
