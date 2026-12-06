@@ -383,38 +383,50 @@ def _extract_candidate_ics_urls(page_url: str, body_text: str) -> list[str]:
     return candidates
 
 
-def _find_same_origin_calendar_subpages(page_url: str, body_text: str, limit: int = 2) -> list[str]:
-    """Find up to *limit* same-origin HTML subpage URLs likely to be the school's calendar page."""
+def _find_same_origin_calendar_subpages(page_url: str, body_text: str, limit: int = 3) -> list[str]:
+    """Find up to *limit* same-origin HTML subpage URLs (<a> links or <iframe> embeds) likely to hold the school's calendar."""
     base_host = (urllib.parse.urlsplit(page_url).hostname or "").lower()
     norm_self = page_url.rstrip("/")
     links: list[str] = []
     seen: set[str] = {norm_self}
 
-    for m in re.finditer(r"<a[^>]+href\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>", body_text, re.I | re.S):
-        raw_href = html.unescape(m.group(1).strip())
-        if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
-            continue
-        anchor_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(2))).strip().lower()
-        combined = f"{raw_href.lower()} {anchor_txt}"
+    def _try_add(raw_target: str, label_text: str = "") -> None:
+        if len(links) >= limit:
+            return
+        cleaned = html.unescape((raw_target or "").strip())
+        # Strip inline JS string-concatenation tails such as: calendar.htm?rnd=' + ts + '
+        cleaned = re.split(r"['\"]\s*\+|\+\s*['\"]", cleaned, maxsplit=1)[0].strip()
+        cleaned = re.sub(r"[?&][A-Za-z0-9_]+=$", "", cleaned).rstrip("?&")
+        if not cleaned or cleaned.startswith(("#", "javascript:", "mailto:", "tel:")):
+            return
+        combined = f"{cleaned.lower()} {label_text.lower()}"
         if not any(kw in combined for kw in ("school-calendar", "school_calendar", "calendar", "校曆", "行事曆")):
-            continue
+            return
         if any(bad in combined for bad in ("login", "eclass", "intranet", "webmail")):
-            continue
-        abs_url = urllib.parse.urljoin(page_url, raw_href)
+            return
+        abs_url = urllib.parse.urljoin(page_url, cleaned)
         if abs_url.startswith("http://"):
             abs_url = "https://" + abs_url[len("http://"):]
         parsed = urllib.parse.urlsplit(abs_url)
         if parsed.scheme != "https" or (parsed.hostname or "").lower() != base_host:
-            continue
+            return
         clean_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
         if clean_url.lower().endswith((".pdf", ".jpg", ".jpeg", ".png", ".gif", ".doc", ".docx", ".xls", ".xlsx")):
-            continue
+            return
         if clean_url.rstrip("/") in seen:
-            continue
+            return
         seen.add(clean_url.rstrip("/"))
         links.append(clean_url)
-        if len(links) >= limit:
-            break
+
+    # 1. Same-origin <iframe> embeds (including JS document.write('<iframe src="calendar.htm?rnd=' + ts + '">'))
+    for m in re.finditer(r"<iframe[^>]+src\s*=\s*([\"'])(.*?)\1", body_text, re.I):
+        _try_add(m.group(2), "")
+
+    # 2. Same-origin <a href="..."> navigation links
+    for m in re.finditer(r"<a[^>]+href\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>", body_text, re.I | re.S):
+        anchor_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(2))).strip()
+        _try_add(m.group(1), anchor_txt)
+
     return links
 
 

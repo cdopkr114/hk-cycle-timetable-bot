@@ -43,6 +43,7 @@ from ui_setup import (
     ElectivePickerView,
     SetupDashboardView,
     SnapshotPreviewConfirmView,
+    TimetableMenuView,
     apply_demo_profile,
     apply_template_to_user,
     build_snapshot_preview_text,
@@ -381,7 +382,7 @@ class TimetableBotClient(discord.Client):
                 if not parsed["ok"]:
                     await interaction.followup.send(
                         f"⚠️ **PDF 解析未完整**：\n{parsed['error']}",
-                        view=SetupDashboardView(db, uid, cooldowns),
+                        view=TimetableMenuView(db, cooldowns, uid),
                         ephemeral=True,
                     )
                     return

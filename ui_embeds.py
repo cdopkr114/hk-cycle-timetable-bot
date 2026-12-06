@@ -358,7 +358,7 @@ def build_setup_dashboard_embed(
         description=_clamp(
             "所有設定均只對你自己可見（不會洗版群組）！\n\n"
             + "\n".join(lines)
-            + "\n\n💡 **所有功能已收納於下方選單**；下方 3 顆捷徑鍵可一鍵輸入分享碼、AI 匯入課表或載入示例！",
+            + "\n\n💡 點下方 4 顆分類按鈕即可進入設定（有同班分享碼請點「🔗 分享更多 → 🔗 輸分享碼」）！",
             3500,
         ),
         color=0x22C55E if (has_school and has_timetable) else 0x5865F2,

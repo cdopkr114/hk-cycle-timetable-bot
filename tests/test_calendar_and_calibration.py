@@ -360,6 +360,43 @@ class TestCalendarAndCalibration(unittest.TestCase):
                 discover_school_ics("https://only.edu.hk/cal")
             self.assertIn("已成功讀取貴校公開日曆", str(ctx.exception))
 
+    def test_discover_follows_same_origin_js_document_write_iframe_calendar(self) -> None:
+        home_html = (
+            "<html><head><title>Iframe School</title></head><body>"
+            "<script>var ts = Date.now();"
+            "document.write('<iframe src=\"calendar.htm?rnd=' + ts + '\" width=\"300\"></iframe>');"
+            "</script></body></html>"
+        )
+        cal_iframe_html = (
+            "<html><body>"
+            "<iframe src=\"https://calendar.google.com/calendar/embed?"
+            "src=iframe_cycle%40group.calendar.google.com&ctz=Asia%2FHong_Kong\"></iframe>"
+            "</body></html>"
+        )
+        cycle_ics = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260902\nSUMMARY:Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260903\nSUMMARY:Day 2\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260904\nSUMMARY:Day 3\nEND:VEVENT\n"
+            "END:VCALENDAR"
+        )
+
+        def fake_fetch(url: str, **kwargs):
+            if url == "https://iframe-school.edu.hk":
+                return SafeFetchResult(url, 200, "text/html", home_html)
+            if url == "https://iframe-school.edu.hk/calendar.htm":
+                return SafeFetchResult(url, 200, "text/html", cal_iframe_html)
+            if "iframe_cycle" in url:
+                return SafeFetchResult(url, 200, "text/calendar", cycle_ics)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch("schedule_engine.safe_fetch_text", side_effect=fake_fetch):
+            res = discover_school_ics("https://iframe-school.edu.hk")
+            self.assertIn("iframe_cycle", res["cycle_ics_url"])
+            self.assertEqual(res["cycle_days_count"], 3)
+            self.assertEqual(res["cycle_length"], 3)
+
     def test_roman_and_letter_cycle_day_formats_parsed_accurately(self) -> None:
         ics_roman = (
             "BEGIN:VCALENDAR\n"

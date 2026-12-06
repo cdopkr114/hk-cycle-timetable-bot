@@ -292,13 +292,15 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
         except (SSRFBlockedError, FetchBlockedError, ValueError) as err:
             await interaction.followup.send(
                 f"⚠️ **未能自動連線該校曆源**：\n{err}\n\n"
-                "👉 可回到 `/setup` 點 **「📆 離線循環周（免官網）」**，只需填今天是 Day X 就能立即使用！",
+                "👇 可直接點下方 **「📆 離線循環」**、**「🗓️ 單雙周」** 或 **「🏫 校曆庫」** 繼續設定：",
+                view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
                 ephemeral=True,
             )
             return
         except Exception as err:
             await interaction.followup.send(
-                f"⚠️ 探測校曆時發生未預期錯誤：`{err}`\n建議改用「📆 離線循環周（免官網）」。",
+                f"⚠️ 探測校曆時發生未預期錯誤：`{err}`\n👇 建議改點下方 **「📆 離線循環」**：",
+                view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
                 ephemeral=True,
             )
             return
@@ -1268,93 +1270,210 @@ class DmPushSettingsView(discord.ui.View):
         )
 
 
-# ==================== Main /setup Dashboard View ====================
+# ==================== Layered 2x2 Mobile Sub-Menus & Main /setup Dashboard ====================
 
 
-class _SetupActionSelect(discord.ui.Select):
-    def __init__(self, parent_view: "SetupDashboardView") -> None:
-        self.parent_view = parent_view
-        options = [
-            discord.SelectOption(
-                label="🌐 校曆：官網網址 / .ics",
-                value="web_ics",
-                description="自動從學校官網或 Google 校曆抓循環周",
-            ),
-            discord.SelectOption(
-                label="📆 校曆：離線循環周（免官網）",
-                value="offline",
-                description="手動填開學基準日，無官網也適用",
-            ),
-            discord.SelectOption(
-                label="🗓️ 校曆：固定單雙周 (Week A/B)",
-                value="odd_even",
-                description="適用單雙周輪換制中學",
-            ),
-            discord.SelectOption(
-                label="🏫 校曆：搜同校校曆庫 / AI 建檔",
-                value="cal_library",
-                description="一鍵共用同校快照或貼校曆 PDF/JSON",
-            ),
-            discord.SelectOption(
-                label="📄 課表：上傳課表 PDF 方法",
-                value="pdf_hint",
-                description="查看 Track A 直接上傳 PDF 匯入指引",
-            ),
-            discord.SelectOption(
-                label="🤖 課表：免費 AI 轉 JSON（萬能法）",
-                value="ai_json",
-                description="支援掃描版 PDF、截圖與任意排版",
-            ),
-            discord.SelectOption(
-                label="🎯 個人：選擇我的選修科",
-                value="electives",
-                description="套用班別課表中的個人選修分組",
-            ),
-            discord.SelectOption(
-                label="⏱️ 個人：鐘點／壓縮時間表",
-                value="bell",
-                description="切換 7/8/9 節常規與壓縮時間表",
-            ),
-            discord.SelectOption(
-                label="🔗 分享：輸入同班 10 秒分享碼",
-                value="redeem_share",
-                description="套用同學已建好的班別課表模板",
-            ),
-            discord.SelectOption(
-                label="📤 分享：生成同班 10 秒分享碼",
-                value="create_share",
-                description="產生不含個人選修的班別課表分享碼",
-            ),
-            discord.SelectOption(
-                label="🔔 提醒：每晚定時私訊推送",
-                value="dm_push",
-                description="每晚自動 DM 次日課表與溫馨提示",
-            ),
-            discord.SelectOption(
-                label="🌀 校準：颱風 / 黑雨手動校準 Day",
-                value="calibrate",
-                description="停課後手動校準循環日或恢復官網",
-            ),
-            discord.SelectOption(
-                label="🗑️ 隱私：刪除我的所有資料",
-                value="delete",
-                description="永久清除你在本機器人的全部資料",
-            ),
-        ]
-        super().__init__(
-            placeholder="📂 選擇設定項目（校曆 / 課表 / 選修 / 推送）...",
-            min_values=1,
-            max_values=1,
-            options=options,
-            row=0,
+class _OwnerScopedSubMenu(discord.ui.View):
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager | None,
+        user_id: str,
+    ) -> None:
+        super().__init__(timeout=600)
+        self.db = db
+        self.cooldowns = cooldowns or CooldownManager()
+        self.user_id = str(user_id)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("這是另一位同學的私人設定精靈，請自行輸入 `/setup` 開啟哦！", ephemeral=True)
+            return False
+        return True
+
+    async def _go_home(self, interaction: discord.Interaction) -> None:
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=None,
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
 
-    async def callback(self, interaction: discord.Interaction) -> None:
-        action = self.values[0]
-        await self.parent_view.dispatch_action(interaction, action)
+
+class CalendarMenuView(_OwnerScopedSubMenu):
+    """Focused 3x2 mobile hub for school calendar setup & typhoon calibration."""
+
+    @discord.ui.button(label="🌐 官網/.ics", style=discord.ButtonStyle.primary, row=0)
+    async def web_ics_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(WebsiteIcsModal(self.db, self.cooldowns, self.user_id))
+
+    @discord.ui.button(label="📆 離線循環", style=discord.ButtonStyle.primary, row=0)
+    async def offline_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(OfflineCalendarModal(self.db, self.cooldowns, self.user_id))
+
+    @discord.ui.button(label="🗓️ 單雙周", style=discord.ButtonStyle.primary, row=1)
+    async def odd_even_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(OddEvenCalendarModal(self.db, self.cooldowns, self.user_id))
+
+    @discord.ui.button(label="🏫 校曆庫", style=discord.ButtonStyle.success, row=1)
+    async def cal_library_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="🏫 **校級校曆快照庫（一人建檔、全校秒共用，絕不覆寫現有快照防投毒）**：",
+            embed=None,
+            view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="🌀 颱風校準", style=discord.ButtonStyle.secondary, row=2)
+    async def calibrate_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="🌀 **颱風／黑雨／特別停課後手動校準**：可手動指定某日起實際為 Day X（或單雙周 Week A/B），或一鍵恢復跟隨官網。",
+            embed=None,
+            view=CalibrationView(self.db, self.user_id, self.cooldowns, from_setup=True),
+        )
+
+    @discord.ui.button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=2)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._go_home(interaction)
+
+
+class TimetableMenuView(_OwnerScopedSubMenu):
+    """Focused 2x2 mobile hub for importing a timetable or trying the demo."""
+
+    @discord.ui.button(label="🤖 AI 匯入", style=discord.ButtonStyle.primary, row=0)
+    async def ai_json_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content=(
+                "🤖 **Track B — 萬能零 AI 成本匯入法（支援 eClass / aSc / WebSAMS / 手機拍照截圖）**\n"
+                "1️⃣ **長按複製下面這段 Prompt**，連同你的課表截圖或 PDF 丟給任何你常用的免費 AI：\n"
+                f"```text\n{AI_CONVERSION_PROMPT}\n```\n"
+                "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕貼回匯入（若 JSON 太長，也可存成 `.json` 檔用 `/setup json檔案:<檔案>` 上傳）！"
+            ),
+            embed=None,
+            view=AiTrackBView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="📄 PDF 方法", style=discord.ButtonStyle.secondary, row=0)
+    async def pdf_hint_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_message(
+            "📄 **Track A — 零成本 PDF 課表匯入方法**：\n"
+            "在訊息欄輸入 `/setup` 時點選可選參數 **`課表pdf`** 直接上傳學校班別課表 PDF（上限 2 MB / 3 頁），系統會自動清洗時間字串與合併選修對照表，並彈出選修下拉選單！\n\n"
+            "💡 如果你們學校用圖片版 PDF 或特殊排版，點旁邊 **「🤖 AI 匯入」**（免費 AI 轉 JSON）一樣 10 秒匯入！",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="✨ 體驗示例", style=discord.ButtonStyle.success, row=1)
+    async def demo_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        apply_demo_profile(self.db, self.user_id)
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content="✨ **已載入虛構示例學校與 4A 班課表！** 現在立刻敲 `/timetable` 體驗彩色課表卡片與雙拉表切換吧！",
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    @discord.ui.button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._go_home(interaction)
+
+
+class PersonalMenuView(_OwnerScopedSubMenu):
+    """Focused 2x2 mobile hub for electives, bell schedule, and nightly DM push."""
+
+    @discord.ui.button(label="🎯 選修科", style=discord.ButtonStyle.primary, row=0)
+    async def electives_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        user = self.db.get_user(self.user_id)
+        tpl = (user or {}).get("raw_class_template") or {}
+        if not (tpl.get("elective_groups") or {}):
+            await interaction.response.send_message(
+                "ℹ️ 你目前匯入的課表沒有設定選修分組（或已經是個人完整課表）。",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.edit_message(
+            content="🎯 請在下方下拉選單點選你的個人選修科目（單節特例課室覆蓋會自動保留）：",
+            embed=None,
+            view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns),
+        )
+
+    @discord.ui.button(label="⏱️ 鐘點表", style=discord.ButtonStyle.secondary, row=0)
+    async def bell_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="⏱️ 請選擇接近貴校節數的鐘點時間表預設：",
+            embed=None,
+            view=BellPresetView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="🔔 每晚私訊", style=discord.ButtonStyle.primary, row=1)
+    async def dm_push_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        user = self.db.get_user(self.user_id)
+        cur_time = (user or {}).get("dm_push_time") or "21:00"
+        enabled = bool(user and user.get("dm_push_enabled"))
+        await interaction.response.edit_message(
+            content=(
+                f"🔔 **每晚定時私訊明天課表**：目前狀態 `{'開啟（' + cur_time + ' HKT）' if enabled else '關閉'}`。\n"
+                "開啟後機器人每晚會私訊你「🎒 下一個上課天」卡片，放學忘記看也不用怕漏帶體育服或書本！"
+            ),
+            embed=None,
+            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._go_home(interaction)
+
+
+class MoreMenuView(_OwnerScopedSubMenu):
+    """Focused 2x2 mobile hub for class share codes and account data deletion."""
+
+    @discord.ui.button(label="🔗 輸分享碼", style=discord.ButtonStyle.success, row=0)
+    async def redeem_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id))
+
+    @discord.ui.button(label="📤 生分享碼", style=discord.ButtonStyle.success, row=0)
+    async def create_share_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        wait_s = self.cooldowns.check_and_touch(self.user_id, "share_create", 10.0)
+        if wait_s > 0:
+            await interaction.response.send_message(f"⏳ 請 `{wait_s}` 秒後再產生分享碼。", ephemeral=True)
+            return
+
+        user = self.db.get_user(self.user_id)
+        if not user or not user.get("cycle_days"):
+            await interaction.response.send_message("⚠️ 請先匯入班別課表後再產生分享碼哦！", ephemeral=True)
+            return
+        school_key = user.get("school_key") or ""
+        tpl = user.get("raw_class_template") or {
+            "class_name": user.get("class_name", ""),
+            "homeroom": user.get("homeroom", ""),
+            "bell_schedule": user.get("bell_schedule") or get_default_bell_schedule("hk_7p"),
+            "subjects": user.get("subjects") or {},
+            "elective_groups": {},
+            "grid": user.get("cycle_days") or {},
+            "day_tips": user.get("day_tips") or {},
+        }
+        code = self.db.create_share_code(self.user_id, school_key, {"template": tpl})
+        await interaction.response.send_message(
+            f"🔗 **你的同班 10 秒分享碼已產生：`{code}`**\n"
+            f"把這句複製給同班同學即可（**不含你個人的選修或隱私**）：\n"
+            f"```text\n/setup 同班分享碼:{code}\n```",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="🗑️ 刪除資料", style=discord.ButtonStyle.danger, row=1)
+    async def delete_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="⚠️ **確定要刪除你在本機器人內的全部個人課表、校準與分享碼嗎？**（此操作無法復原）",
+            embed=None,
+            view=ConfirmDeleteView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._go_home(interaction)
 
 
 class SetupDashboardView(discord.ui.View):
+    """Spacious 2x2 category hub for mobile Discord — zero button walls, zero mega-dropdowns."""
+
     def __init__(
         self,
         db: TimetableDB,
@@ -1365,7 +1484,6 @@ class SetupDashboardView(discord.ui.View):
         self.db = db
         self.user_id = str(user_id)
         self.cooldowns = cooldowns or CooldownManager()
-        self.add_item(_SetupActionSelect(self))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:
@@ -1373,150 +1491,34 @@ class SetupDashboardView(discord.ui.View):
             return False
         return True
 
-    async def dispatch_action(self, interaction: discord.Interaction, action: str) -> None:
-        if action == "web_ics":
-            await interaction.response.send_modal(WebsiteIcsModal(self.db, self.cooldowns, self.user_id))
-            return
-
-        if action == "offline":
-            await interaction.response.send_modal(OfflineCalendarModal(self.db, self.cooldowns, self.user_id))
-            return
-
-        if action == "odd_even":
-            await interaction.response.send_modal(OddEvenCalendarModal(self.db, self.cooldowns, self.user_id))
-            return
-
-        if action == "cal_library":
-            await interaction.response.edit_message(
-                content="🏫 **校級校曆快照庫（一人建檔、全校秒共用，絕不覆寫現有快照防投毒）**：",
-                embed=None,
-                view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
-            )
-            return
-
-        if action == "pdf_hint":
-            await interaction.response.send_message(
-                "📄 **Track A — 零成本 PDF 課表匯入方法**：\n"
-                "在訊息欄輸入 `/setup` 時點選可選參數 **`課表pdf`** 直接上傳學校班別課表 PDF（上限 2 MB / 3 頁），系統會自動清洗時間字串與合併選修對照表，並彈出選修下拉選單！\n\n"
-                "💡 如果你們學校用圖片版 PDF 或特殊排版，點下方 **「🤖 AI 匯入」**（免費 AI 轉 JSON）一樣 10 秒匯入！",
-                ephemeral=True,
-            )
-            return
-
-        if action == "ai_json":
-            await interaction.response.edit_message(
-                content=(
-                    "🤖 **Track B — 萬能零 AI 成本匯入法（支援 eClass / aSc / WebSAMS / 手機拍照截圖）**\n"
-                    "1️⃣ **長按複製下面這段 Prompt**，連同你的課表截圖或 PDF 丟給任何你常用的免費 AI：\n"
-                    f"```text\n{AI_CONVERSION_PROMPT}\n```\n"
-                    "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕貼回匯入（若 JSON 太長，也可存成 `.json` 檔用 `/setup json檔案:<檔案>` 上傳）！"
-                ),
-                embed=None,
-                view=AiTrackBView(self.db, self.cooldowns, self.user_id),
-            )
-            return
-
-        if action == "electives":
-            user = self.db.get_user(self.user_id)
-            tpl = (user or {}).get("raw_class_template") or {}
-            if not (tpl.get("elective_groups") or {}):
-                await interaction.response.send_message(
-                    "ℹ️ 你目前匯入的課表沒有設定選修分組（或已經是個人完整課表）。",
-                    ephemeral=True,
-                )
-                return
-            await interaction.response.edit_message(
-                content="🎯 請在下方下拉選單點選你的個人選修科目（單節特例課室覆蓋會自動保留）：",
-                embed=None,
-                view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns),
-            )
-            return
-
-        if action == "bell":
-            await interaction.response.edit_message(
-                content="⏱️ 請選擇接近貴校節數的鐘點時間表預設：",
-                embed=None,
-                view=BellPresetView(self.db, self.cooldowns, self.user_id),
-            )
-            return
-
-        if action == "redeem_share":
-            await interaction.response.send_modal(ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id))
-            return
-
-        if action == "create_share":
-            wait_s = self.cooldowns.check_and_touch(self.user_id, "share_create", 10.0)
-            if wait_s > 0:
-                await interaction.response.send_message(f"⏳ 請 `{wait_s}` 秒後再產生分享碼。", ephemeral=True)
-                return
-
-            user = self.db.get_user(self.user_id)
-            if not user or not user.get("cycle_days"):
-                await interaction.response.send_message("⚠️ 請先匯入班別課表後再產生分享碼哦！", ephemeral=True)
-                return
-            school_key = user.get("school_key") or ""
-            tpl = user.get("raw_class_template") or {
-                "class_name": user.get("class_name", ""),
-                "homeroom": user.get("homeroom", ""),
-                "bell_schedule": user.get("bell_schedule") or get_default_bell_schedule("hk_7p"),
-                "subjects": user.get("subjects") or {},
-                "elective_groups": {},
-                "grid": user.get("cycle_days") or {},
-                "day_tips": user.get("day_tips") or {},
-            }
-            code = self.db.create_share_code(self.user_id, school_key, {"template": tpl})
-            await interaction.response.send_message(
-                f"🔗 **你的同班 10 秒分享碼已產生：`{code}`**\n"
-                f"把這句複製給同班同學即可（**不含你個人的選修或隱私**）：\n"
-                f"```text\n/setup 同班分享碼:{code}\n```",
-                ephemeral=True,
-            )
-            return
-
-        if action == "dm_push":
-            user = self.db.get_user(self.user_id)
-            cur_time = (user or {}).get("dm_push_time") or "21:00"
-            enabled = bool(user and user.get("dm_push_enabled"))
-            await interaction.response.edit_message(
-                content=(
-                    f"🔔 **每晚定時私訊明天課表**：目前狀態 `{'開啟（' + cur_time + ' HKT）' if enabled else '關閉'}`。\n"
-                    "開啟後機器人每晚會私訊你「🎒 下一個上課天」卡片，放學忘記看也不用怕漏帶體育服或書本！"
-                ),
-                embed=None,
-                view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
-            )
-            return
-
-        if action == "calibrate":
-            await interaction.response.edit_message(
-                content="🌀 **颱風／黑雨／特別停課後手動校準**：可手動指定某日起實際為 Day X（或單雙周 Week A/B），或一鍵恢復跟隨官網。",
-                embed=None,
-                view=CalibrationView(self.db, self.user_id, self.cooldowns, from_setup=True),
-            )
-            return
-
-        if action == "delete":
-            await interaction.response.edit_message(
-                content="⚠️ **確定要刪除你在本機器人內的全部個人課表、校準與分享碼嗎？**（此操作無法復原）",
-                embed=None,
-                view=ConfirmDeleteView(self.db, self.cooldowns, self.user_id),
-            )
-            return
-
-    @discord.ui.button(label="🔗 輸分享碼", style=discord.ButtonStyle.success, row=1)
-    async def quick_redeem_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self.dispatch_action(interaction, "redeem_share")
-
-    @discord.ui.button(label="🤖 AI 匯入", style=discord.ButtonStyle.primary, row=1)
-    async def quick_ai_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self.dispatch_action(interaction, "ai_json")
-
-    @discord.ui.button(label="✨ 體驗示例", style=discord.ButtonStyle.secondary, row=1)
-    async def quick_demo_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        apply_demo_profile(self.db, self.user_id)
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
+    @discord.ui.button(label="📅 校曆設定", style=discord.ButtonStyle.primary, row=0)
+    async def open_calendar_hub(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.edit_message(
-            content="✨ **已載入虛構示例學校與 4A 班課表！** 現在立刻敲 `/timetable` 體驗彩色課表卡片與雙拉表切換吧！",
-            embed=embed,
-            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+            content="📅 **校曆設定**：選擇綁定官網 `.ics`、離線循環周、固定單雙周 (A/B)、同校校曆庫或颱風手動校準：",
+            embed=None,
+            view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="📄 課表匯入", style=discord.ButtonStyle.primary, row=0)
+    async def open_timetable_hub(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="📄 **課表匯入**：點「🤖 AI 匯入」支援截圖／任意 PDF，或先點「✨ 體驗示例」試玩：",
+            embed=None,
+            view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="⚙️ 個人提醒", style=discord.ButtonStyle.secondary, row=1)
+    async def open_personal_hub(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="⚙️ **個人設定與提醒**：選擇個人選修科、切換 7/8/9 節鐘點表或設定每晚私訊推送：",
+            embed=None,
+            view=PersonalMenuView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="🔗 分享更多", style=discord.ButtonStyle.secondary, row=1)
+    async def open_more_hub(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(
+            content="🔗 **同班分享與資料管理**：10 秒輸入／生成同班分享碼，或隨時清除你的個人資料：",
+            embed=None,
+            view=MoreMenuView(self.db, self.cooldowns, self.user_id),
         )

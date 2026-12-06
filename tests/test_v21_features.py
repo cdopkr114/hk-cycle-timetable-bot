@@ -27,10 +27,14 @@ from tests.test_timetable_parser import _build_minimal_pdf_with_text
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup import (
     CalendarLibraryView,
+    CalendarMenuView,
     DmPushSettingsView,
+    MoreMenuView,
     OddEvenCalendarModal,
+    PersonalMenuView,
     SetupDashboardView,
     SnapshotPreviewConfirmView,
+    TimetableMenuView,
     build_snapshot_preview_text,
 )
 
@@ -595,35 +599,27 @@ class TestV21Features(unittest.TestCase):
 
         async def _check() -> None:
             v_dash = SetupDashboardView(self.db, "u_ui", self.cooldowns)
+            v_cal = CalendarMenuView(self.db, self.cooldowns, "u_ui")
+            v_tt = TimetableMenuView(self.db, self.cooldowns, "u_ui")
+            v_per = PersonalMenuView(self.db, self.cooldowns, "u_ui")
+            v_more = MoreMenuView(self.db, self.cooldowns, "u_ui")
             v_lib = CalendarLibraryView(self.db, self.cooldowns, "u_ui")
             v_prev = SnapshotPreviewConfirmView(self.db, self.cooldowns, "u_ui", draft)
             v_dm = DmPushSettingsView(self.db, self.cooldowns, "u_ui")
             m_oe = OddEvenCalendarModal(self.db, self.cooldowns, "u_ui")
-            # Mobile-first anti-clutter layout: 1 categorized Select (13 options) + <= 3 compact shortcut buttons
-            selects = [c for c in v_dash.children if isinstance(c, discord.ui.Select)]
-            buttons = [c for c in v_dash.children if isinstance(c, discord.ui.Button)]
-            self.assertEqual(len(selects), 1)
-            self.assertLessEqual(len(buttons), 3)
-            self.assertLessEqual(len(v_dash.children), 4)
-            opt_vals = [o.value for o in selects[0].options]
-            self.assertEqual(len(opt_vals), 13)
-            self.assertEqual(len(set(opt_vals)), 13)
-            for required_action in (
-                "web_ics",
-                "offline",
-                "odd_even",
-                "cal_library",
-                "pdf_hint",
-                "ai_json",
-                "electives",
-                "bell",
-                "redeem_share",
-                "create_share",
-                "dm_push",
-                "calibrate",
-                "delete",
-            ):
-                self.assertIn(required_action, opt_vals)
+            # Spacious 2x2 mobile hub layout: 4 short buttons on main dashboard, zero giant selects
+            dash_selects = [c for c in v_dash.children if isinstance(c, discord.ui.Select)]
+            dash_buttons = [c for c in v_dash.children if isinstance(c, discord.ui.Button)]
+            self.assertEqual(len(dash_selects), 0)
+            self.assertEqual(len(dash_buttons), 4)
+            self.assertEqual(len(v_cal.children), 6)
+            self.assertEqual(len(v_tt.children), 4)
+            self.assertEqual(len(v_per.children), 4)
+            self.assertEqual(len(v_more.children), 4)
+            for hub in (v_dash, v_cal, v_tt, v_per, v_more):
+                for btn in hub.children:
+                    self.assertIsInstance(btn, discord.ui.Button)
+                    self.assertLessEqual(len(btn.label or ""), 12)
             self.assertGreaterEqual(len(v_lib.children), 4)
             self.assertGreaterEqual(len(v_prev.children), 2)
             self.assertGreaterEqual(len(v_dm.children), 4)
