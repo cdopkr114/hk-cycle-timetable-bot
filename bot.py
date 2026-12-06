@@ -86,10 +86,17 @@ class PersistentTimetableSelect(discord.ui.Select):
         cooldowns: CooldownManager,
         owner_id: str | None = None,
         active_mode: str = "next_school",
+        calendar_mode: str | None = None,
     ) -> None:
         self.db = db
         self.cooldowns = cooldowns
         self.owner_id = owner_id
+        include_refresh = calendar_mode in (None, "ics", "hybrid")
+        active_opts = (
+            TIMETABLE_MENU_OPTIONS
+            if include_refresh
+            else [opt for opt in TIMETABLE_MENU_OPTIONS if opt[0] != "refresh"]
+        )
         options = [
             discord.SelectOption(
                 label=label,
@@ -98,11 +105,16 @@ class PersistentTimetableSelect(discord.ui.Select):
                 description=desc,
                 default=(val == active_mode),
             )
-            for val, label, emoji, desc in TIMETABLE_MENU_OPTIONS
+            for val, label, emoji, desc in active_opts
         ]
+        placeholder = (
+            "📋 切換課表視角（預設下一個上課天 / 本周 / 刷新）..."
+            if include_refresh
+            else "📋 切換課表視角（預設下一個上課天 / 本周）..."
+        )
         super().__init__(
             custom_id="hk_tt:mode_select",
-            placeholder="📋 切換課表視角（預設下一個上課天 / 本周 / 刷新）...",
+            placeholder=placeholder,
             min_values=1,
             max_values=1,
             options=options,
@@ -139,6 +151,8 @@ class PersistentTimetableSelect(discord.ui.Select):
         )
         embed = build_timetable_embed(payload, runtime_cfg)
         next_active = "next_school" if chosen == "refresh" else chosen
+        is_ephemeral = bool(getattr(getattr(select_interaction.message, "flags", None), "ephemeral", False))
+        cal_mode = payload.get("calendar_mode")
         await select_interaction.edit_original_response(
             embed=embed,
             view=PersistentTimetableView(
@@ -146,6 +160,9 @@ class PersistentTimetableSelect(discord.ui.Select):
                 cooldowns=self.cooldowns,
                 owner_id=uid,
                 active_mode=next_active,
+                calendar_mode=cal_mode,
+                show_publish=bool(is_ephemeral and select_interaction.guild is not None),
+                show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
             ),
         )
 
@@ -160,6 +177,9 @@ class PersistentTimetableView(discord.ui.View):
         cooldowns: CooldownManager,
         owner_id: str | None = None,
         active_mode: str = "next_school",
+        calendar_mode: str | None = None,
+        show_publish: bool = True,
+        show_calibrate: bool = True,
     ) -> None:
         super().__init__(timeout=None)
         self.db = db
@@ -171,8 +191,13 @@ class PersistentTimetableView(discord.ui.View):
                 cooldowns=cooldowns,
                 owner_id=owner_id,
                 active_mode=active_mode,
+                calendar_mode=calendar_mode,
             )
         )
+        if not show_calibrate:
+            self.remove_item(self.quick_calibrate_btn)
+        if not show_publish:
+            self.remove_item(self.publish_card_btn)
 
     @discord.ui.button(
         label="🌀 颱風/校準 Day",
@@ -184,7 +209,13 @@ class PersistentTimetableView(discord.ui.View):
         if not _check_card_owner(interaction, self.owner_id):
             await interaction.response.send_message("請自行敲 `/calibrate` 校準你自己的課表哦！", ephemeral=True)
             return
-        await interaction.response.send_modal(CalibrationModal(self.db, str(interaction.user.id)))
+        uid = str(interaction.user.id)
+        user = self.db.get_user(uid)
+        school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+        if school is None:
+            await interaction.response.send_message("請先輸入 `/setup` 綁定學校校曆後再校準哦！", ephemeral=True)
+            return
+        await interaction.response.send_modal(CalibrationModal(self.db, uid))
 
     @discord.ui.button(
         label="📢 公開分享到頻道",
@@ -275,10 +306,10 @@ class TimetableBotClient(discord.Client):
                     return
                 user = db.get_user(self.owner_id)
                 school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-                await interaction.response.send_message(
+                await interaction.response.edit_message(
+                    content=None,
                     embed=build_setup_dashboard_embed(user, school),
                     view=SetupDashboardView(db, self.owner_id, cooldowns),
-                    ephemeral=True,
                 )
 
             @discord.ui.button(label="✨ 一鍵載入虛構示例體驗", style=discord.ButtonStyle.success)
@@ -294,6 +325,7 @@ class TimetableBotClient(discord.Client):
                     mode="next_school",
                     now_dt=get_local_now(),
                 )
+                is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
                 await interaction.response.edit_message(
                     content="✨ **已載入示例課表！** 隨時可敲 `/setup` 換成你自己的學校與課表。",
                     embed=build_timetable_embed(payload, runtime_cfg),
@@ -302,6 +334,9 @@ class TimetableBotClient(discord.Client):
                         cooldowns=cooldowns,
                         owner_id=self.owner_id,
                         active_mode="next_school",
+                        calendar_mode="offline",
+                        show_publish=bool(interaction.guild is not None and is_ephemeral),
+                        show_calibrate=True,
                     ),
                 )
 
@@ -499,7 +534,7 @@ class TimetableBotClient(discord.Client):
                     await interaction.followup.send(
                         f"{parsed['error']}\n\n📋 **請複製以下 Prompt 連同校曆丟給免費 AI，再點下方綠色按鈕貼回 JSON：**\n"
                         f"```text\n{CALENDAR_AI_CONVERSION_PROMPT}\n```",
-                        view=CalendarLibraryView(db, cooldowns, uid),
+                        view=CalendarLibraryView(db, cooldowns, uid, show_prompt_btn=False),
                         ephemeral=True,
                     )
                 else:
@@ -576,6 +611,7 @@ class TimetableBotClient(discord.Client):
                 return
 
             active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
+            cal_mode = payload.get("calendar_mode")
             await interaction.followup.send(
                 embed=embed,
                 view=PersistentTimetableView(
@@ -583,6 +619,9 @@ class TimetableBotClient(discord.Client):
                     cooldowns=cooldowns,
                     owner_id=uid,
                     active_mode=active,
+                    calendar_mode=cal_mode,
+                    show_publish=bool(is_ephemeral and interaction.guild is not None),
+                    show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
                 ),
                 ephemeral=is_ephemeral,
             )
@@ -598,9 +637,11 @@ class TimetableBotClient(discord.Client):
                 await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
                 return
             uid = str(interaction.user.id)
-            if db.get_user(uid) is None:
+            user = db.get_user(uid)
+            school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+            if school is None:
                 await interaction.response.send_message(
-                    "你還沒有設定課表哦！請先輸入 `/setup` 完成 20 秒設定。",
+                    "你還沒有綁定學校校曆哦！請先輸入 `/setup` 綁定校曆後再校準。",
                     ephemeral=True,
                 )
                 return

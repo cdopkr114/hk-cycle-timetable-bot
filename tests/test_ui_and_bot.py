@@ -9,7 +9,7 @@ import discord
 
 from bot import PersistentTimetableView, TimetableBotClient, _check_card_owner
 from db import CooldownManager, TimetableDB
-from hk_holidays import get_default_bell_schedule
+from hk_holidays import BELL_PRESETS, get_default_bell_schedule
 from ui_embeds import build_timetable_embed
 from ui_setup import (
     BellPresetView,
@@ -255,6 +255,41 @@ class TestUIAndBot(unittest.TestCase):
             self.assertTrue(view.is_persistent())
             cids = {getattr(it, "custom_id", None) for it in view.children}
             self.assertEqual(cids, {"hk_tt:mode_select", "hk_tt:quick_calibrate", "hk_tt:publish_card"})
+            sel_default = [it for it in view.children if isinstance(it, discord.ui.Select)][0]
+            self.assertEqual(len(sel_default.options), 6)
+            self.assertIn("refresh", [o.value for o in sel_default.options])
+
+            # Context-pruned views hide irrelevant controls on offline / DM / unconfigured cards
+            view_offline_dm = PersistentTimetableView(
+                db=self.db,
+                cooldowns=self.cooldowns,
+                calendar_mode="offline",
+                show_publish=False,
+            )
+            cids_off = {getattr(it, "custom_id", None) for it in view_offline_dm.children}
+            self.assertEqual(cids_off, {"hk_tt:mode_select", "hk_tt:quick_calibrate"})
+            sel_off = [it for it in view_offline_dm.children if isinstance(it, discord.ui.Select)][0]
+            self.assertNotIn("refresh", [o.value for o in sel_off.options])
+
+            view_unconf = PersistentTimetableView(
+                db=self.db,
+                cooldowns=self.cooldowns,
+                calendar_mode="unconfigured",
+                show_publish=False,
+                show_calibrate=False,
+            )
+            cids_unconf = {getattr(it, "custom_id", None) for it in view_unconf.children}
+            self.assertEqual(cids_unconf, {"hk_tt:mode_select"})
+            sel_unconf = [it for it in view_unconf.children if isinstance(it, discord.ui.Select)][0]
+            self.assertNotIn("refresh", [o.value for o in sel_unconf.options])
+
+            # hk_8p compressed dismissal matches Period 8 end time (12:45)
+            p8_preset = BELL_PRESETS["hk_8p"]
+            self.assertEqual(p8_preset["compressed"]["dismissal_hm"], [12, 45])
+            self.assertIn("12:45", p8_preset["label"])
+            self.assertNotIn("13:05", p8_preset["label"])
+            self.assertIn("12:45", p8_preset["compressed"]["summary_note"])
+            self.assertTrue(p8_preset["compressed"]["periods"]["8"].endswith("12:45"))
 
             # 2. All 3 slash commands enable Discord User Install + all contexts
             cmds = {c.name: c for c in client.tree.get_commands()}

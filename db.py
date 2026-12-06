@@ -653,6 +653,12 @@ class TimetableDB:
             ).fetchone()
             return self._row_to_snapshot(row)
 
+    def count_calendar_snapshots(self) -> int:
+        """Return total number of stored school calendar snapshots."""
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM calendar_snapshots").fetchone()
+            return int(row[0]) if row is not None else 0
+
     def find_snapshot_by_exact_source(
         self,
         *,

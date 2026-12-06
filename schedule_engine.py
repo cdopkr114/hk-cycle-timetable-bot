@@ -1646,7 +1646,7 @@ def build_user_schedule_payload(
     Returns (payload, runtime_config). runtime_config is None if user has no profile yet.
     """
     user = db.get_user(discord_user_id)
-    if user is None:
+    if user is None or (not user.get("school_key") and not user.get("cycle_days")):
         return {"kind": "unconfigured"}, None
 
     school = db.get_school(user["school_key"]) if user.get("school_key") else None

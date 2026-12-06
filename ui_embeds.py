@@ -288,8 +288,14 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             rest_msg = "🎒 今天是校園特別活動日，無常規循環課表，請留意班主任通知。"
         elif info["is_weekend"]:
             rest_msg = "🟢 今天是週末，好好休息！"
+        elif info["cycle_day"] and not (cfg.get("cycle_days")):
+            rest_msg = "📄 尚未匯入個人課表，請輸入 `/setup` 上傳課表 PDF 或點「🤖 AI 匯入」！"
         else:
-            rest_msg = "暫無常規循環課表，可在下方拉表「🔄 刷新官網校曆」、輸入 `Day 1`，或用 `🌀 颱風/校準 Day` 設定基準日。"
+            cal_mode = (cfg.get("school") or {}).get("calendar_mode", "offline")
+            if cal_mode == "ics":
+                rest_msg = "暫無常規循環課表，可在下方拉表「🔄 刷新官網校曆」、輸入 `Day 1`，或用 `🌀 颱風/校準 Day` 設定基準日。"
+            else:
+                rest_msg = "暫無常規循環課表，可輸入 `Day 1` 查固定課表，或用 `🌀 颱風/校準 Day` 設定基準日。"
         _add_clamped_field(embed, name="🗓️ 今日安排", value=rest_msg, inline=False)
 
     embed.set_footer(text=_clamp(f"🌐 {info.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
@@ -353,16 +359,24 @@ def build_setup_dashboard_embed(
 
     if user and user.get("calibration"):
         cal = user["calibration"]
+        cal_val = f"Week {cal['anchor_week']}" if cal.get("anchor_week") else f"Day {cal.get('anchor_day')}"
         lines.append(
-            f"🌀 **颱風/黑雨校準中**：自 `{cal.get('anchor_date')}` 起為 `Day {cal.get('anchor_day')}`"
+            f"🌀 **颱風/黑雨校準中**：自 `{cal.get('anchor_date')}` 起為 `{cal_val}`"
         )
+
+    if user is None:
+        hint_line = "💡 點下方按鈕開始設定（有同班分享碼可直接點「🔗 輸分享碼」）！"
+    elif not has_timetable:
+        hint_line = "💡 點下方按鈕繼續設定（有同班分享碼請點「🔗 分享更多 → 🔗 輸分享碼」）！"
+    else:
+        hint_line = "💡 點下方 4 顆分類按鈕即可隨時調整設定！"
 
     embed = discord.Embed(
         title="📱 香港中學課表機器人 — 20 秒手機設定精靈",
         description=_clamp(
             "所有設定均只對你自己可見（不會洗版群組）！\n\n"
             + "\n".join(lines)
-            + "\n\n💡 點下方 4 顆分類按鈕即可進入設定（有同班分享碼請點「🔗 分享更多 → 🔗 輸分享碼」）！",
+            + f"\n\n{hint_line}",
             3500,
         ),
         color=0x22C55E if (has_school and has_timetable) else 0x5865F2,

@@ -28,6 +28,7 @@ from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup import (
     CalendarLibraryView,
     CalendarMenuView,
+    CalibrationView,
     DmPushSettingsView,
     MoreMenuView,
     OddEvenCalendarModal,
@@ -598,25 +599,21 @@ class TestV21Features(unittest.TestCase):
         }
 
         async def _check() -> None:
-            v_dash = SetupDashboardView(self.db, "u_ui", self.cooldowns)
-            v_cal_unbound = CalendarMenuView(self.db, self.cooldowns, "u_ui")
-            v_tt = TimetableMenuView(self.db, self.cooldowns, "u_ui")
-            v_per = PersonalMenuView(self.db, self.cooldowns, "u_ui")
-            v_more = MoreMenuView(self.db, self.cooldowns, "u_ui")
-            v_lib = CalendarLibraryView(self.db, self.cooldowns, "u_ui")
-            v_prev = SnapshotPreviewConfirmView(self.db, self.cooldowns, "u_ui", draft)
-            v_dm = DmPushSettingsView(self.db, self.cooldowns, "u_ui")
-            m_oe = OddEvenCalendarModal(self.db, self.cooldowns, "u_ui")
-            # Spacious 2x2 mobile hub layout: 4 short buttons on main dashboard, zero giant selects
-            dash_selects = [c for c in v_dash.children if isinstance(c, discord.ui.Select)]
-            dash_buttons = [c for c in v_dash.children if isinstance(c, discord.ui.Button)]
-            self.assertEqual(len(dash_selects), 0)
-            self.assertEqual(len(dash_buttons), 4)
-            # Unbound calendar menu shows 4 bind options + back (5 buttons, no calibrate clutter yet)
-            self.assertFalse(v_cal_unbound.is_manage_mode)
-            self.assertEqual(len(v_cal_unbound.children), 5)
+            # 1. Brand-new user: hides Personal hub, hides Share/Delete, keeps quick Redeem & Demo
+            v_dash_new = SetupDashboardView(self.db, "u_new", self.cooldowns)
+            new_labels = [c.label for c in v_dash_new.children if isinstance(c, discord.ui.Button)]
+            self.assertEqual(new_labels, ["📅 校曆設定", "📄 課表匯入", "🔗 輸分享碼"])
+            v_tt_new = TimetableMenuView(self.db, self.cooldowns, "u_new")
+            tt_new_labels = [c.label for c in v_tt_new.children if isinstance(c, discord.ui.Button)]
+            self.assertEqual(tt_new_labels, ["🤖 AI 匯入", "✨ 體驗示例", "⬅️ 返回主頁"])
+            self.assertNotIn("📄 PDF 方法", tt_new_labels)
+            v_more_new = MoreMenuView(self.db, self.cooldowns, "u_new")
+            self.assertEqual(
+                [c.label for c in v_more_new.children if isinstance(c, discord.ui.Button)],
+                ["🔗 輸分享碼", "⬅️ 返回主頁"],
+            )
 
-            # Once user binds an .ics school, dashboard adapts & calendar menu enters clean manage mode
+            # 2. Bound-school-only user (no timetable yet): hides Personal hub, hides Demo & Create Share, keeps Delete
             self.db.upsert_school(
                 school_key="sch_ics_ui",
                 name="Example Secondary School",
@@ -630,6 +627,23 @@ class TestV21Features(unittest.TestCase):
             self.assertIn("⬜ **3. 個人選修**", emb_no_tt.description or "")
             v_dash_bound = SetupDashboardView(self.db, "u_bound_only", self.cooldowns)
             self.assertEqual(v_dash_bound.open_calendar_hub.label, "📅 管理校曆")
+            self.assertEqual(
+                [c.label for c in v_dash_bound.children if isinstance(c, discord.ui.Button)],
+                ["📅 管理校曆", "📄 課表匯入", "🔗 分享更多"],
+            )
+            v_tt_bound = TimetableMenuView(self.db, self.cooldowns, "u_bound_only")
+            self.assertEqual(
+                [c.label for c in v_tt_bound.children if isinstance(c, discord.ui.Button)],
+                ["🤖 AI 匯入", "⬅️ 返回主頁"],
+            )
+            v_more_bound = MoreMenuView(self.db, self.cooldowns, "u_bound_only")
+            self.assertEqual(
+                [c.label for c in v_more_bound.children if isinstance(c, discord.ui.Button)],
+                ["🔗 輸分享碼", "🗑️ 刪除資料", "⬅️ 返回主頁"],
+            )
+            v_cal_unbound = CalendarMenuView(self.db, self.cooldowns, "u_new")
+            self.assertFalse(v_cal_unbound.is_manage_mode)
+            self.assertEqual(len(v_cal_unbound.children), 5)
             v_cal_bound = CalendarMenuView(self.db, self.cooldowns, "u_bound_only")
             self.assertTrue(v_cal_bound.is_manage_mode)
             self.assertEqual(len(v_cal_bound.children), 4)
@@ -638,16 +652,122 @@ class TestV21Features(unittest.TestCase):
             self.assertIn("🔀 更換校曆", bound_labels)
             self.assertNotIn("🌐 官網/.ics", bound_labels)
 
-            self.assertEqual(len(v_tt.children), 4)
-            self.assertEqual(len(v_per.children), 4)
-            self.assertEqual(len(v_more.children), 4)
-            for hub in (v_dash, v_dash_bound, v_cal_unbound, v_cal_bound, v_tt, v_per, v_more):
+            # 3. Timetable user WITHOUT electives (DM push ON vs OFF)
+            v_dash = SetupDashboardView(self.db, "u_ui", self.cooldowns)
+            self.assertEqual(
+                [c.label for c in v_dash.children if isinstance(c, discord.ui.Button)],
+                ["📅 校曆設定", "📄 更新課表", "⚙️ 個人提醒", "🔗 分享更多"],
+            )
+            v_per_no_elec = PersonalMenuView(self.db, self.cooldowns, "u_ui")
+            self.assertEqual(
+                [c.label for c in v_per_no_elec.children if isinstance(c, discord.ui.Button)],
+                ["⏱️ 鐘點表", "🔔 每晚私訊", "⬅️ 返回主頁"],
+            )
+            v_more_full = MoreMenuView(self.db, self.cooldowns, "u_ui")
+            self.assertEqual(
+                [c.label for c in v_more_full.children if isinstance(c, discord.ui.Button)],
+                ["🔗 輸分享碼", "📤 生分享碼", "🗑️ 刪除資料", "⬅️ 返回主頁"],
+            )
+            v_dm_on = DmPushSettingsView(self.db, self.cooldowns, "u_ui")
+            self.assertEqual(len(v_dm_on.children), 4)
+            self.db.upsert_user("u_dm_off", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+            v_dm_off = DmPushSettingsView(self.db, self.cooldowns, "u_dm_off")
+            self.assertEqual(
+                [c.label for c in v_dm_off.children if isinstance(c, discord.ui.Button)],
+                ["🔔 開啟每晚私訊推送", "⬅️ 返回設定主頁"],
+            )
+
+            # 4. Timetable user WITH electives shows 🎯 選修科
+            self.db.upsert_user(
+                "u_elec",
+                class_name="4A",
+                cycle_days={"1": [{"period": 1, "subject": "CHEM"}]},
+                raw_class_template={
+                    "elective_groups": {"Elective 1": [{"subject": "CHEM"}, {"subject": "PHY"}]},
+                    "grid": {"1": [{"period": 1, "subject": "Elective 1"}]},
+                },
+            )
+            v_per_elec = PersonalMenuView(self.db, self.cooldowns, "u_elec")
+            self.assertEqual(
+                [c.label for c in v_per_elec.children if isinstance(c, discord.ui.Button)],
+                ["🎯 選修科", "⏱️ 鐘點表", "🔔 每晚私訊", "⬅️ 返回主頁"],
+            )
+
+            # 5. CalendarLibraryView hides search when empty & hides prompt button when show_prompt_btn=False
+            v_lib_empty = CalendarLibraryView(self.db, self.cooldowns, "u_ui")
+            self.assertEqual(
+                [c.label for c in v_lib_empty.children if isinstance(c, discord.ui.Button)],
+                ["📥 貼校曆 JSON", "📋 校曆 Prompt", "⬅️ 返回主頁"],
+            )
+            v_lib_no_prompt = CalendarLibraryView(self.db, self.cooldowns, "u_ui", show_prompt_btn=False)
+            self.assertEqual(
+                [c.label for c in v_lib_no_prompt.children if isinstance(c, discord.ui.Button)],
+                ["📥 貼校曆 JSON", "⬅️ 返回主頁"],
+            )
+            self.db.create_calendar_snapshot(
+                school_name="Example Secondary School",
+                academic_year="2026-27",
+                calendar_payload={"cycle_days": {"2026-09-02": 1}, "event_ranges": []},
+                creator_user_id="u_ui",
+            )
+            v_lib_nonempty = CalendarLibraryView(self.db, self.cooldowns, "u_ui")
+            self.assertEqual(
+                [c.label for c in v_lib_nonempty.children if isinstance(c, discord.ui.Button)],
+                ["🔎 搜尋校曆庫", "📥 貼校曆 JSON", "📋 校曆 Prompt", "⬅️ 返回主頁"],
+            )
+
+            # 6. CalibrationView hides reset when no override exists and adapts labels by calendar_mode
+            v_cal_none = CalibrationView(self.db, "u_bound_only", self.cooldowns)
+            self.assertEqual(
+                [c.label for c in v_cal_none.children if isinstance(c, discord.ui.Button)],
+                ["🌀 設定今日為 Day X"],
+            )
+            self.db.update_user_calibration("u_bound_only", {"anchor_date": "2026-12-07", "anchor_day": 2, "cycle_length": 7})
+            v_cal_ics = CalibrationView(self.db, "u_bound_only", self.cooldowns)
+            self.assertEqual(
+                [c.label for c in v_cal_ics.children if isinstance(c, discord.ui.Button)],
+                ["🌀 設定今日為 Day X", "🔄 恢復跟隨官網校曆"],
+            )
+            self.db.upsert_school(
+                school_key="sch_oe_ui",
+                name="Parity School",
+                short_name="PS",
+                calendar_mode="odd_even",
+                cycle_length=10,
+            )
+            self.db.upsert_user(
+                "u_oe_cal",
+                school_key="sch_oe_ui",
+                calibration={"anchor_date": "2026-12-07", "anchor_day": 1, "anchor_week": "A", "cycle_length": 10},
+            )
+            v_cal_oe = CalibrationView(self.db, "u_oe_cal", self.cooldowns)
+            self.assertEqual(
+                [c.label for c in v_cal_oe.children if isinstance(c, discord.ui.Button)],
+                ["🌀 設定 Week A / B", "🔄 恢復原始基準"],
+            )
+
+            # 7. Label length guard across all mobile hubs + modal/preview smoke checks
+            for hub in (
+                v_dash_new,
+                v_dash_bound,
+                v_dash,
+                v_cal_unbound,
+                v_cal_bound,
+                v_tt_new,
+                v_tt_bound,
+                v_per_no_elec,
+                v_per_elec,
+                v_more_new,
+                v_more_bound,
+                v_more_full,
+            ):
                 for btn in hub.children:
                     self.assertIsInstance(btn, discord.ui.Button)
                     self.assertLessEqual(len(btn.label or ""), 12)
-            self.assertGreaterEqual(len(v_lib.children), 4)
+
+            v_prev = SnapshotPreviewConfirmView(self.db, self.cooldowns, "u_ui", draft)
+            m_oe = OddEvenCalendarModal(self.db, self.cooldowns, "u_ui")
             self.assertGreaterEqual(len(v_prev.children), 2)
-            self.assertGreaterEqual(len(v_dm.children), 4)
             self.assertGreaterEqual(len(m_oe.children), 4)
 
         asyncio.run(_check())

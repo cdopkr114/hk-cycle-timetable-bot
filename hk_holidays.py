@@ -112,7 +112,7 @@ BELL_PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "hk_8p": {
-        "label": "標準 8 節制（08:20–15:35 · 壓縮 13:05 完課）",
+        "label": "標準 8 節制（08:20–15:35 · 壓縮 12:45 完課）",
         "regular": {
             "assembly": "08:00-08:20",
             "morning_label": "☀️ 上午課表（P1–P5）",
@@ -132,12 +132,12 @@ BELL_PRESETS: dict[str, dict[str, Any]] = {
         },
         "compressed": {
             "assembly": "08:00-08:15",
-            "summary_note": "已按壓縮時間表排時（每節 30 分鐘 · 13:05 完課）",
-            "dismissal_hm": [13, 5],
+            "summary_note": "已按壓縮時間表排時（每節 30 分鐘 · 12:45 完課）",
+            "dismissal_hm": [12, 45],
             "sections": [
                 {"label": "☀️ 第一段（P1–P3）", "periods": [1, 2, 3]},
                 {"label": "🌤️ 第二段（P4–P6）", "periods": [4, 5, 6]},
-                {"label": "🕛 第三段（P7–P8 · 13:05 完課）", "periods": [7, 8]},
+                {"label": "🕛 第三段（P7–P8 · 12:45 完課）", "periods": [7, 8]},
             ],
             "periods": {
                 "1": "08:15-08:45",
