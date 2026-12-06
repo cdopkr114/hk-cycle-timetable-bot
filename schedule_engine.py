@@ -267,7 +267,7 @@ def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, i
             )
             if m_roman_cycle:
                 day_num = ROMAN_DAY_MAP.get(m_roman_cycle.group(1).upper())
-            elif m_roman_day:
+            elif m_roman_day and not NON_CYCLE_DAY_RE.search(summary):
                 day_num = ROMAN_DAY_MAP.get(m_roman_day.group(1).upper())
             elif m_letter_day and not NON_CYCLE_DAY_RE.search(summary):
                 day_num = LETTER_DAY_MAP.get(m_letter_day.group(1).upper())

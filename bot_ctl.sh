@@ -74,8 +74,12 @@ case "$ACTION" in
     touch "$LOG_FILE"
     exec tail -n 50 -f "$LOG_FILE"
     ;;
+  backup)
+    lock_perms
+    "$VENV_PY" -c "from db import TimetableDB; db = TimetableDB(); p = db.backup_to(); db.close(); print('Backup created:', p)"
+    ;;
   *)
-    echo "Usage: ./bot_ctl.sh {check|install-service|start|stop|restart|status|logs}"
+    echo "Usage: ./bot_ctl.sh {check|install-service|start|stop|restart|status|logs|backup}"
     exit 1
     ;;
 esac

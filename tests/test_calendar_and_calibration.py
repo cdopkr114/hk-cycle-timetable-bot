@@ -367,6 +367,10 @@ class TestCalendarAndCalibration(unittest.TestCase):
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260903\nSUMMARY:1-IV\nEND:VEVENT\n"
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260904\nSUMMARY:1-VI\nEND:VEVENT\n"
             "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260907\nSUMMARY:Day B\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260908\nSUMMARY:Term II\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260909\nSUMMARY:Form IV Orientation\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260910\nSUMMARY:Exam I\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260911\nSUMMARY:Day II of Sports Day\nEND:VEVENT\n"
             "END:VCALENDAR"
         )
         evs = parse_ics_events(ics_roman)
@@ -377,6 +381,8 @@ class TestCalendarAndCalibration(unittest.TestCase):
         self.assertEqual(cy["2026-09-03"], 4)
         self.assertEqual(cy["2026-09-04"], 6)
         self.assertEqual(cy["2026-09-07"], 2)
+        for bad_d in ("2026-09-08", "2026-09-09", "2026-09-10", "2026-09-11"):
+            self.assertNotIn(bad_d, cy)
 
 
 if __name__ == "__main__":

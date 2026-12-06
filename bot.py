@@ -3,14 +3,18 @@
 bot.py
 HK Cycle Timetable Bot v2.0 — Single-process Python + SQLite Discord bot tailored
 for Hong Kong secondary schools (Day 1–N cycle days, compressed timetables,
-dual-track zero-AI-cost import, offline cycle engine + Typhoon calibration, and
-10-second classmate share codes).
+dual-track zero-AI-cost import, offline cycle engine + Typhoon calibration,
+10-second classmate share codes, User Install & persistent timetable cards).
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import secrets
+import sys
+import time
+import traceback
 from typing import Any
 
 import discord
@@ -50,8 +54,151 @@ TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
 ]
 
 
+def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str | None = None) -> bool:
+    """
+    Verify card ownership even after bot restarts (persistent views):
+    uses Discord's message.interaction_metadata.user when present, falling back to owner_id.
+    """
+    msg = getattr(interaction, "message", None)
+    meta = getattr(msg, "interaction_metadata", None) if msg is not None else None
+    orig_user = getattr(meta, "user", None)
+    if orig_user is not None:
+        return str(orig_user.id) == str(interaction.user.id)
+    if fallback_owner_id:
+        return str(interaction.user.id) == str(fallback_owner_id)
+    return True
+
+
+class PersistentTimetableSelect(discord.ui.Select):
+    """Persistent dropdown select surviving timeouts and bot restarts."""
+
+    def __init__(
+        self,
+        *,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        owner_id: str | None = None,
+        active_mode: str = "next_school",
+    ) -> None:
+        self.db = db
+        self.cooldowns = cooldowns
+        self.owner_id = owner_id
+        options = [
+            discord.SelectOption(
+                label=label,
+                value=val,
+                emoji=emoji,
+                description=desc,
+                default=(val == active_mode),
+            )
+            for val, label, emoji, desc in TIMETABLE_MENU_OPTIONS
+        ]
+        super().__init__(
+            custom_id="hk_tt:mode_select",
+            placeholder="📋 切換課表視角（預設下一個上課天 / 本周 / 刷新）...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, select_interaction: discord.Interaction) -> None:
+        if not _check_card_owner(select_interaction, self.owner_id):
+            await select_interaction.response.send_message(
+                "這是另一位同學的課表卡片，自己敲 `/timetable` 就能查你的課表哦！",
+                ephemeral=True,
+            )
+            return
+
+        uid = str(select_interaction.user.id)
+        chosen = self.values[0]
+        if chosen == "refresh":
+            wait_s = self.cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
+            if wait_s > 0:
+                await select_interaction.response.send_message(
+                    f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！",
+                    ephemeral=True,
+                )
+                return
+
+        await select_interaction.response.defer()
+        payload, runtime_cfg = await asyncio.to_thread(
+            build_user_schedule_payload,
+            self.db,
+            uid,
+            mode=chosen,
+            custom="",
+            now_dt=get_local_now(),
+        )
+        embed = build_timetable_embed(payload, runtime_cfg)
+        next_active = "next_school" if chosen == "refresh" else chosen
+        await select_interaction.edit_original_response(
+            embed=embed,
+            view=PersistentTimetableView(
+                db=self.db,
+                cooldowns=self.cooldowns,
+                owner_id=uid,
+                active_mode=next_active,
+            ),
+        )
+
+
+class PersistentTimetableView(discord.ui.View):
+    """Persistent timetable card view (timeout=None + fixed custom_ids) that never expires."""
+
+    def __init__(
+        self,
+        *,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        owner_id: str | None = None,
+        active_mode: str = "next_school",
+    ) -> None:
+        super().__init__(timeout=None)
+        self.db = db
+        self.cooldowns = cooldowns
+        self.owner_id = owner_id
+        self.add_item(
+            PersistentTimetableSelect(
+                db=db,
+                cooldowns=cooldowns,
+                owner_id=owner_id,
+                active_mode=active_mode,
+            )
+        )
+
+    @discord.ui.button(
+        label="🌀 颱風/校準 Day",
+        style=discord.ButtonStyle.secondary,
+        custom_id="hk_tt:quick_calibrate",
+        row=1,
+    )
+    async def quick_calibrate_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not _check_card_owner(interaction, self.owner_id):
+            await interaction.response.send_message("請自行敲 `/calibrate` 校準你自己的課表哦！", ephemeral=True)
+            return
+        await interaction.response.send_modal(CalibrationModal(self.db, str(interaction.user.id)))
+
+    @discord.ui.button(
+        label="📢 公開分享到頻道",
+        style=discord.ButtonStyle.secondary,
+        custom_id="hk_tt:publish_card",
+        row=1,
+    )
+    async def publish_card_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not _check_card_owner(interaction, self.owner_id):
+            await interaction.response.send_message("只有卡片本人可以公開分享哦！", ephemeral=True)
+            return
+        msg = getattr(interaction, "message", None)
+        embeds = getattr(msg, "embeds", None) or []
+        if not embeds:
+            await interaction.response.send_message("這張訊息沒有可分享的課表卡片哦。", ephemeral=True)
+            return
+        await interaction.response.send_message(embed=embeds[0], ephemeral=False)
+
+
 class TimetableBotClient(discord.Client):
-    """Discord client handling one-time idempotent slash command sync in setup_hook()."""
+    """Discord client handling persistent views, idempotent slash sync, and desensitized error codes."""
 
     def __init__(
         self,
@@ -67,7 +214,10 @@ class TimetableBotClient(discord.Client):
         self.allowed_channel_ids = allowed_channel_ids or set()
         self.dev_guild_id = dev_guild_id
         self.tree = app_commands.CommandTree(self)
+        self.tree.on_error = self._on_app_command_error  # type: ignore[method-assign]
         self._synced = False
+        self._views_registered = False
+        self._last_backup_ts = 0.0
         self._bg_task: asyncio.Task[Any] | None = None
         self._register_commands()
 
@@ -75,6 +225,31 @@ class TimetableBotClient(discord.Client):
         if not self.allowed_channel_ids or interaction.guild is None:
             return True
         return interaction.channel_id in self.allowed_channel_ids
+
+    async def _on_app_command_error(
+        self,
+        interaction: discord.Interaction,
+        error: app_commands.AppCommandError,
+    ) -> str:
+        """Log sanitized stack trace with short tracking ID (never logging user data or tokens)."""
+        err_id = f"ERR-{secrets.token_hex(2).upper()}"
+        orig = getattr(error, "original", error)
+        cmd_name = getattr(getattr(interaction, "command", None), "name", "unknown")
+        print(f"[{err_id}] AppCommand error in /{cmd_name}: {type(orig).__name__}", file=sys.stderr)
+        traceback.print_exception(type(orig), orig, orig.__traceback__, file=sys.stderr)
+
+        user_msg = (
+            f"⚠️ 處理指令時遇到未預期錯誤（追蹤碼：`{err_id}`）。\n"
+            "請稍後重試；若持續發生，可把這組追蹤碼回報給開發者排查（系統不會記錄你的課表或聊天內容）。"
+        )
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(user_msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(user_msg, ephemeral=True)
+        except Exception:
+            pass
+        return err_id
 
     def _register_commands(self) -> None:
         db = self.db
@@ -114,79 +289,20 @@ class TimetableBotClient(discord.Client):
                 await interaction.response.edit_message(
                     content="✨ **已載入示例課表！** 隨時可敲 `/setup` 換成你自己的學校與課表。",
                     embed=build_timetable_embed(payload, runtime_cfg),
-                    view=TimetableView(owner_id=self.owner_id, active_mode="next_school"),
+                    view=PersistentTimetableView(
+                        db=db,
+                        cooldowns=cooldowns,
+                        owner_id=self.owner_id,
+                        active_mode="next_school",
+                    ),
                 )
-
-        class TimetableSelect(discord.ui.Select):
-            def __init__(self, owner_id: str, active_mode: str = "next_school") -> None:
-                self.owner_id = owner_id
-                options = [
-                    discord.SelectOption(
-                        label=label,
-                        value=val,
-                        emoji=emoji,
-                        description=desc,
-                        default=(val == active_mode),
-                    )
-                    for val, label, emoji, desc in TIMETABLE_MENU_OPTIONS
-                ]
-                super().__init__(
-                    placeholder="📋 切換課表視角（預設下一個上課天 / 本周 / 刷新）...",
-                    min_values=1,
-                    max_values=1,
-                    options=options,
-                )
-
-            async def callback(self, select_interaction: discord.Interaction) -> None:
-                if str(select_interaction.user.id) != self.owner_id:
-                    await select_interaction.response.send_message(
-                        "這是另一位同學的課表卡片，自己敲 `/timetable` 就能查你的課表哦！",
-                        ephemeral=True,
-                    )
-                    return
-                chosen = self.values[0]
-                if chosen == "refresh":
-                    wait_s = cooldowns.check_and_touch(self.owner_id, "ics_refresh", 10.0)
-                    if wait_s > 0:
-                        await select_interaction.response.send_message(
-                            f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！",
-                            ephemeral=True,
-                        )
-                        return
-
-                await select_interaction.response.defer()
-                payload, runtime_cfg = await asyncio.to_thread(
-                    build_user_schedule_payload,
-                    db,
-                    self.owner_id,
-                    mode=chosen,
-                    custom="",
-                    now_dt=get_local_now(),
-                )
-                embed = build_timetable_embed(payload, runtime_cfg)
-                next_active = "next_school" if chosen == "refresh" else chosen
-                await select_interaction.edit_original_response(
-                    embed=embed,
-                    view=TimetableView(owner_id=self.owner_id, active_mode=next_active),
-                )
-
-        class TimetableView(discord.ui.View):
-            def __init__(self, owner_id: str, active_mode: str = "next_school") -> None:
-                super().__init__(timeout=900)
-                self.owner_id = owner_id
-                self.add_item(TimetableSelect(owner_id=owner_id, active_mode=active_mode))
-
-            @discord.ui.button(label="🌀 颱風/校準 Day", style=discord.ButtonStyle.secondary, row=1)
-            async def quick_calibrate_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-                if str(interaction.user.id) != self.owner_id:
-                    await interaction.response.send_message("請自行敲 `/calibrate` 校準你自己的課表哦！", ephemeral=True)
-                    return
-                await interaction.response.send_modal(CalibrationModal(db, self.owner_id))
 
         @self.tree.command(
             name="setup",
             description="20 秒手機設定精靈：綁定校曆（官網/離線）、上傳課表 PDF、AI 轉 JSON 或輸入分享碼",
         )
+        @app_commands.allowed_installs(guilds=True, users=True)
+        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
         @app_commands.rename(pdf="課表pdf", json_file="json檔案", share_code="同班分享碼")
         @app_commands.describe(
             pdf="可選：直接上傳學校班別課表 PDF（上限 2 MB，零 AI 費用自動識別選修）",
@@ -317,13 +433,15 @@ class TimetableBotClient(discord.Client):
 
         @self.tree.command(
             name="timetable",
-            description="即時校曆與循環課表卡片（預設下一個上課天，下拉可選今天/明天/後天/本周/刷新）",
+            description="即時校曆與循環課表卡片（預設下一個上課天；群組內預設僅自己可見，支援個人直裝）",
         )
+        @app_commands.allowed_installs(guilds=True, users=True)
+        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
         @app_commands.rename(option="選項", custom="指定日期", private="僅自己可見")
         @app_commands.describe(
             option="下拉選擇視角（留空預設顯示「下一個上課天」）",
             custom="可選：手動輸入 Day 3、12-07 或 2027-01-05",
-            private="設為 True 時只有你自己看得到（社恐友善模式）",
+            private="留空時於群組預設僅自己可見（社恐友善）；設為 False 則公開發送",
         )
         @app_commands.choices(
             option=[
@@ -339,7 +457,7 @@ class TimetableBotClient(discord.Client):
             interaction: discord.Interaction,
             option: app_commands.Choice[str] | None = None,
             custom: str | None = None,
-            private: bool = False,
+            private: bool | None = None,
         ) -> None:
             if not self._is_channel_allowed(interaction):
                 await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
@@ -347,13 +465,15 @@ class TimetableBotClient(discord.Client):
 
             uid = str(interaction.user.id)
             mode_val = option.value if option is not None else "next_school"
+            is_ephemeral = (interaction.guild is not None) if private is None else private
+
             if mode_val == "refresh":
                 wait_s = cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
                 if wait_s > 0:
                     await interaction.response.send_message(f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", ephemeral=True)
                     return
 
-            await interaction.response.defer(thinking=True, ephemeral=private)
+            await interaction.response.defer(thinking=True, ephemeral=is_ephemeral)
             payload, runtime_cfg = await asyncio.to_thread(
                 build_user_schedule_payload,
                 db,
@@ -370,14 +490,21 @@ class TimetableBotClient(discord.Client):
             active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
             await interaction.followup.send(
                 embed=embed,
-                view=TimetableView(owner_id=uid, active_mode=active),
-                ephemeral=private,
+                view=PersistentTimetableView(
+                    db=db,
+                    cooldowns=cooldowns,
+                    owner_id=uid,
+                    active_mode=active,
+                ),
+                ephemeral=is_ephemeral,
             )
 
         @self.tree.command(
             name="calibrate",
             description="🌀 颱風／黑雨／特別停課後一鍵手動校準今天是 Day X（或恢復跟隨官網）",
         )
+        @app_commands.allowed_installs(guilds=True, users=True)
+        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
         async def slash_calibrate(interaction: discord.Interaction) -> None:
             if not self._is_channel_allowed(interaction):
                 await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
@@ -405,11 +532,19 @@ class TimetableBotClient(discord.Client):
                         break
                     await asyncio.to_thread(sync_school_calendar, self.db, sch["school_key"], force=False)
                     await asyncio.sleep(2)
+                # Daily online SQLite backup (keeps last 7 snapshots under data/backups/)
+                now_ts = time.time()
+                if now_ts - self._last_backup_ts >= 24 * 3600:
+                    await asyncio.to_thread(self.db.backup_to)
+                    self._last_backup_ts = now_ts
             except Exception as err:
-                print(f"⚠️ Background sync warning: {err}")
+                print(f"⚠️ Background sync/backup warning: {type(err).__name__}: {err}", file=sys.stderr)
             await asyncio.sleep(6 * 3600)
 
     async def setup_hook(self) -> None:
+        if not self._views_registered:
+            self.add_view(PersistentTimetableView(db=self.db, cooldowns=self.cooldowns))
+            self._views_registered = True
         if not self._synced:
             if self.dev_guild_id:
                 guild_obj = discord.Object(id=self.dev_guild_id)

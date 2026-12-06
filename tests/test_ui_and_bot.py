@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import discord
 
-from bot import TimetableBotClient
+from bot import PersistentTimetableView, TimetableBotClient, _check_card_owner
 from db import CooldownManager, TimetableDB
 from hk_holidays import get_default_bell_schedule
 from ui_embeds import build_timetable_embed
@@ -241,6 +241,93 @@ class TestUIAndBot(unittest.TestCase):
         for field in embed.fields:
             self.assertLessEqual(len(field.name), 256)
             self.assertLessEqual(len(field.value), 1024)
+
+    def test_persistent_view_user_install_ownership_and_error_tracking(self) -> None:
+        async def _noop() -> None:
+            return None
+
+        async def _run() -> None:
+            client = TimetableBotClient(db=self.db, cooldowns=self.cooldowns, dev_guild_id=None)
+
+            # 1. Persistent view requirements: timeout=None, fixed custom_ids, is_persistent() == True
+            view = PersistentTimetableView(db=self.db, cooldowns=self.cooldowns)
+            self.assertIsNone(view.timeout)
+            self.assertTrue(view.is_persistent())
+            cids = {getattr(it, "custom_id", None) for it in view.children}
+            self.assertEqual(cids, {"hk_tt:mode_select", "hk_tt:quick_calibrate", "hk_tt:publish_card"})
+
+            # 2. All 3 slash commands enable Discord User Install + all contexts
+            cmds = {c.name: c for c in client.tree.get_commands()}
+            for name in ("setup", "timetable", "calibrate"):
+                self.assertIn(name, cmds)
+                cmd = cmds[name]
+                self.assertTrue(cmd.allowed_installs and cmd.allowed_installs.user and cmd.allowed_installs.guild)
+                self.assertTrue(
+                    cmd.allowed_contexts
+                    and cmd.allowed_contexts.guild
+                    and cmd.allowed_contexts.dm_channel
+                    and cmd.allowed_contexts.private_channel
+                )
+
+            # 3. setup_hook registers persistent view once without duplication
+            with patch.object(client.tree, "sync", new_callable=AsyncMock), \
+                 patch.object(client, "periodic_ics_refresh_loop", side_effect=_noop):
+                await client.setup_hook()
+                await client.setup_hook()
+                self.assertEqual(len(client.persistent_views), 1)
+
+            # 4. Card ownership check works via message.interaction_metadata after restarts
+            class _UserObj:
+                def __init__(self, uid: int) -> None:
+                    self.id = uid
+
+            class _MetaObj:
+                def __init__(self, uid: int) -> None:
+                    self.user = _UserObj(uid)
+
+            class _MsgObj:
+                def __init__(self, uid: int) -> None:
+                    self.interaction_metadata = _MetaObj(uid)
+
+            class _InterObj:
+                def __init__(self, caller: int, owner: int) -> None:
+                    self.user = _UserObj(caller)
+                    self.message = _MsgObj(owner)
+
+            self.assertTrue(_check_card_owner(_InterObj(1001, 1001)))
+            self.assertFalse(_check_card_owner(_InterObj(9999, 1001)))
+
+            # 5. Global error handler returns ERR-XXXX and sends ephemeral tracking message
+            class _FakeResp:
+                def __init__(self) -> None:
+                    self.sent = ""
+                    self.ephemeral = False
+
+                def is_done(self) -> bool:
+                    return False
+
+                async def send_message(self, content: str = "", *, ephemeral: bool = False) -> None:
+                    self.sent = content
+                    self.ephemeral = ephemeral
+
+            class _ErrInter:
+                command = cmds["timetable"]
+
+                def __init__(self) -> None:
+                    self.response = _FakeResp()
+
+            err_inter = _ErrInter()
+            with patch("sys.stderr"):
+                err_id = await client._on_app_command_error(
+                    err_inter,
+                    discord.app_commands.AppCommandError("boom"),
+                )
+            self.assertTrue(err_id.startswith("ERR-"))
+            self.assertIn(err_id, err_inter.response.sent)
+            self.assertTrue(err_inter.response.ephemeral)
+            await client.close()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

@@ -547,3 +547,31 @@ class TimetableDB:
                 "deleted_share_codes": deleted_codes,
                 "cleaned_orphan_schools": cleaned_schools,
             }
+
+    # ---------- Safe online WAL backup ----------
+
+    def backup_to(self, dest_dir: Path | str | None = None, *, keep_count: int = 7) -> Path:
+        """Create a consistent online SQLite backup snapshot and prune old backups."""
+        target_dir = Path(dest_dir) if dest_dir is not None else (self.db_path.parent / "backups")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        backup_path = target_dir / f"timetable-{stamp}.db"
+        with self._lock:
+            dst_conn = sqlite3.connect(str(backup_path))
+            try:
+                self._conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+        try:
+            os.chmod(backup_path, 0o600)
+        except OSError:
+            pass
+
+        if keep_count > 0:
+            existing = sorted(target_dir.glob("timetable-*.db"))
+            for stale in existing[:-keep_count]:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        return backup_path

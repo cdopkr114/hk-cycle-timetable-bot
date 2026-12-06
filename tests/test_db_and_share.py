@@ -97,6 +97,27 @@ class TestDBAndShare(unittest.TestCase):
         rec_blank = self.db.upsert_user("4002", school_key="   ", class_name="4B")
         self.assertIsNone(rec_blank["school_key"])
 
+    def test_online_backup_snapshot_and_pruning(self) -> None:
+        self.db.upsert_user("5001", class_name="6A", electives_summary="CHEM / PHY")
+        backup_dir = Path(self.tmpdir.name) / "backups"
+        # Create two older dummy snapshots to verify keep_count pruning
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        (backup_dir / "timetable-20250101-000000.db").write_bytes(b"old1")
+        (backup_dir / "timetable-20250102-000000.db").write_bytes(b"old2")
+        snap = self.db.backup_to(backup_dir, keep_count=2)
+        self.assertTrue(snap.exists())
+        remaining = sorted(backup_dir.glob("timetable-*.db"))
+        self.assertEqual(len(remaining), 2)
+        self.assertIn(snap, remaining)
+        # Verify backup SQLite snapshot actually contains the user record
+        restored = TimetableDB(snap)
+        try:
+            u = restored.get_user("5001")
+            self.assertIsNotNone(u)
+            self.assertEqual(u["class_name"], "6A")
+        finally:
+            restored.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ Dual-track, zero-AI-cost timetable import engine for Hong Kong secondary schools
 
 from __future__ import annotations
 
+import gc
 import io
 import json
 import re
@@ -565,6 +566,8 @@ def parse_timetable_pdf(
                 for tbl in tables:
                     if tbl:
                         all_tables.append(tbl)
+                if hasattr(page, "flush_cache"):
+                    page.flush_cache()
     except Exception as err:
         return {
             "ok": False,
@@ -573,6 +576,8 @@ def parse_timetable_pdf(
             "error": f"無法讀取此 PDF（可能已加密或檔案損毀）：{err}",
             "template": {},
         }
+    finally:
+        gc.collect()
 
     full_text = "\n".join(text_parts)
     if not all_tables and len(full_text.strip()) < 20:
