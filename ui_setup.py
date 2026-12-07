@@ -341,11 +341,14 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
             info = await asyncio.to_thread(discover_school_ics, raw_url)
         except (SSRFBlockedError, FetchBlockedError, ValueError) as err:
             err_txt = str(err)
-            header = (
-                "ℹ️ **已連線貴校日曆，但未能自動辨識循環周**"
-                if err_txt.startswith("已成功讀取")
-                else "⚠️ **未能自動綁定該校曆源**"
-            )
+            if err_txt.startswith("已找到貴校官網的 PDF 校曆"):
+                header = "📄 **已找到貴校官網的 PDF 校曆**"
+            elif err_txt.startswith("已找到貴校校曆網頁"):
+                header = "🌐 **已找到貴校校曆網頁（非 `.ics` 訂閱源）**"
+            elif err_txt.startswith("已成功讀取"):
+                header = "ℹ️ **已連線貴校日曆，但未能自動辨識循環周**"
+            else:
+                header = "⚠️ **未能自動綁定該校曆源**"
             await _finish_deferred_response(
                 interaction,
                 content=(
@@ -2205,7 +2208,11 @@ class SetupDashboardView(discord.ui.View):
         if school is not None:
             content = _format_bound_school_banner(school)
         else:
-            content = "📅 **綁定學校校曆**：請選擇適合貴校的校曆來源："
+            content = (
+                "📅 **綁定學校校曆**：大部分香港中學官網提供 PDF 校曆，"
+                "推薦優先用 **「📆 離線循環」**（10 秒免官網）或 **「🏫 校曆庫」**；"
+                "若貴校有公開 Google 日曆／`.ics`，可點 **「🌐 官網/.ics」** 自動抓取："
+            )
         await interaction.response.edit_message(
             content=content,
             embed=None,

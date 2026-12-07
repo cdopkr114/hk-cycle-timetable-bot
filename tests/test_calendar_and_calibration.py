@@ -467,6 +467,103 @@ class TestCalendarAndCalibration(unittest.TestCase):
         for bad_d in ("2026-09-08", "2026-09-09", "2026-09-10", "2026-09-11"):
             self.assertNotIn(bad_d, cy)
 
+    def test_script_filtering_subpage_js_scan_and_pdf_web_calendar_guidance(self) -> None:
+        from schedule_engine import _filter_promising_script_urls
+
+        noisy_html = (
+            "<html><head>"
+            "<script src='/wp-includes/js/jquery/jquery.min.js'></script>"
+            "<script src='/assets/bootstrap.bundle.min.js'></script>"
+            "<script src='/wp-content/plugins/contact-form/form.js'></script>"
+            "<script src='/assets/js/custom-calendar.js'></script>"
+            "<script src='/assets/js/theme-main.js'></script>"
+            "</head><body></body></html>"
+        )
+        picked = _filter_promising_script_urls("https://demo-school.edu.hk/", noisy_html, limit=4)
+        self.assertEqual(
+            picked,
+            [
+                "https://demo-school.edu.hk/assets/js/custom-calendar.js",
+                "https://demo-school.edu.hk/assets/js/theme-main.js",
+            ],
+        )
+
+        # 1. Subpage JS scan discovers Google Calendar ID placed only on /school-calendar subpage
+        subjs_home = "<html><body><a href='/school-calendar'>School Calendar</a></body></html>"
+        subjs_cal = "<html><head><title>SubJS College</title><script src='/js/cal-init.js'></script></head><body></body></html>"
+        subjs_code = "googleCalendarId: 'subjs_cycle@group.calendar.google.com'"
+        cycle_ics = (
+            "BEGIN:VCALENDAR\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260902\nSUMMARY:Day 1\nEND:VEVENT\n"
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260903\nSUMMARY:Day 2\nEND:VEVENT\n"
+            "END:VCALENDAR"
+        )
+
+        def fake_fetch_subjs(url: str, **kwargs):
+            if url == "https://subjs.edu.hk":
+                return SafeFetchResult(url, 200, "text/html", subjs_home)
+            if url == "https://subjs.edu.hk/school-calendar":
+                return SafeFetchResult(url, 200, "text/html", subjs_cal)
+            if url == "https://subjs.edu.hk/js/cal-init.js":
+                return SafeFetchResult(url, 200, "application/javascript", subjs_code)
+            if "subjs_cycle" in url:
+                return SafeFetchResult(url, 200, "text/calendar", cycle_ics)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch("schedule_engine.safe_fetch_text", side_effect=fake_fetch_subjs):
+            res = discover_school_ics("https://subjs.edu.hk")
+            self.assertEqual(res["cycle_days_count"], 2)
+            self.assertIn("subjs_cycle", res["cycle_ics_url"])
+
+        # 2. PDF-only school calendar reports the calendar PDF link cleanly while skipping admission PDFs
+        pdf_home = (
+            "<html><body>"
+            "<a href='/files/S1-DP-Admission-2027.pdf'>中一自行分配學位日程</a>"
+            "<a href='/school-calendar'>校曆表</a>"
+            "</body></html>"
+        )
+        pdf_sub = (
+            "<html><body>"
+            "<a href='/files/2026-2027-School-Calendar-Student.pdf'>2026-2027 學生校曆表</a>"
+            "</body></html>"
+        )
+
+        def fake_fetch_pdf(url: str, **kwargs):
+            if url == "https://pdfcal.edu.hk":
+                return SafeFetchResult(url, 200, "text/html", pdf_home)
+            if url == "https://pdfcal.edu.hk/school-calendar":
+                return SafeFetchResult(url, 200, "text/html", pdf_sub)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch("schedule_engine.safe_fetch_text", side_effect=fake_fetch_pdf):
+            with self.assertRaises(ValueError) as ctx:
+                discover_school_ics("https://pdfcal.edu.hk")
+            msg = str(ctx.exception)
+            self.assertTrue(msg.startswith("已找到貴校官網的 PDF 校曆"))
+            self.assertIn("2026-2027-School-Calendar-Student.pdf", msg)
+            self.assertNotIn("S1-DP-Admission", msg)
+
+        # 3. Web-rendered calendar subpage with neither .ics nor PDF gives helpful subpage notice
+        web_home = "<html><body><a href='/school-calendar'>School Calendar</a></body></html>"
+        web_sub = "<html><body><div id='dynamic-calendar'></div></body></html>"
+
+        def fake_fetch_web(url: str, **kwargs):
+            if url == "https://webcal-demo.edu.hk":
+                return SafeFetchResult(url, 200, "text/html", web_home)
+            if url == "https://webcal-demo.edu.hk/school-calendar":
+                return SafeFetchResult(url, 200, "text/html", web_sub)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch("schedule_engine.safe_fetch_text", side_effect=fake_fetch_web):
+            with self.assertRaises(ValueError) as ctx:
+                discover_school_ics("https://webcal-demo.edu.hk")
+            msg = str(ctx.exception)
+            self.assertTrue(msg.startswith("已找到貴校校曆網頁"))
+            self.assertIn("https://webcal-demo.edu.hk/school-calendar", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

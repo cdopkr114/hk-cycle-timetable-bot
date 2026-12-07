@@ -437,6 +437,183 @@ def _find_same_origin_calendar_subpages(page_url: str, body_text: str, limit: in
     return links
 
 
+DISCOVER_TIME_BUDGET_SECONDS = 12.0
+
+_VENDOR_JS_SKIP_TOKENS = (
+    "jquery",
+    "bootstrap",
+    "popper",
+    "swiper",
+    "slick",
+    "owl.",
+    "owl-",
+    "fontawesome",
+    "font-awesome",
+    "fancybox",
+    "lightbox",
+    "moment",
+    "lodash",
+    "underscore",
+    "axios",
+    "react",
+    "vue.",
+    "angular",
+    "elementor",
+    "wp-includes/",
+    "gtag",
+    "analytics",
+    "googletagmanager",
+    "cookie",
+    "lazyload",
+    "modernizr",
+    "polyfill",
+    "gsap",
+    "aos.",
+    "recaptcha",
+    "turnstile",
+    "slider",
+    "carousel",
+    "wow.min",
+    "animate",
+    "tinymce",
+    "ckeditor",
+    "datatables",
+    "chart.min",
+    "pdf.min",
+    "pdf.worker",
+)
+
+_PROMISING_JS_TOKENS = (
+    "calendar",
+    "fullcalendar",
+    "schedule",
+    "timetable",
+    "event",
+    "custom",
+    "theme",
+    "main",
+    "site",
+    "app",
+)
+
+_CALENDAR_PDF_NOISE_TOKENS = (
+    "admission",
+    "application",
+    "s1-dp",
+    "s1_dp",
+    "tender",
+    "quotation",
+    "newsletter",
+    "circular",
+    "notice",
+    "report",
+    "handbook",
+    "uniform",
+    "booklist",
+    "transfer",
+    "enroll",
+    "enrol",
+    "bao_ming",
+    "cha_ban",
+    "入學",
+    "中一",
+    "插班",
+    "報名",
+    "报名",
+    "申請",
+    "申请",
+    "招標",
+    "通告",
+    "書單",
+    "校服",
+    "報告",
+    "自行分配",
+)
+
+
+def _filter_promising_script_urls(page_url: str, body_text: str, limit: int = 4) -> list[str]:
+    """Select up to *limit* same-origin script URLs, skipping vendor libs and prioritizing calendar/site scripts."""
+    base_host = (urllib.parse.urlsplit(page_url).hostname or "").lower()
+    priority: list[str] = []
+    regular: list[str] = []
+    seen: set[str] = set()
+
+    for src in re.findall(r"<script[^>]+src=['\"]([^'\"]+)['\"]", body_text, re.I):
+        abs_js = urllib.parse.urljoin(page_url, html.unescape(src.strip()))
+        parsed = urllib.parse.urlsplit(abs_js)
+        if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() != base_host:
+            continue
+        if abs_js.startswith("http://"):
+            abs_js = "https://" + abs_js[len("http://"):]
+        if abs_js in seen:
+            continue
+        low = abs_js.lower()
+        if any(tok in low for tok in _VENDOR_JS_SKIP_TOKENS):
+            continue
+        if ("wp-content/plugins/" in low or "/modules/" in low) and not any(
+            k in low for k in ("calendar", "fullcalendar", "event", "schedule", "timetable", "ical")
+        ):
+            continue
+        seen.add(abs_js)
+        if any(tok in low for tok in _PROMISING_JS_TOKENS):
+            priority.append(abs_js)
+        else:
+            regular.append(abs_js)
+
+    return (priority + regular)[:limit]
+
+
+def _find_calendar_pdf_links(
+    page_url: str,
+    body_text: str,
+    *,
+    on_calendar_subpage: bool = False,
+    limit: int = 2,
+) -> list[str]:
+    """Extract likely school-calendar PDF links from HTML while excluding unrelated notices/admissions."""
+    scored: list[tuple[int, str]] = []
+    seen: set[str] = set()
+
+    for m in re.finditer(r"<a[^>]+href\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>", body_text, re.I | re.S):
+        raw_href = html.unescape((m.group(1) or "").strip())
+        if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        abs_url = urllib.parse.urljoin(page_url, raw_href)
+        if abs_url.startswith("http://"):
+            abs_url = "https://" + abs_url[len("http://"):]
+        parsed = urllib.parse.urlsplit(abs_url)
+        if parsed.scheme != "https":
+            continue
+        if not parsed.path.lower().endswith(".pdf"):
+            continue
+
+        anchor_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(2))).strip()
+        decoded_path = urllib.parse.unquote(parsed.path)
+        combined = f"{decoded_path} {anchor_txt}".lower()
+
+        if any(bad in combined for bad in _CALENDAR_PDF_NOISE_TOKENS):
+            continue
+
+        has_cal_kw = any(k in combined for k in ("calendar", "校曆", "校历", "行事曆", "學年曆"))
+        if not has_cal_kw:
+            continue
+
+        clean_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+        if clean_url in seen:
+            continue
+        seen.add(clean_url)
+
+        score = 0
+        if has_cal_kw:
+            score += 4
+        if any(k in combined for k in ("student", "學生", "2026", "2027", "26-27", "25-26")):
+            score += 2
+        scored.append((score, clean_url))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [u for _, u in scored[:limit]]
+
+
 def make_school_key(identifier: str) -> str:
     raw = (identifier or "").strip().lower()
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
@@ -491,9 +668,17 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
     elif "://" not in url and re.match(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/.*)?$", url):
         url = "https://" + url
 
+    deadline = time.monotonic() + DISCOVER_TIME_BUDGET_SECONDS
+
+    def _remaining_timeout(cap: int, min_needed: float = 1.5) -> int | None:
+        rem = deadline - time.monotonic()
+        if rem < min_needed:
+            return None
+        return max(2, min(cap, int(rem)))
+
     try:
         validate_public_https_url(url, resolve_dns=True)
-        res = safe_fetch_text(url, max_bytes=MAX_ICS_BYTES)
+        res = safe_fetch_text(url, timeout=8, max_bytes=MAX_ICS_BYTES)
     except (SSRFBlockedError, FetchBlockedError) as first_err:
         err_msg = str(first_err)
         can_try_www = isinstance(first_err, FetchBlockedError) or ("無法解析網域" in err_msg)
@@ -502,7 +687,7 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
             raise
         try:
             validate_public_https_url(www_url, resolve_dns=True)
-            res = safe_fetch_text(www_url, max_bytes=MAX_ICS_BYTES)
+            res = safe_fetch_text(www_url, timeout=8, max_bytes=MAX_ICS_BYTES)
         except SSRFBlockedError as second_err:
             if "無法解析網域" in str(second_err):
                 orig_host = urllib.parse.urlsplit(url).hostname or url
@@ -542,44 +727,65 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
         }
 
     candidates = _extract_candidate_ics_urls(final_url, body)
+    calendar_pdfs = _find_calendar_pdf_links(final_url, body, on_calendar_subpage=False, limit=2)
+    found_calendar_subpages: list[str] = []
 
-    # Scan up to 5 same-origin external JS files (e.g. FullCalendar custom.js)
-    if len(candidates) < 2:
-        base_host = (urllib.parse.urlsplit(final_url).hostname or "").lower()
-        script_srcs = re.findall(r"<script[^>]+src=['\"]([^'\"]+)['\"]", body, re.I)
-        scanned = 0
-        for src in script_srcs:
-            if scanned >= 5:
+    def _scan_promising_scripts(page_u: str, page_html: str, limit: int) -> None:
+        for abs_js in _filter_promising_script_urls(page_u, page_html, limit=limit):
+            if len(candidates) >= 2:
                 break
-            abs_js = urllib.parse.urljoin(final_url, html.unescape(src.strip()))
-            js_host = (urllib.parse.urlsplit(abs_js).hostname or "").lower()
-            if js_host != base_host:
-                continue
-            scanned += 1
+            js_to = _remaining_timeout(4)
+            if js_to is None:
+                break
             try:
-                js_res = safe_fetch_text(abs_js, timeout=6)
+                js_res = safe_fetch_text(abs_js, timeout=js_to)
                 for c in _extract_candidate_ics_urls(abs_js, js_res.body):
                     if c not in candidates:
                         candidates.append(c)
             except Exception:
                 continue
 
+    # Scan up to 4 promising same-origin external JS files (skipping jQuery/Bootstrap/vendor bundles)
+    if len(candidates) < 2:
+        _scan_promising_scripts(final_url, body, limit=4)
+
     # If user pasted a school homepage, follow up to 2 same-origin "School Calendar / 校曆表" subpages
     if not candidates:
         for sub_url in _find_same_origin_calendar_subpages(final_url, body, limit=2):
+            sub_to = _remaining_timeout(5)
+            if sub_to is None:
+                break
             try:
-                sub_res = safe_fetch_text(sub_url, timeout=8)
+                sub_res = safe_fetch_text(sub_url, timeout=sub_to)
             except Exception:
                 continue
+            if sub_res.final_url not in found_calendar_subpages:
+                found_calendar_subpages.append(sub_res.final_url)
             for c in _extract_candidate_ics_urls(sub_res.final_url, sub_res.body):
                 if c not in candidates:
                     candidates.append(c)
+            for pdf_u in _find_calendar_pdf_links(sub_res.final_url, sub_res.body, on_calendar_subpage=True, limit=2):
+                if pdf_u not in calendar_pdfs:
+                    calendar_pdfs.append(pdf_u)
+            if not candidates:
+                _scan_promising_scripts(sub_res.final_url, sub_res.body, limit=2)
             if candidates:
                 final_url = sub_res.final_url
                 body = sub_res.body
                 break
 
     if not candidates:
+        if calendar_pdfs:
+            pdf_lines = "\n".join(f"• {u}" for u in calendar_pdfs[:2])
+            raise ValueError(
+                f"已找到貴校官網的 PDF 校曆（非 `.ics` 訂閱源）：\n{pdf_lines}\n"
+                "💡 建議下載該 PDF 後點下方 **「🏫 校曆庫 → 📋 校曆 Prompt」** 交給免費 AI 轉 JSON 建檔，或直接點 **「📆 離線循環」** 10 秒設定！"
+            )
+        if found_calendar_subpages:
+            raise ValueError(
+                f"已找到貴校校曆網頁（{found_calendar_subpages[0]}），但該頁採用網頁動態排版而非公開 `.ics` 訂閱源。\n"
+                "💡 建議直接點下方 **「📆 離線循環」**（10 秒免官網設定），或把校曆截圖交給 **「🏫 校曆庫 → 📋 校曆 Prompt」** 建檔！"
+            )
         raise ValueError(
             "在這個網頁沒有偵測到公開的 `.ics` 或 Google 日曆訂閱源（可能使用了內網登入、動態渲染或純 PDF 校曆）。"
         )
