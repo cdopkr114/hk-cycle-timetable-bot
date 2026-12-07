@@ -1399,13 +1399,19 @@ def sync_calendar(config: dict[str, Any], force: bool = False) -> dict[str, Any]
 def _resolve_lessons(config: dict[str, Any], cycle_day: int, compressed: bool) -> list[dict[str, Any]]:
     raw_items = (config.get("cycle_days") or {}).get(str(cycle_day)) or []
     bell = config.get("bell_schedule") or {}
-    period_map = (bell.get("compressed") if compressed else bell.get("regular")) or {}
-    times = period_map.get("periods") or {}
+    cmp_periods = ((bell.get("compressed") or {}).get("periods")) or {}
+    reg_periods = ((bell.get("regular") or {}).get("periods")) or {}
+    use_compressed_times = bool(compressed and cmp_periods)
+    times = cmp_periods if use_compressed_times else reg_periods
 
     resolved: list[dict[str, Any]] = []
     for item in raw_items:
         p = int(item["period"])
-        time_val = str(times.get(str(p), "")) if compressed else str(times.get(str(p), item.get("time", "")))
+        time_val = (
+            str(times.get(str(p), ""))
+            if use_compressed_times
+            else str(times.get(str(p), item.get("time", "")))
+        )
         resolved.append(
             {
                 "period": p,
@@ -1434,6 +1440,14 @@ def get_day_info(
     cal_data = cal if cal is not None else sync_calendar(config, force=False)
     event_ranges = cal_data.get("event_ranges") or []
 
+    cal_suspended = set((calibration or {}).get("suspended_dates") or [])
+    is_cal_suspended = iso in cal_suspended
+    is_cal_active = bool(
+        calibration
+        and calibration.get("anchor_date")
+        and d >= date.fromisoformat(str(calibration["anchor_date"]))
+    )
+
     calibration_applied = False
     if calendar_mode == "odd_even":
         cycle_day, events, tags = compute_odd_even_day(
@@ -1442,11 +1456,7 @@ def get_day_info(
             calibration=calibration,
             ics_events=event_ranges,
         )
-        calibration_applied = bool(
-            calibration
-            and calibration.get("anchor_date")
-            and d >= date.fromisoformat(calibration["anchor_date"])
-        )
+        calibration_applied = bool(is_cal_active or is_cal_suspended)
     elif calendar_mode == "offline":
         cycle_day, events, tags = compute_offline_cycle_day(
             d,
@@ -1454,26 +1464,30 @@ def get_day_info(
             calibration=calibration,
             ics_events=[],
         )
-        calibration_applied = bool(
-            calibration
-            and calibration.get("anchor_date")
-            and d >= date.fromisoformat(calibration["anchor_date"])
-        )
+        calibration_applied = bool(is_cal_active or is_cal_suspended)
     elif calendar_mode == "snapshot":
-        if calibration and calibration.get("anchor_date") and d >= date.fromisoformat(calibration["anchor_date"]):
-            cycle_day, events, tags = compute_offline_cycle_day(
-                d,
-                {
-                    "cycle_length": school_cfg.get("cycle_length") or len(config.get("cycle_days") or {}) or 6,
-                    "use_hk_holidays": not bool(event_ranges),
-                    "school_weekdays": [0, 1, 2, 3, 4],
-                    "holidays": offline_cfg.get("holidays") or [],
-                    "exams": offline_cfg.get("exams") or [],
-                    "compressed": offline_cfg.get("compressed") or [],
-                },
-                calibration=calibration,
-                ics_events=event_ranges,
-            )
+        if is_cal_suspended or is_cal_active:
+            if offline_cfg.get("anchor_week") or (calibration and calibration.get("anchor_week")):
+                cycle_day, events, tags = compute_odd_even_day(
+                    d,
+                    offline_cfg,
+                    calibration=calibration,
+                    ics_events=event_ranges,
+                )
+            else:
+                cycle_day, events, tags = compute_offline_cycle_day(
+                    d,
+                    {
+                        "cycle_length": school_cfg.get("cycle_length") or len(config.get("cycle_days") or {}) or 6,
+                        "use_hk_holidays": not bool(event_ranges),
+                        "school_weekdays": [0, 1, 2, 3, 4],
+                        "holidays": offline_cfg.get("holidays") or [],
+                        "exams": offline_cfg.get("exams") or [],
+                        "compressed": offline_cfg.get("compressed") or [],
+                    },
+                    calibration=calibration,
+                    ics_events=event_ranges,
+                )
             calibration_applied = True
         else:
             cycle_days = cal_data.get("cycle_days") or {}
@@ -1499,8 +1513,8 @@ def get_day_info(
                     calibration=None,
                     ics_events=event_ranges,
                 )
-    elif calibration and calibration.get("anchor_date") and d >= date.fromisoformat(calibration["anchor_date"]):
-        # Typhoon / Black Rain manual calibration overrides .ics cycle day from anchor_date onward
+    elif is_cal_suspended or is_cal_active:
+        # Typhoon / Black Rain manual calibration overrides .ics on suspended_dates and from anchor_date onward
         cycle_day, events, tags = compute_offline_cycle_day(
             d,
             {
@@ -1561,7 +1575,8 @@ def find_next_school_day(
 
     bell = config.get("bell_schedule") or {}
     reg_hm = tuple((bell.get("regular") or {}).get("dismissal_hm") or [15, 35])
-    cmp_hm = tuple((bell.get("compressed") or {}).get("dismissal_hm") or [12, 50])
+    cmp_cfg = bell.get("compressed") or {}
+    cmp_hm = tuple(cmp_cfg["dismissal_hm"]) if cmp_cfg.get("dismissal_hm") else reg_hm
     cutoff_hm = cmp_hm if today_info["is_compressed"] else reg_hm
 
     if today_info["cycle_day"] and (current.hour, current.minute) < cutoff_hm:

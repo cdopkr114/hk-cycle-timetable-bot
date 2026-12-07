@@ -548,7 +548,19 @@ class TimetableDB:
             self._conn.commit()
             return self.get_user(uid)
 
-    def list_due_dm_push_users(self, local_date_iso: str, current_hm: str) -> list[dict[str, Any]]:
+    def list_due_dm_push_users(
+        self,
+        local_date_iso: str,
+        current_hm: str,
+        *,
+        max_lag_minutes: int = 45,
+    ) -> list[dict[str, Any]]:
+        try:
+            cur_h, cur_m = (int(x) for x in current_hm.strip().split(":", 1))
+            cur_mins = cur_h * 60 + cur_m
+        except Exception:
+            return []
+
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -559,7 +571,20 @@ class TimetableDB:
                 """,
                 (local_date_iso, current_hm),
             ).fetchall()
-            return [self._row_to_user(r) for r in rows if r is not None]  # type: ignore[misc]
+            due: list[dict[str, Any]] = []
+            for r in rows:
+                if r is None:
+                    continue
+                try:
+                    ph, pm = (int(x) for x in str(r["dm_push_time"]).strip().split(":", 1))
+                    lag = cur_mins - (ph * 60 + pm)
+                except Exception:
+                    continue
+                if 0 <= lag <= max_lag_minutes:
+                    user_obj = self._row_to_user(r)
+                    if user_obj is not None:
+                        due.append(user_obj)
+            return due
 
     def mark_dm_pushed(self, discord_user_id: str | int, local_date_iso: str) -> None:
         uid = str(discord_user_id)
@@ -909,6 +934,27 @@ class TimetableDB:
                 "expires_at": row["expires_at"],
             }
 
+    def prune_expired_share_codes(self, now_dt: datetime | None = None) -> int:
+        """Delete expired share codes so unreferenced school caches can be garbage-collected."""
+        ref_now = now_dt or datetime.now(timezone.utc)
+        with self._lock:
+            rows = self._conn.execute("SELECT code, expires_at FROM share_codes").fetchall()
+            expired_codes: list[str] = []
+            for r in rows:
+                try:
+                    if datetime.fromisoformat(r["expires_at"]) < ref_now:
+                        expired_codes.append(r["code"])
+                except Exception:
+                    expired_codes.append(r["code"])
+            if not expired_codes:
+                return 0
+            self._conn.executemany(
+                "DELETE FROM share_codes WHERE code = ?",
+                [(c,) for c in expired_codes],
+            )
+            self._conn.commit()
+            return len(expired_codes)
+
     # ---------- Privacy deletion ----------
 
     def delete_user_data(
@@ -956,7 +1002,18 @@ class TimetableDB:
                     )
                     deleted_snapshots += cur.rowcount
 
-            # Clean up orphaned schools not referenced by any remaining user or share code
+            # Prune expired share codes first so they never pin orphaned school rows
+            now_utc = datetime.now(timezone.utc)
+            sc_rows = cur.execute("SELECT code, expires_at FROM share_codes").fetchall()
+            for sr in sc_rows:
+                try:
+                    is_exp = datetime.fromisoformat(sr["expires_at"]) < now_utc
+                except Exception:
+                    is_exp = True
+                if is_exp:
+                    cur.execute("DELETE FROM share_codes WHERE code = ?", (sr["code"],))
+
+            # Clean up orphaned schools not referenced by any remaining user or active share code
             cur.execute(
                 """
                 DELETE FROM schools

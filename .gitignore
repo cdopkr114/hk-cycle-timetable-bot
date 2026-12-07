@@ -8,6 +8,7 @@ __pycache__/
 *.db-wal
 *.sqlite3
 *.log
+*.log.*
 *.pdf
 .calendar_cache.json
 config.json

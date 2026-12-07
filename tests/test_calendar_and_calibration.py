@@ -564,6 +564,88 @@ class TestCalendarAndCalibration(unittest.TestCase):
             self.assertTrue(msg.startswith("已找到貴校校曆網頁"))
             self.assertIn("https://webcal-demo.edu.hk/school-calendar", msg)
 
+    def test_typhoon_suspended_dates_honored_on_ics_and_snapshot_schools(self) -> None:
+        cal_data = {
+            "cycle_days": {
+                "2026-09-01": 1,
+                "2026-09-02": 2,
+                "2026-09-03": 3,
+            },
+            "event_ranges": [],
+            "synced_at_local": "2026-09-02 07:00 HKT",
+            "live_ok": True,
+        }
+        calibration = {
+            "anchor_date": "2026-09-03",
+            "anchor_day": 2,
+            "cycle_length": 6,
+            "suspended_dates": ["2026-09-02"],
+        }
+        for mode in ("ics", "snapshot"):
+            cfg = {
+                "school": {"calendar_mode": mode, "cycle_length": 6},
+                "offline_config": {},
+                "calibration": calibration,
+                "cycle_days": {"1": [{"period": 1, "subject": "ENG"}], "2": [{"period": 1, "subject": "MATH"}]},
+                "bell_schedule": get_default_bell_schedule("hk_7p"),
+            }
+            d_before = get_day_info(cfg, "2026-09-01", cal=cal_data)
+            self.assertEqual(d_before["cycle_day"], 1)
+            self.assertFalse(d_before["calibration_applied"])
+
+            d_typhoon = get_day_info(cfg, "2026-09-02", cal=cal_data)
+            self.assertIsNone(d_typhoon["cycle_day"])
+            self.assertTrue(d_typhoon["is_holiday"])
+            self.assertTrue(d_typhoon["calibration_applied"])
+            self.assertTrue(any("颱風" in ev for ev in d_typhoon["events"]))
+
+            d_resume = get_day_info(cfg, "2026-09-03", cal=cal_data)
+            self.assertEqual(d_resume["cycle_day"], 2)
+            self.assertTrue(d_resume["calibration_applied"])
+
+    def test_compressed_day_without_compressed_bell_falls_back_to_regular_times_and_cutoff(self) -> None:
+        from schedule_engine import find_next_school_day
+        from timetable_parser import build_bell_schedule_from_periods
+        from ui_embeds import build_timetable_embed
+
+        # Bell schedule with regular periods only (compressed == {})
+        bell_reg_only = build_bell_schedule_from_periods(
+            {"1": "08:15-09:00", "6": "14:00-15:35"},
+            None,
+        )
+        cal_data = {
+            "cycle_days": {"2026-12-07": 1, "2026-12-08": 2},
+            "event_ranges": [
+                {"start": "2026-12-07", "end": "2026-12-07", "summary": "Compressed Timetable", "tags": ["compressed"]}
+            ],
+            "synced_at_local": "2026-12-07 08:00 HKT",
+            "live_ok": True,
+        }
+        cfg = {
+            "school": {"calendar_mode": "ics", "cycle_length": 6},
+            "cycle_days": {
+                "1": [
+                    {"period": 1, "subject": "ENG"},
+                    {"period": 6, "subject": "MATH"},
+                ],
+                "2": [{"period": 1, "subject": "CHIN"}],
+            },
+            "bell_schedule": bell_reg_only,
+        }
+        info = get_day_info(cfg, "2026-12-07", cal=cal_data)
+        self.assertTrue(info["is_compressed"])
+        self.assertEqual(info["lessons"][0]["time"], "08:15-09:00")
+        self.assertEqual(info["lessons"][1]["time"], "14:00-15:35")
+
+        # At 13:30 HKT (after 12:50 but before 15:35 regular dismissal), next_school stays on today!
+        hkt = timezone(timedelta(hours=8))
+        nxt = find_next_school_day(cfg, now_dt=datetime(2026, 12, 7, 13, 30, tzinfo=hkt), cal=cal_data)
+        self.assertEqual(nxt["delta_days"], 0)
+        self.assertEqual(nxt["info"]["date"], "2026-12-07")
+
+        emb = build_timetable_embed({"kind": "single", "heading_prefix": "📅 今天", "relative_label": "今天", "info": info}, cfg)
+        self.assertTrue(any("暫按常規鐘點" in f.name for f in emb.fields))
+
 
 if __name__ == "__main__":
     unittest.main()

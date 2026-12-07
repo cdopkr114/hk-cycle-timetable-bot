@@ -16,6 +16,17 @@ lock_perms() {
   [[ -f "$APP_DIR/data/timetable.db" ]] && chmod 600 "$APP_DIR/data/timetable.db" || true
 }
 
+rotate_logs() {
+  if [[ -f "$LOG_FILE" ]]; then
+    local sz
+    sz="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+    if [[ "$sz" -gt 2097152 ]]; then
+      cp -f "$LOG_FILE" "${LOG_FILE}.1"
+      : > "$LOG_FILE"
+    fi
+  fi
+}
+
 run_check() {
   lock_perms
   "$VENV_PY" - <<'PY'
@@ -52,6 +63,7 @@ case "$ACTION" in
     ;;
   start)
     run_check
+    rotate_logs
     [[ ! -f "$SERVICE_DEST" ]] && install_service
     systemctl --user enable --now "$SERVICE_NAME"
     echo "Started $SERVICE_NAME"
@@ -62,6 +74,7 @@ case "$ACTION" in
     ;;
   restart)
     run_check
+    rotate_logs
     systemctl --user daemon-reload
     systemctl --user restart "$SERVICE_NAME"
     echo "Restarted $SERVICE_NAME"

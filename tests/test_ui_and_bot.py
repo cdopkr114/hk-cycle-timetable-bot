@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import discord
 
-from bot import PersistentTimetableView, TimetableBotClient, _check_card_owner
+from bot import PersistentTimetableView, TimetableBotClient, _check_card_owner, rotate_log_file_if_needed
 from db import CooldownManager, TimetableDB
 from hk_holidays import BELL_PRESETS, get_default_bell_schedule
 from ui_embeds import build_timetable_embed
@@ -16,10 +16,14 @@ from ui_setup import (
     CalendarMenuView,
     CalibrationModal,
     CalibrationView,
+    ConfirmDeleteView,
     CustomBellModal,
+    DmPushSettingsView,
     ElectivePickerView,
+    MoreMenuView,
     OfflineCalendarModal,
     SetupDashboardView,
+    ShareCodeRedeemModal,
     UploadTimetablePdfModal,
     WebsiteIcsModal,
     apply_demo_profile,
@@ -604,6 +608,165 @@ class TestUIAndBot(unittest.TestCase):
             self.assertEqual(len(inter_json.edit_calls), 1)
             self.assertIn("JSON 課表匯入成功", inter_json.edit_calls[0]["content"])
             self.assertIsInstance(inter_json.edit_calls[0]["view"], SetupDashboardView)
+
+        asyncio.run(_run())
+
+    def test_calibration_clear_on_school_switch_custom_bell_share_and_owner_guards(self) -> None:
+        import warnings
+
+        class _SimpleResp:
+            def __init__(self) -> None:
+                self.msgs: list[str] = []
+                self.edits: list[dict] = []
+                self.deferred = False
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.msgs.append(content)
+
+            async def edit_message(self, content: str = "", **kwargs) -> None:
+                self.edits.append({"content": content, **kwargs})
+
+            async def defer(self, **kwargs) -> None:
+                self.deferred = True
+
+        class _SimpleInter:
+            def __init__(self, uid: str, *, guild: object | None = None, values: list[str] | None = None) -> None:
+                self.user = types.SimpleNamespace(id=uid)
+                self.guild = guild
+                self.response = _SimpleResp()
+                self.data = {"values": values or []}
+
+            async def edit_original_response(self, **kwargs) -> None:
+                self.response.edits.append(kwargs)
+
+        async def _run() -> None:
+            # 1. Demo -> calibrate -> WebsiteIcsModal clears stale calibration
+            apply_demo_profile(self.db, "u_sw")
+            self.db.update_user_calibration("u_sw", {"anchor_date": "2026-09-03", "anchor_day": 4, "cycle_length": 6})
+            self.assertIsNotNone(self.db.get_user("u_sw")["calibration"])
+
+            fake_ics = {
+                "school_key": "fresh-ics-school",
+                "name_hint": "Fresh ICS School",
+                "calendar_page_url": "https://fresh.edu.hk/cal",
+                "cycle_ics_url": "https://fresh.edu.hk/c.ics",
+                "events_ics_url": "",
+                "cycle_length": 6,
+                "cycle_days": {"2026-09-03": 1},
+                "event_ranges": [],
+                "cycle_days_count": 1,
+                "events_count": 0,
+            }
+            m_ics = WebsiteIcsModal(self.db, CooldownManager(), "u_sw")
+            m_ics.url_input._value = "fresh.edu.hk"
+            m_ics.school_name_input._value = ""
+            inter_sw = _SimpleInter("u_sw", guild=object())
+            with patch("ui_setup.discover_school_ics", return_value=fake_ics):
+                await m_ics.on_submit(inter_sw)
+            self.assertIsNone(self.db.get_user("u_sw")["calibration"])
+
+            # 2. CustomBellModal sets bell_from_source=True so ShareCode overwrites recipient's Demo bell
+            self.db.upsert_user(
+                "u_leader",
+                school_key="fresh-ics-school",
+                class_name="4A",
+                cycle_days={"1": [{"period": 1, "subject": "ENG"}]},
+                raw_class_template={
+                    "class_name": "4A",
+                    "cycle_length": 6,
+                    "bell_from_source": False,
+                    "grid": {"1": [{"period": 1, "subject": "ENG"}]},
+                },
+            )
+            bell_m = CustomBellModal(self.db, CooldownManager(), "u_leader")
+            bell_m.regular_input._value = "08:05-08:50"
+            bell_m.compressed_input._value = ""
+            await bell_m.on_submit(_SimpleInter("u_leader"))
+
+            more_v = MoreMenuView(self.db, CooldownManager(), "u_leader")
+            inter_mk = _SimpleInter("u_leader")
+            await more_v._on_create_share(inter_mk)
+            share_code = inter_mk.response.msgs[0]
+
+            apply_demo_profile(self.db, "u_mate")
+            self.db.update_user_calibration("u_mate", {"anchor_date": "2026-09-03", "anchor_day": 5, "cycle_length": 6})
+            redeem_m = ShareCodeRedeemModal(self.db, CooldownManager(), "u_mate")
+            redeem_m.code_input._value = share_code
+            await redeem_m.on_submit(_SimpleInter("u_mate"))
+            mate = self.db.get_user("u_mate")
+            self.assertIsNone(mate["calibration"])
+            self.assertEqual(mate["bell_schedule"]["regular"]["periods"]["1"], "08:05-08:50")
+
+            # 3. CalibrationModal on odd_even maps '2' -> Week B and emits zero DeprecationWarnings
+            self.db.upsert_school(
+                school_key="oe-sch",
+                name="OddEven College",
+                short_name="OEC",
+                calendar_mode="odd_even",
+                cycle_length=10,
+            )
+            self.db.upsert_user("u_oe", school_key="oe-sch", class_name="4A")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                cal_oe = CalibrationModal(self.db, "u_oe")
+            self.assertEqual([w for w in caught if issubclass(w.category, DeprecationWarning)], [])
+            cal_oe.actual_day._value = "2"
+            cal_oe.anchor_date._value = "2026-09-07"
+            cal_oe.suspended_dates._value = ""
+            await cal_oe.on_submit(_SimpleInter("u_oe"))
+            self.assertEqual(self.db.get_user("u_oe")["calibration"]["anchor_week"], "B")
+
+            # 4. Owner checks on _ElectiveGroupSelect, ConfirmDeleteView.cancel_btn, and _check_card_owner
+            tpl_e = {
+                "class_name": "4A",
+                "elective_groups": {"E1": [{"subject": "CHEM"}, {"subject": "PHY"}]},
+                "grid": {"1": [{"period": 1, "subject": "E1"}]},
+            }
+            ep_view = ElectivePickerView(self.db, "u_owner", tpl_e, self.cooldowns)
+            sel_item = [c for c in ep_view.children if isinstance(c, discord.ui.Select)][0]
+            sel_item._selected_values = ["PHY"]
+            intruder = _SimpleInter("u_intruder")
+            await sel_item.callback(intruder)
+            self.assertEqual(ep_view.selected["E1"], "CHEM")
+            self.assertTrue(any("本人" in m for m in intruder.response.msgs))
+
+            del_view = ConfirmDeleteView(self.db, self.cooldowns, "u_owner")
+            intruder_del = _SimpleInter("u_intruder")
+            await del_view.cancel_btn.callback(intruder_del)
+            self.assertEqual(del_view.user_id, "u_owner")
+            self.assertEqual(intruder_del.response.edits, [])
+            self.assertTrue(any("本人" in m for m in intruder_del.response.msgs))
+
+            # Unattributed legacy card in a guild rejects non-owners; 1-on-1 DM allows
+            unattr_guild = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=123),
+                guild=object(),
+                message=types.SimpleNamespace(interaction_metadata=None),
+            )
+            unattr_dm = types.SimpleNamespace(
+                user=types.SimpleNamespace(id=123),
+                guild=None,
+                channel=types.SimpleNamespace(type=discord.ChannelType.private),
+                message=types.SimpleNamespace(interaction_metadata=None),
+            )
+            self.assertFalse(_check_card_owner(unattr_guild, None))
+            self.assertTrue(_check_card_owner(unattr_dm, None))
+
+            # 5. Late-night DM push enable marks today pushed so it won't fire 30s later tonight
+            self.db.upsert_user("u_late_dm", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+            dm_v = DmPushSettingsView(self.db, self.cooldowns, "u_late_dm")
+            hkt = timezone(timedelta(hours=8))
+            with patch("ui_setup.get_local_now", return_value=datetime(2026, 12, 7, 21, 15, tzinfo=hkt)):
+                await dm_v._on_toggle(_SimpleInter("u_late_dm"))
+            self.assertEqual(self.db.get_user("u_late_dm")["dm_last_pushed_date"], "2026-12-07")
+            self.assertEqual(self.db.list_due_dm_push_users("2026-12-07", "21:16"), [])
+
+            # 6. Log rotation copies to .1 and truncates in-place
+            fake_log = Path(self.tmpdir.name) / "bot.log"
+            fake_log.write_bytes(b"X" * 2048)
+            self.assertTrue(rotate_log_file_if_needed(fake_log, max_bytes=1024))
+            self.assertEqual(fake_log.stat().st_size, 0)
+            self.assertEqual((Path(self.tmpdir.name) / "bot.log.1").stat().st_size, 2048)
 
         asyncio.run(_run())
 

@@ -660,7 +660,7 @@ def parse_timetable_tables(
             "warnings": warnings,
             "error": (
                 "未能從 PDF 表格辨識出標準的 `Day 1–N` 課表欄（可能是掃描圖片 PDF、eClass 特殊排版或自製格式）。\n"
-                "💡 建議點下方 **「🤖 AI 匯入」**（免費 AI 轉 JSON）：複製 Prompt 丟給任意免費 AI，10 秒轉成 JSON 貼回就能 100% 匯入！"
+                "💡 建議改點 **「📋 AI Prompt」**（免費 AI 轉 JSON）：複製提示詞丟給任意免費 AI，10 秒轉成 JSON 後點 **「📥 貼課表 JSON」** 就能 100% 匯入！"
             ),
             "template": {},
         }
@@ -750,7 +750,7 @@ def parse_timetable_tables(
             "warnings": warnings,
             "error": (
                 f"PDF 只辨識到 {len(grid)} 個循環日、共 {total_lessons} 節課，資料不完整（可能是純掃描圖片或合併儲存格過於複雜）。\n"
-                "💡 建議直接使用 **「🤖 AI 匯入」**（免費 AI 轉 JSON）通道，零成本保證 100% 準確！"
+                "💡 建議改用 **「📋 AI Prompt」** ＋ **「📥 貼課表 JSON」**（免費 AI 轉 JSON）通道，零成本保證 100% 準確！"
             ),
             "template": {},
         }
@@ -862,7 +862,7 @@ def parse_timetable_pdf(
             "warnings": [],
             "error": (
                 "這份 PDF 看起來是掃描圖片（沒有可讀取的文字或表格）。\n"
-                "💡 請改點下方 **「🤖 AI 匯入」**（免費 AI 轉 JSON）：把這份檔案直接丟給免費 AI 轉成 JSON 再貼回來就行！"
+                "💡 請改點 **「📋 AI Prompt」**（免費 AI 轉 JSON）：複製提示詞並把這份檔案丟給任意免費 AI 轉成 JSON，再點 **「📥 貼課表 JSON」** 貼回就行！"
             ),
             "template": {},
         }

@@ -125,6 +125,7 @@ def apply_demo_profile(db: TimetableDB, user_id: str) -> dict[str, Any]:
         cycle_days=resolved["cycle_days"],
         raw_class_template=demo,
         day_tips=resolved["day_tips"],
+        clear_calibration=True,
     )
 
 
@@ -141,7 +142,9 @@ def apply_template_to_user(
     returns (user_record, needs_elective_picker=True).
     """
     existing = db.get_user(user_id)
-    target_school = school_key if school_key is not None else (existing or {}).get("school_key")
+    existing_school = (existing or {}).get("school_key")
+    target_school = school_key if school_key is not None else existing_school
+    school_changed = bool(school_key and school_key != existing_school)
     elective_groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
 
     if elective_groups:
@@ -158,9 +161,9 @@ def apply_template_to_user(
 
     existing_bell = (existing or {}).get("bell_schedule") or {}
     new_bell = resolved["bell_schedule"]
-    if template.get("bell_from_source") or not existing_bell:
+    if template.get("bell_from_source") or not existing_bell or school_changed:
         keep_bell = dict(new_bell)
-        if not ((keep_bell.get("compressed") or {}).get("periods")) and (
+        if not school_changed and not ((keep_bell.get("compressed") or {}).get("periods")) and (
             (existing_bell.get("compressed") or {}).get("periods")
         ):
             keep_bell["compressed"] = existing_bell["compressed"]
@@ -178,6 +181,7 @@ def apply_template_to_user(
         cycle_days=resolved["cycle_days"],
         raw_class_template=template,
         day_tips=resolved["day_tips"],
+        clear_calibration=school_changed,
     )
     return user_rec, needs_picker
 
@@ -215,6 +219,9 @@ class _ElectiveGroupSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if str(interaction.user.id) != self.parent_view.user_id:
+            await interaction.response.send_message("只有本人可以選擇個人選修哦。", ephemeral=True)
+            return
         self.parent_view.selected[self.group_name] = self.values[0]
         await interaction.response.defer()
 
@@ -229,7 +236,7 @@ class ElectivePickerView(discord.ui.View):
     ) -> None:
         super().__init__(timeout=1800)
         self.db = db
-        self.user_id = user_id
+        self.user_id = str(user_id)
         self.template = template
         self.cooldowns = cooldowns or CooldownManager()
         self.selected: dict[str, str] = {}
@@ -239,6 +246,12 @@ class ElectivePickerView(discord.ui.View):
             if entries:
                 self.selected[g_name] = entries[0]["option_id"]
                 self.add_item(_ElectiveGroupSelect(g_name, opts, self))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作選修設定哦。", ephemeral=True)
+            return False
+        return True
 
     @discord.ui.button(label="✅ 確認選修並生成個人課表", style=discord.ButtonStyle.success, row=4)
     async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -388,7 +401,7 @@ class WebsiteIcsModal(discord.ui.Modal, title="🌐 自動探測學校官網校�
             synced_at_local=get_local_now().strftime("%Y-%m-%d %H:%M HKT"),
             last_error="",
         )
-        self.db.upsert_user(self.user_id, school_key=school["school_key"])
+        self.db.upsert_user(self.user_id, school_key=school["school_key"], clear_calibration=True)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await _finish_deferred_response(
             interaction,
@@ -1099,25 +1112,6 @@ class UploadCalendarFileModal(discord.ui.Modal, title="📄 上傳校曆 PDF 或
 
 
 class CalibrationModal(discord.ui.Modal, title="🌀 颱風 / 黑雨後手動校準 Day"):
-    actual_day = discord.ui.TextInput(
-        label="指定日期實際上是 Day 幾？（填數字）",
-        placeholder="例如：3",
-        required=True,
-        max_length=8,
-    )
-    anchor_date = discord.ui.TextInput(
-        label="校準生效日期（預設今天，格式 YYYY-MM-DD）",
-        placeholder="YYYY-MM-DD（留空或預設今天）",
-        required=True,
-        max_length=10,
-    )
-    suspended_dates = discord.ui.TextInput(
-        label="停課／八號風球日期（選填，支援 2026-09-02..2026-09-03）",
-        placeholder="例如：2026-09-02 或 2026-09-02..2026-09-03",
-        required=False,
-        max_length=120,
-    )
-
     def __init__(
         self,
         db: TimetableDB,
@@ -1131,16 +1125,45 @@ class CalibrationModal(discord.ui.Modal, title="🌀 颱風 / 黑雨後手動校
         self.user_id = str(user_id)
         self.cooldowns = cooldowns or CooldownManager()
         self.from_setup = from_setup
-        self.anchor_date.default = get_local_now().date().isoformat()
         user = db.get_user(self.user_id)
         school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
         cal_mode = (school or {}).get("calendar_mode", "offline")
         if cal_mode == "odd_even":
-            self.actual_day.label = "指定日期實際上是哪一週？（Week A / Week B）"
-            self.actual_day.placeholder = "例如：Week A 或 Week B"
+            actual_label = "指定日期實際上是哪一週？（Week A / Week B）"
+            actual_placeholder = "例如：Week A 或 Week B（單周 / 雙周）"
         else:
-            self.actual_day.label = "指定日期實際上是 Day 幾？（填數字）"
-            self.actual_day.placeholder = "例如：3"
+            actual_label = "指定日期實際上是 Day 幾？（填數字）"
+            actual_placeholder = "例如：3"
+
+        self.actual_day = discord.ui.TextInput(
+            placeholder=actual_placeholder,
+            required=True,
+            max_length=12,
+        )
+        self.anchor_date = discord.ui.TextInput(
+            default=get_local_now().date().isoformat(),
+            placeholder="YYYY-MM-DD（預設今天）",
+            required=True,
+            max_length=10,
+        )
+        self.suspended_dates = discord.ui.TextInput(
+            placeholder="例如：2026-09-02 或 2026-09-02..2026-09-03",
+            required=False,
+            max_length=120,
+        )
+        self.add_item(discord.ui.Label(text=actual_label, component=self.actual_day))
+        self.add_item(
+            discord.ui.Label(
+                text="校準生效日期（預設今天，格式 YYYY-MM-DD）",
+                component=self.anchor_date,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="停課／八號風球日期（選填，支援 2026-09-02..2026-09-03）",
+                component=self.suspended_dates,
+            )
+        )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)
@@ -1162,13 +1185,14 @@ class CalibrationModal(discord.ui.Modal, title="🌀 颱風 / 黑雨後手動校
             anchor_week = ""
             if cal_mode == "odd_even":
                 try:
-                    d_val = int(raw_val)
-                    if not (1 <= d_val <= 10):
-                        raise ValueError("單雙周請填 Week A / Week B，或數字 1–10。")
-                    anchor_week = "A" if d_val <= 5 else "B"
-                except ValueError:
                     anchor_week = normalize_week_parity(raw_val)
                     d_val = 1 if anchor_week == "A" else 6
+                except ValueError:
+                    if raw_val.isdigit() and 3 <= int(raw_val) <= 10:
+                        d_val = int(raw_val)
+                        anchor_week = "A" if d_val <= 5 else "B"
+                    else:
+                        raise
             else:
                 d_val = int(raw_val)
                 if not (1 <= d_val <= cycle_len):
@@ -1279,6 +1303,7 @@ class CustomBellModal(discord.ui.Modal, title="⏱️ 編輯貴校常規與壓�
         raw_tpl = dict((user or {}).get("raw_class_template") or {})
         if raw_tpl:
             raw_tpl["bell_schedule"] = bell
+            raw_tpl["bell_from_source"] = True
             self.db.upsert_user(self.user_id, bell_schedule=bell, raw_class_template=raw_tpl)
         else:
             self.db.upsert_user(self.user_id, bell_schedule=bell)
@@ -1384,7 +1409,13 @@ class ConfirmDeleteView(discord.ui.View):
         super().__init__(timeout=120)
         self.db = db
         self.cooldowns = cooldowns
-        self.user_id = user_id
+        self.user_id = str(user_id)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以操作自己的資料設定哦。", ephemeral=True)
+            return False
+        return True
 
     @discord.ui.button(label="⚠️ 確認徹底刪除我的全部資料", style=discord.ButtonStyle.danger)
     async def confirm_delete_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -1406,6 +1437,9 @@ class ConfirmDeleteView(discord.ui.View):
 
     @discord.ui.button(label="取消", style=discord.ButtonStyle.secondary)
     async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("只有本人可以取消此操作哦。", ephemeral=True)
+            return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
             content="已取消刪除操作，你的資料完好無損。",
@@ -1712,9 +1746,16 @@ class DmPushSettingsView(discord.ui.View):
             return
         next_state = not bool(user.get("dm_push_enabled"))
         updated = self.db.update_user_dm_push(self.user_id, enabled=next_state)
+        assert updated is not None
+        extra_note = ""
+        if next_state:
+            now_local = get_local_now()
+            if now_local.strftime("%H:%M") > updated["dm_push_time"]:
+                self.db.mark_dm_pushed(self.user_id, now_local.date().isoformat())
+                extra_note = f"\n💡 今晚 `{updated['dm_push_time']}` 時段已過，將自明晚起自動推送；如需立即預覽可點「🧪 立即試發一次私訊」。"
         state_txt = f"已開啟（每晚 `{updated['dm_push_time']}` HKT）" if next_state else "已關閉"
         await interaction.response.edit_message(
-            content=f"🔔 **每晚私訊自動推播明天課表：{state_txt}**",
+            content=f"🔔 **每晚私訊自動推播明天課表：{state_txt}**{extra_note}",
             embed=None,
             view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
         )
@@ -1729,8 +1770,14 @@ class DmPushSettingsView(discord.ui.View):
         if updated is None:
             await interaction.response.send_message("請先匯入課表（或點示例體驗）後再設定時間哦！", ephemeral=True)
             return
+        now_local = get_local_now()
+        if now_local.strftime("%H:%M") > chosen:
+            self.db.mark_dm_pushed(self.user_id, now_local.date().isoformat())
+            note = f"（今晚 `{chosen}` 時段已過，將自明晚起自動推送；如需立即查看可點「🧪 立即試發一次私訊」）"
+        else:
+            note = "（建議先點「🧪 立即試發一次私訊」確認 Discord 隱私允許收信）"
         await interaction.response.edit_message(
-            content=f"⏰ **已設定每晚 `{chosen}` HKT 自動私訊推送次日課表！**（建議先點「🧪 立即試發一次私訊」確認 Discord 隱私允許收信）",
+            content=f"⏰ **已設定每晚 `{chosen}` HKT 自動私訊推送次日課表！**{note}",
             embed=None,
             view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
         )
@@ -2093,15 +2140,21 @@ class MoreMenuView(_OwnerScopedSubMenu):
             await interaction.response.send_message("⚠️ 請先匯入班別課表後再產生分享碼哦！", ephemeral=True)
             return
         school_key = user.get("school_key") or ""
-        tpl = user.get("raw_class_template") or {
-            "class_name": user.get("class_name", ""),
-            "homeroom": user.get("homeroom", ""),
-            "bell_schedule": user.get("bell_schedule") or get_default_bell_schedule("hk_7p"),
-            "subjects": user.get("subjects") or {},
-            "elective_groups": {},
-            "grid": user.get("cycle_days") or {},
-            "day_tips": user.get("day_tips") or {},
-        }
+        if user.get("raw_class_template"):
+            tpl = dict(user["raw_class_template"])
+            if user.get("bell_schedule"):
+                tpl["bell_schedule"] = user["bell_schedule"]
+        else:
+            tpl = {
+                "class_name": user.get("class_name", ""),
+                "homeroom": user.get("homeroom", ""),
+                "bell_schedule": user.get("bell_schedule") or get_default_bell_schedule("hk_7p"),
+                "bell_from_source": bool(user.get("bell_schedule")),
+                "subjects": user.get("subjects") or {},
+                "elective_groups": {},
+                "grid": user.get("cycle_days") or {},
+                "day_tips": user.get("day_tips") or {},
+            }
         code = self.db.create_share_code(self.user_id, school_key, {"template": tpl})
         embed = discord.Embed(
             title=f"🔗 同班 10 秒分享碼已產生：{code}",

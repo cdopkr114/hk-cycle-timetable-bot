@@ -12,9 +12,11 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
+import shutil
 import sys
 import time
 import traceback
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,28 @@ TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
 ]
 
 
+LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MB cap (rotates in-place safely for systemd O_APPEND)
+
+
+def rotate_log_file_if_needed(
+    log_path: Path | str | None = None,
+    *,
+    max_bytes: int = LOG_MAX_BYTES,
+) -> bool:
+    """Copy oversized bot.log to bot.log.1 and truncate in-place so systemd append FD stays valid."""
+    target = Path(log_path) if log_path is not None else (Path(__file__).resolve().parent / "bot.log")
+    try:
+        if not target.exists() or target.stat().st_size <= max_bytes:
+            return False
+        backup = target.with_name(f"{target.name}.1")
+        shutil.copyfile(target, backup)
+        with open(target, "r+b") as fh:
+            fh.truncate(0)
+        return True
+    except OSError:
+        return False
+
+
 def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str | None = None) -> bool:
     """
     Verify card ownership even after bot restarts (persistent views):
@@ -58,7 +82,11 @@ def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str |
         return str(orig_user.id) == str(interaction.user.id)
     if fallback_owner_id:
         return str(interaction.user.id) == str(fallback_owner_id)
-    return True
+    if getattr(interaction, "guild", None) is None:
+        ch_type = getattr(getattr(interaction, "channel", None), "type", None)
+        if ch_type in (None, discord.ChannelType.private):
+            return True
+    return False
 
 
 class PersistentTimetableSelect(discord.ui.Select):
@@ -454,9 +482,11 @@ class TimetableBotClient(discord.Client):
                         break
                     await asyncio.to_thread(sync_school_calendar, self.db, sch["school_key"], force=False)
                     await asyncio.sleep(2)
-                # Daily online SQLite backup (keeps last 7 snapshots under data/backups/)
+                # Daily maintenance: prune expired share codes, rotate bot.log, and take SQLite WAL backup
                 now_ts = time.time()
                 if now_ts - self._last_backup_ts >= 24 * 3600:
+                    await asyncio.to_thread(self.db.prune_expired_share_codes)
+                    await asyncio.to_thread(rotate_log_file_if_needed)
                     await asyncio.to_thread(self.db.backup_to)
                     self._last_backup_ts = now_ts
             except Exception as err:
@@ -551,6 +581,7 @@ class TimetableBotClient(discord.Client):
 
 def main() -> None:
     load_dotenv(Path(__file__).resolve().parent / ".env")
+    rotate_log_file_if_needed()
     token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
     if not token or token == "your_discord_bot_token_here":
         raise SystemExit("請先於 .env 填寫 DISCORD_BOT_TOKEN！（建議以 chmod 600 .env 保護金鑰）")

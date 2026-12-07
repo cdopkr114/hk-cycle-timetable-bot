@@ -118,6 +118,34 @@ class TestDBAndShare(unittest.TestCase):
         finally:
             restored.close()
 
+    def test_dm_push_lag_window_and_expired_share_code_pruning(self) -> None:
+        self.db.upsert_user("6001", class_name="4A")
+        self.db.update_user_dm_push("6001", enabled=True, push_time="21:00")
+
+        # Within 45-minute grace window -> due
+        due_ok = self.db.list_due_dm_push_users("2026-12-07", "21:30")
+        self.assertEqual([u["discord_user_id"] for u in due_ok], ["6001"])
+
+        # Hours later (e.g. 23:45 late-night reboot) -> outside grace window, NOT due
+        due_late = self.db.list_due_dm_push_users("2026-12-07", "23:45")
+        self.assertEqual(due_late, [])
+
+        # Expired share codes from another user do not block orphan school cleanup
+        self.db.upsert_school(school_key="exp-school", name="Expired School", short_name="ES")
+        self.db.upsert_user("6002", school_key="exp-school", class_name="4B")
+        self.db.create_share_code("9999", "exp-school", {"template": {}}, ttl_days=-2)
+        active_code = self.db.create_share_code("6001", "", {"template": {}}, ttl_days=30)
+
+        stats = self.db.delete_user_data("6002", delete_created_share_codes=True)
+        self.assertEqual(stats["cleaned_orphan_schools"], 1)
+        self.assertIsNone(self.db.get_school("exp-school"))
+        self.assertIsNotNone(self.db.redeem_share_code(active_code))
+
+        # Direct prune_expired_share_codes helper
+        self.db.create_share_code("6001", "", {"template": {}}, ttl_days=-1)
+        self.assertEqual(self.db.prune_expired_share_codes(), 1)
+        self.assertEqual(self.db.prune_expired_share_codes(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

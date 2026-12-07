@@ -244,7 +244,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         if cmp_note:
             desc_parts.append(f"⏱️ *{_clamp(cmp_note, 300)}*")
         else:
-            desc_parts.append("⏱️ *今日為壓縮時間表（可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*")
+            desc_parts.append("⏱️ *今日為壓縮時間表（下方暫按常規鐘點顯示；可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*")
 
     intervening = payload.get("intervening_events") or []
     if intervening:
@@ -274,10 +274,13 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             split_p = int(reg.get("afternoon_start_period") or 6)
             morning = [_format_lesson_row(x, cfg) for x in lessons if x["period"] < split_p]
             afternoon = [_format_lesson_row(x, cfg) for x in lessons if x["period"] >= split_p]
+            fallback_suffix = "（暫按常規鐘點）" if info["is_compressed"] else ""
             if morning:
-                _add_clamped_field(embed, name=reg.get("morning_label", "☀️ 上午課表"), value="\n".join(morning), inline=False)
+                m_lbl = f"{reg.get('morning_label', '☀️ 上午課表')}{fallback_suffix}"
+                _add_clamped_field(embed, name=m_lbl, value="\n".join(morning), inline=False)
             if afternoon:
-                _add_clamped_field(embed, name=reg.get("afternoon_label", "🌤️ 下午課表"), value="\n".join(afternoon), inline=False)
+                a_lbl = f"{reg.get('afternoon_label', '🌤️ 下午課表')}{fallback_suffix}"
+                _add_clamped_field(embed, name=a_lbl, value="\n".join(afternoon), inline=False)
         if info.get("tip"):
             _add_clamped_field(embed, name="💡 課表小提醒", value=str(info["tip"]), inline=False)
     else:
@@ -292,7 +295,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         elif info["is_weekend"]:
             rest_msg = "🟢 今天是週末，好好休息！"
         elif info["cycle_day"] and not (cfg.get("cycle_days")):
-            rest_msg = "📄 尚未匯入個人課表，請輸入 `/setup` 上傳課表 PDF 或點「🤖 AI 匯入」！"
+            rest_msg = "📄 尚未匯入個人課表，請輸入 `/setup` 點「📄 上傳 PDF」或「📋 AI Prompt」匯入！"
         else:
             cal_mode = (cfg.get("school") or {}).get("calendar_mode", "offline")
             if cal_mode == "ics":
