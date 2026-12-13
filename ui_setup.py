@@ -24,12 +24,6 @@ import discord
 
 _LOGGER = logging.getLogger(__name__)
 
-from ai_calendar_client import (
-    MAX_CALENDAR_UPLOAD_BYTES,
-    get_configured_ai_providers,
-    is_builtin_ai_enabled,
-    parse_calendar_file_with_capped_ai,
-)
 from calendar_parser import (
     CALENDAR_AI_CONVERSION_PROMPT,
     validate_calendar_json_with_weekday_crosscheck,
@@ -629,24 +623,13 @@ def build_snapshot_preview_text(
     *,
     warnings: list[str] | None = None,
     checked_weekdays: int = 0,
-    ai_used: bool = False,
-    ai_provider: str = "",
 ) -> str:
     """Format the 5-second human confirmation preview card before publishing an immutable snapshot."""
     s = draft.get("summary") or {}
     mode_txt = "單雙周 (Week A/B)" if draft.get("calendar_mode") == "odd_even" else f"循環周 Day 1–{draft.get('cycle_length', 6)}"
     src_url = draft.get("source_url") or "未填（僅結構化日曆資料）"
-    if ai_used:
-        if ai_provider == "gemini":
-            source_tag = "Gemini AI 解析"
-        elif ai_provider == "deepseek":
-            source_tag = "DeepSeek AI 備援解析"
-        else:
-            source_tag = "內建 AI 解析"
-    else:
-        source_tag = "JSON 驗證"
     lines = [
-        f"🔍 **請花 5 秒核對校曆摘要（{source_tag} · 未核對前不會存入資料庫）：**",
+        "🔍 **請花 5 秒核對校曆摘要（JSON 驗證 · 未核對前不會存入資料庫）：**",
         f"- 🏫 學校：**{draft['school_name']}**（學年 `{draft['academic_year']}` · {mode_txt}）",
         f"- 🌐 來源：`{src_url[:140]}`",
         f"- 📅 已解析：循環日 `{s.get('cycle_days', 0)}` 天 · 假期 `{s.get('holidays', 0)}` 段 · 考試 `{s.get('exams', 0)}` 段 · 壓縮 `{s.get('compressed', 0)}` 段 · 活動 `{s.get('events', 0)}` 條",
@@ -746,7 +729,6 @@ class PasteCalendarJsonModal(discord.ui.Modal, title="📥 貼上校曆 AI JSON�
             draft,
             warnings=res["warnings"],
             checked_weekdays=res["checked_weekdays"],
-            ai_used=False,
         )
         await interaction.response.edit_message(
             content=preview,
@@ -982,125 +964,6 @@ class UploadTimetablePdfModal(discord.ui.Modal, title="📄 上傳班別課表 P
             f"⚠️ **讀取課表檔案時發生未預期錯誤**：`{type(error).__name__}: {error}`\n"
             "請稍後再試，或改點「📋 AI Prompt」／「📥 貼課表 JSON」匯入。"
         )
-        is_ephemeral = getattr(interaction, "guild", None) is not None
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=is_ephemeral)
-            else:
-                await interaction.response.send_message(msg, ephemeral=is_ephemeral)
-        except discord.HTTPException:
-            pass
-
-
-class UploadCalendarFileModal(discord.ui.Modal, title="📄 上傳校曆 PDF 或截圖（限額內建 AI）"):
-    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
-        super().__init__()
-        self.db = db
-        self.cooldowns = cooldowns
-        self.user_id = str(user_id)
-        self.cal_upload = discord.ui.FileUpload(min_values=1, max_values=1, required=True)
-        self.add_item(
-            discord.ui.Label(
-                text="選擇全學年校曆 PDF 或清晰截圖",
-                description="上限 2 MB；精確去重＋日期星期交叉校驗，解析後由你核對確認",
-                component=self.cal_upload,
-            )
-        )
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        files = self.cal_upload.values
-        if not files:
-            await interaction.response.send_message("⚠️ 請先選擇一份校曆 PDF 或圖片檔案再送出哦！", ephemeral=True)
-            return
-
-        att = files[0]
-        wait_s = self.cooldowns.check_and_touch(self.user_id, "calendar_parse", 15.0)
-        if wait_s > 0:
-            await interaction.response.send_message(f"⏳ 請 `{wait_s}` 秒後再上傳校曆檔案。", ephemeral=True)
-            return
-
-        size = int(getattr(att, "size", 0) or 0)
-        if size > MAX_CALENDAR_UPLOAD_BYTES:
-            await interaction.response.send_message(
-                "⚠️ 校曆檔案超過 `2 MB` 上限，請只上傳單頁校曆或清晰截圖！",
-                ephemeral=True,
-            )
-            return
-
-        is_ephemeral = getattr(interaction, "guild", None) is not None
-        await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
-        raw_bytes = await att.read()
-        fname = (getattr(att, "filename", "") or "").lower()
-        mime = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
-        if not mime:
-            if fname.endswith(".pdf"):
-                mime = "application/pdf"
-            elif fname.endswith(".png"):
-                mime = "image/png"
-            elif fname.endswith((".jpg", ".jpeg")):
-                mime = "image/jpeg"
-            elif fname.endswith(".webp"):
-                mime = "image/webp"
-
-        parsed = await asyncio.to_thread(
-            parse_calendar_file_with_capped_ai,
-            self.db,
-            self.user_id,
-            raw_bytes,
-            mime_type=mime,
-        )
-        if parsed.get("cached_snapshot") is not None:
-            snap = parsed["cached_snapshot"]
-            self.db.adopt_calendar_snapshot(self.user_id, snap["snapshot_id"])
-            embed, _ = _dashboard_for_user(self.db, self.user_id)
-            await _finish_deferred_response(
-                interaction,
-                content=f"✅ **命中完全相同原檔快取（零 AI 消耗）！** 已直接套用 **{snap['school_name']}** 校曆快照 `{snap['snapshot_id']}`（{snap['academic_year']}）。",
-                embed=embed,
-                view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
-            )
-        elif parsed.get("ok") and parsed.get("needs_confirmation"):
-            draft = parsed["draft"]
-            preview = build_snapshot_preview_text(
-                draft,
-                warnings=parsed.get("warnings"),
-                checked_weekdays=int(parsed.get("checked_weekdays") or 0),
-                ai_used=True,
-                ai_provider=str(parsed.get("ai_provider") or ""),
-            )
-            await _finish_deferred_response(
-                interaction,
-                content=preview,
-                embed=None,
-                view=SnapshotPreviewConfirmView(self.db, self.cooldowns, self.user_id, draft),
-            )
-        elif parsed.get("fallback_to_prompt"):
-            guide_embed = discord.Embed(
-                title="📋 改用免費自助 Prompt 建立校曆快照",
-                description=(
-                    f"{parsed['error']}\n\n"
-                    "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt，連同校曆丟給任意免費 AI\n"
-                    "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕 **「📥 貼校曆 JSON」** 匯入！"
-                ),
-                color=0xF5A623,
-            )
-            await _finish_deferred_response(
-                interaction,
-                content=CALENDAR_AI_CONVERSION_PROMPT,
-                embed=guide_embed,
-                view=CalendarLibraryView(self.db, self.cooldowns, self.user_id, show_prompt_btn=False),
-            )
-        else:
-            await _finish_deferred_response(
-                interaction,
-                content=f"⚠️ **校曆處理失敗**：{parsed.get('error', '未知錯誤')}",
-                embed=None,
-                view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
-            )
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        _LOGGER.exception("UploadCalendarFileModal failed: %s", error)
-        msg = f"⚠️ **讀取校曆檔案時發生未預期錯誤**：`{type(error).__name__}: {error}`\n請稍後再試或改點「📋 校曆 Prompt」。"
         is_ephemeral = getattr(interaction, "guild", None) is not None
         try:
             if interaction.response.is_done():
@@ -1640,11 +1503,6 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
             search_btn.callback = self._on_search  # type: ignore[method-assign]
             self.add_item(search_btn)
 
-        if is_builtin_ai_enabled():
-            upload_cal_btn = discord.ui.Button(label="📄 上傳校曆檔", style=discord.ButtonStyle.primary, row=0)
-            upload_cal_btn.callback = self._on_upload_cal_file  # type: ignore[method-assign]
-            self.add_item(upload_cal_btn)
-
         paste_btn = discord.ui.Button(label="📥 貼校曆 JSON", style=discord.ButtonStyle.success, row=0)
         paste_btn.callback = self._on_paste_cal_json  # type: ignore[method-assign]
         self.add_item(paste_btn)
@@ -1661,22 +1519,15 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
     async def _on_search(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(CalendarSearchModal(self.db, self.cooldowns, self.user_id))
 
-    async def _on_upload_cal_file(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(UploadCalendarFileModal(self.db, self.cooldowns, self.user_id))
-
     async def _on_paste_cal_json(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(PasteCalendarJsonModal(self.db, self.cooldowns, self.user_id))
 
     async def _on_prompt(self, interaction: discord.Interaction) -> None:
-        providers = get_configured_ai_providers()
         desc = (
             "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt（不會夾帶這張說明卡），再連同校曆 PDF／截圖丟給任意免費 AI\n"
             "2️⃣ 複製 AI 輸出的 JSON，點下方 **「📥 貼校曆 JSON」** 驗證並建檔！\n"
             "💡 若切去問 AI 回來後此臨時訊息在群組內消失，重敲 `/setup` → `📅 校曆設定` → `🏫 校曆庫` → `📥 貼校曆 JSON` 即可貼回（或在機器人私訊 DM 用 `/setup` 就永不消失）。"
         )
-        if providers:
-            chain_txt = " ＋ ".join("Gemini (優先)" if p == "gemini" else "DeepSeek (PDF 備援)" for p in providers)
-            desc += f"\n\n✨ **本伺服器已啟用限額內建 AI（`{chain_txt}`）**：亦可直接點下方 **「📄 上傳校曆檔」** 5 秒解析預覽！"
         embed = discord.Embed(
             title="📋 校曆轉 JSON 操作步驟",
             description=desc,

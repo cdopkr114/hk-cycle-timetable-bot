@@ -167,21 +167,11 @@ class TimetableDB:
                     created_at TEXT NOT NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS ai_usage_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    discord_user_id TEXT NOT NULL,
-                    kind TEXT NOT NULL DEFAULT 'calendar',
-                    source_sha256 TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL
-                );
-
                 CREATE INDEX IF NOT EXISTS idx_users_school_key ON users(school_key);
                 CREATE INDEX IF NOT EXISTS idx_share_codes_creator ON share_codes(creator_user_id);
                 CREATE INDEX IF NOT EXISTS idx_cal_snap_year ON calendar_snapshots(academic_year);
                 CREATE INDEX IF NOT EXISTS idx_cal_snap_domain ON calendar_snapshots(school_domain);
                 CREATE INDEX IF NOT EXISTS idx_cal_snap_sha ON calendar_snapshots(source_sha256);
-                CREATE INDEX IF NOT EXISTS idx_ai_usage_user_ts ON ai_usage_log(discord_user_id, created_at);
-                CREATE INDEX IF NOT EXISTS idx_ai_usage_ts ON ai_usage_log(created_at);
                 """
             )
             # Backwards-compatible column migration for pre-v2.1 databases
@@ -805,64 +795,6 @@ class TimetableDB:
                 snap = self.get_calendar_snapshot(snap["snapshot_id"]) or snap
             return snap, user_rec
 
-    # ---------- Opt-in AI Quota Tracking ----------
-
-    def check_ai_quota(
-        self,
-        discord_user_id: str | int,
-        *,
-        daily_global_limit: int = 20,
-        weekly_user_limit: int = 2,
-    ) -> tuple[bool, str]:
-        uid = str(discord_user_id)
-        now = datetime.now(timezone.utc)
-        day_cutoff = (now - timedelta(hours=24)).replace(microsecond=0).isoformat()
-        week_cutoff = (now - timedelta(days=7)).replace(microsecond=0).isoformat()
-        with self._lock:
-            global_cnt = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM ai_usage_log WHERE created_at >= ?",
-                    (day_cutoff,),
-                ).fetchone()[0]
-            )
-            if global_cnt >= daily_global_limit:
-                return (
-                    False,
-                    "⚠️ 今日全站內建 AI 免費額度已達上限，已自動切換為安全降級模式：\n"
-                    "請複製「📋 校曆轉 JSON Prompt」貼給任何你常用的免費 AI 後貼回匯入（完全免費且不限次數）！",
-                )
-            user_cnt = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM ai_usage_log WHERE discord_user_id = ? AND created_at >= ?",
-                    (uid, week_cutoff),
-                ).fetchone()[0]
-            )
-            if user_cnt >= weekly_user_limit:
-                return (
-                    False,
-                    f"⚠️ 你過去 7 天已使用 {user_cnt}/{weekly_user_limit} 次內建 AI 解析額度。\n"
-                    "請改用「📋 複製校曆轉 JSON Prompt」交給免費 AI 轉檔貼回，一樣 10 秒完工！",
-                )
-        return True, ""
-
-    def record_ai_usage(
-        self,
-        discord_user_id: str | int,
-        *,
-        kind: str = "calendar",
-        source_sha256: str = "",
-    ) -> None:
-        uid = str(discord_user_id)
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO ai_usage_log (discord_user_id, kind, source_sha256, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (uid, kind, (source_sha256 or "").strip().lower(), _utc_now_iso()),
-            )
-            self._conn.commit()
-
     # ---------- Share codes ----------
 
     def create_share_code(
@@ -974,7 +906,8 @@ class TimetableDB:
                 cur.execute("DELETE FROM share_codes WHERE creator_user_id = ?", (uid,))
                 deleted_codes = cur.rowcount
 
-            cur.execute("DELETE FROM ai_usage_log WHERE discord_user_id = ?", (uid,))
+            if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'").fetchone():
+                cur.execute("DELETE FROM ai_usage_log WHERE discord_user_id = ?", (uid,))
 
             # Preserve snapshots still used by other students (anonymize creator),
             # otherwise remove unreferenced snapshots created by the deleted user.
