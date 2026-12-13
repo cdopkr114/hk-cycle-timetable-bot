@@ -393,6 +393,18 @@ class TestV21Features(unittest.TestCase):
                 self.assertEqual(stats2["sent"], 0)
                 self.assertEqual(len(u_ok.sent_embeds), 1)
 
+                # Friday night (tomorrow is Saturday, delta_days == 3) -> quiet skip!
+                fri_hkt = datetime(2026, 12, 11, 21, 5, tzinfo=hkt)
+                stats_fri = await client.dispatch_due_dm_pushes(now_dt=fri_hkt)
+                self.assertEqual(stats_fri["sent"], 0)
+                self.assertEqual(stats_fri["skipped"], 1)
+
+                # Sunday night (tomorrow is Monday school day, delta_days == 1) -> sends!
+                sun_hkt = datetime(2026, 12, 13, 21, 5, tzinfo=hkt)
+                stats_sun = await client.dispatch_due_dm_pushes(now_dt=sun_hkt)
+                self.assertEqual(stats_sun["sent"], 1)
+                self.assertEqual(len(u_ok.sent_embeds), 2)
+
             await client.close()
 
         asyncio.run(_run())
@@ -488,7 +500,7 @@ class TestV21Features(unittest.TestCase):
             v_tt_saved = TimetableMenuView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
                 [c.label for c in v_tt_saved.children if isinstance(c, discord.ui.Button)],
-                ["📄 上傳 PDF", "📋 AI Prompt", "📥 貼課表 JSON", "⏱️ 編輯鐘點", "⬅️ 返回主頁"],
+                ["📄 上傳 PDF", "📋 AI Prompt", "📥 貼課表 JSON", "⏱️ 編輯鐘點", "📝 微調單節", "⬅️ 返回主頁"],
             )
             v_per_no_elec = PersonalMenuView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
@@ -498,7 +510,7 @@ class TestV21Features(unittest.TestCase):
             v_more_full = MoreMenuView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
                 [c.label for c in v_more_full.children if isinstance(c, discord.ui.Button)],
-                ["🔗 輸分享碼", "📤 生分享碼", "🗑️ 刪除資料", "⬅️ 返回主頁"],
+                ["🔗 輸分享碼", "📤 生分享碼", "💾 匯出備份", "🗑️ 刪除資料", "⬅️ 返回主頁"],
             )
             v_dm_on = DmPushSettingsView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(len(v_dm_on.children), 4)
@@ -587,6 +599,10 @@ class TestV21Features(unittest.TestCase):
                 [c.label for c in v_cal_oe.children if isinstance(c, discord.ui.Button)],
                 ["🌀 設定 Week A / B", "🔄 恢復原始基準"],
             )
+            v_cal_oe_menu = CalendarMenuView(self.db, self.cooldowns, "u_oe_cal")
+            oe_menu_labels = [c.label for c in v_cal_oe_menu.children if isinstance(c, discord.ui.Button)]
+            self.assertIn("✏️ 假期與考試", oe_menu_labels)
+            self.assertNotIn("✏️ 假期與考試", bound_labels)
 
             # 7. Label length guard across all mobile hubs + modal/preview smoke checks
             for hub in (

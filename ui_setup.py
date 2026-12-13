@@ -15,8 +15,10 @@ Mobile-first ephemeral Discord UI components for /setup and /calibrate:
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
+import re
 from datetime import date
 from typing import Any
 
@@ -1121,6 +1123,289 @@ class AiTrackBView(discord.ui.View):
         )
 
 
+def format_date_ranges_text(ranges: list[dict[str, str]] | None) -> str:
+    """Format stored [{start, end, label}] ranges back into editable modal text lines."""
+    lines: list[str] = []
+    for r in ranges or []:
+        s = str(r.get("start") or "").strip()
+        e = str(r.get("end") or s).strip()
+        lbl = str(r.get("label") or "").strip()
+        if not s:
+            continue
+        span = f"{s}..{e}" if (e and e != s) else s
+        lines.append(f"{span} {lbl}".strip())
+    return "\n".join(lines)
+
+
+class EditOfflineEventsModal(discord.ui.Modal, title="✏️ 編輯學校假期・考試・壓縮日"):
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__()
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        user = db.get_user(self.user_id)
+        school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+        off_cfg = (school or {}).get("offline_config") or {}
+
+        self.holidays_input = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default=format_date_ranges_text(off_cfg.get("holidays"))[:600],
+            placeholder="例如：2026-12-21..2027-01-01 聖誕假期\n2027-02-02 旅行日",
+            required=False,
+            max_length=600,
+        )
+        self.exams_input = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default=format_date_ranges_text(off_cfg.get("exams"))[:600],
+            placeholder="例如：2027-01-04..2027-01-15 上學期考試",
+            required=False,
+            max_length=600,
+        )
+        self.compressed_input = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default=format_date_ranges_text(off_cfg.get("compressed"))[:600],
+            placeholder="例如：2026-12-18 聖誕聯歡壓縮課表",
+            required=False,
+            max_length=600,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="學校假期／陸運會等停課日（每行或逗號分隔）",
+                component=self.holidays_input,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="考試周日期（選填；考試期間不順延循環日）",
+                component=self.exams_input,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="壓縮時間表日期（選填；當天自動套用壓縮鐘點）",
+                component=self.compressed_input,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        user = self.db.get_user(self.user_id)
+        school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+        if school is None or school.get("calendar_mode") not in ("offline", "odd_even"):
+            await interaction.response.send_message(
+                "⚠️ 僅離線循環或單雙周校曆支援直接編輯假期與考試日哦。",
+                ephemeral=True,
+            )
+            return
+        try:
+            holidays_list = parse_date_ranges_text(self.holidays_input.value, default_label="學校假期", strict=True)
+            exams_list = parse_date_ranges_text(self.exams_input.value, default_label="考試日", strict=True)
+            compressed_list = parse_date_ranges_text(self.compressed_input.value, default_label="壓縮時間表", strict=True)
+        except ValueError as err:
+            await interaction.response.send_message(f"⚠️ 日期格式有誤：{err}", ephemeral=True)
+            return
+
+        off_cfg = dict(school.get("offline_config") or {})
+        off_cfg["holidays"] = holidays_list
+        off_cfg["exams"] = exams_list
+        off_cfg["compressed"] = compressed_list
+        self.db.upsert_school(
+            school_key=school["school_key"],
+            name=school["name"],
+            short_name=school["short_name"],
+            calendar_mode=school["calendar_mode"],
+            cycle_length=int(school["cycle_length"]),
+            offline_config=off_cfg,
+        )
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=(
+                f"✅ **校曆特別日程已更新！**（學校假期 `{len(holidays_list)}` 段 · "
+                f"考試 `{len(exams_list)}` 段 · 壓縮時間表 `{len(compressed_list)}` 段）"
+            ),
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+
+def _parse_single_edit_target(raw_slot: str) -> tuple[str, int, int | None]:
+    """
+    Parse target slot input into ('tip', day_num, None) or ('lesson', day_num, period_num).
+    Accepts 'Day 1 P3', 'D2 5', '1 P4', 'Day 3 提醒', 'Day 3 tip', 'Week A Mon P2', etc.
+    """
+    text = (raw_slot or "").strip()
+    if not text:
+        raise ValueError("請填寫要修改的 Day 與節次（例如 `Day 1 P3` 或 `Day 3 提醒`）。")
+
+    # Optional Odd/Even week prefix -> convert to slot 1..10
+    m_wk = re.match(
+        r"^(?:week|wk|周|週)?\s*([ab])\s*[-:/ ]?\s*(mon|tue|tues|wed|thu|thur|thurs|fri|週?[一二三四五]|星期[一二三四五]|[1-5])(?:\s+(.*))?$",
+        text,
+        re.I,
+    )
+    if m_wk:
+        wk_idx = 0 if m_wk.group(1).upper() == "A" else 1
+        wd_map = {
+            "mon": 1, "週一": 1, "一": 1, "星期一": 1, "1": 1,
+            "tue": 2, "tues": 2, "週二": 2, "二": 2, "星期二": 2, "2": 2,
+            "wed": 3, "週三": 3, "三": 3, "星期三": 3, "3": 3,
+            "thu": 4, "thur": 4, "thurs": 4, "週四": 4, "四": 4, "星期四": 4, "4": 4,
+            "fri": 5, "週五": 5, "五": 5, "星期五": 5, "5": 5,
+        }
+        day_num = wk_idx * 5 + wd_map[m_wk.group(2).lower()]
+        rest = (m_wk.group(3) or "").strip()
+    else:
+        m_day = re.match(r"^(?:day\s*|d\s*)?([1-9]\d?)\s+(.+)$", text, re.I)
+        if not m_day:
+            raise ValueError("格式請填 `Day 1 P3`（改單節）或 `Day 3 提醒`（改小提醒）。")
+        day_num = int(m_day.group(1))
+        rest = m_day.group(2).strip()
+
+    if not (1 <= day_num <= 14):
+        raise ValueError(f"循環日 `Day {day_num}` 超出合理範圍（1–14）。")
+
+    if re.fullmatch(r"(?:tip|tips|note|提醒|小提醒|備註)", rest, re.I):
+        return "tip", day_num, None
+
+    m_p = re.fullmatch(r"(?:p|period|第)?\s*([1-9]\d?)\s*節?", rest, re.I)
+    if not m_p:
+        raise ValueError(f"未能識別節次 `{rest}`，請填 `P1`–`P16` 或 `提醒`。")
+    p_num = int(m_p.group(1))
+    if not (1 <= p_num <= 16):
+        raise ValueError(f"節次 `P{p_num}` 超出合理範圍（1–16）。")
+    return "lesson", day_num, p_num
+
+
+class EditSingleLessonModal(discord.ui.Modal, title="📝 微調單節課表／Day 提醒"):
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__()
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.target_slot = discord.ui.TextInput(
+            placeholder="例如：Day 1 P3（改單節）或 Day 3 提醒（改小提醒）",
+            required=True,
+            max_length=32,
+        )
+        self.subject_or_tip = discord.ui.TextInput(
+            placeholder="科目代碼（如 CHEM）或提醒文字；留空代表刪除該節／提醒",
+            required=False,
+            max_length=120,
+        )
+        self.teacher_room = discord.ui.TextInput(
+            placeholder="選填，空格分隔：T05 C.LAB（或只填課室如 R302）",
+            required=False,
+            max_length=40,
+        )
+        self.add_item(discord.ui.Label(text="要修改的 Day 與節次（或提醒）", component=self.target_slot))
+        self.add_item(discord.ui.Label(text="科目代碼或提醒文字（留空＝刪除）", component=self.subject_or_tip))
+        self.add_item(discord.ui.Label(text="老師與課室（改單節時選填）", component=self.teacher_room))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        user = self.db.get_user(self.user_id)
+        if user is None or not user.get("cycle_days"):
+            await interaction.response.send_message("請先匯入課表後再微調單節哦！", ephemeral=True)
+            return
+
+        try:
+            kind, day_num, p_num = _parse_single_edit_target(self.target_slot.value)
+        except ValueError as err:
+            await interaction.response.send_message(f"⚠️ 格式有誤：{err}", ephemeral=True)
+            return
+
+        day_key = str(day_num)
+        val_txt = self.subject_or_tip.value.strip()
+
+        if kind == "tip":
+            tips = dict(user.get("day_tips") or {})
+            if val_txt:
+                tips[day_key] = val_txt
+                msg = f"✅ **已更新 `Day {day_num}` 課表小提醒**：`{val_txt}`"
+            else:
+                tips.pop(day_key, None)
+                msg = f"🗑️ **已清除 `Day {day_num}` 的課表小提醒**。"
+            self.db.upsert_user(self.user_id, day_tips=tips)
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            await interaction.response.edit_message(
+                content=msg,
+                embed=embed,
+                view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+            )
+            return
+
+        assert p_num is not None
+        cycle_days = {str(k): list(v) for k, v in (user.get("cycle_days") or {}).items()}
+        day_list = [dict(it) for it in cycle_days.get(day_key, [])]
+        existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == p_num), None)
+
+        if not val_txt:
+            if existing_idx is not None:
+                day_list.pop(existing_idx)
+                cycle_days[day_key] = day_list
+                self.db.upsert_user(self.user_id, cycle_days=cycle_days)
+                msg = f"🗑️ **已刪除 `Day {day_num} P{p_num}`**（設為空堂）。"
+            else:
+                msg = f"ℹ️ `Day {day_num} P{p_num}` 本來就沒有排課哦。"
+        else:
+            existing_item = day_list[existing_idx] if existing_idx is not None else {}
+            bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
+            time_str = str(bell_reg.get(str(p_num)) or existing_item.get("time") or "")
+            teacher = str(existing_item.get("teacher") or "")
+            room = str(existing_item.get("room") or user.get("homeroom") or "")
+
+            tr_raw = self.teacher_room.value.strip()
+            if tr_raw:
+                toks = tr_raw.split()
+                if len(toks) >= 2:
+                    teacher, room = toks[0], " ".join(toks[1:])
+                else:
+                    tok = toks[0]
+                    if re.search(r"(?:\d|LAB|HALL|GYM|RM|室)", tok, re.I):
+                        room = tok
+                    else:
+                        teacher = tok
+
+            new_entry = {
+                "period": p_num,
+                "time": time_str,
+                "subject": val_txt.upper() if re.fullmatch(r"[A-Za-z0-9._/-]{1,12}", val_txt) else val_txt,
+                "teacher": teacher,
+                "room": room,
+                "note": str(existing_item.get("note") or ""),
+            }
+            if existing_idx is not None:
+                day_list[existing_idx] = new_entry
+            else:
+                day_list.append(new_entry)
+            day_list.sort(key=lambda x: int(x["period"]))
+            cycle_days[day_key] = day_list
+            self.db.upsert_user(self.user_id, cycle_days=cycle_days)
+            detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
+            detail_s = f"（{' · '.join(detail_parts)}）" if detail_parts else ""
+            msg = f"✅ **已更新 `Day {day_num} P{p_num}`**：**{new_entry['subject']}**{detail_s}"
+
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=msg,
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+
+def build_user_backup_json(user: dict[str, Any]) -> str:
+    """Serialize a user's timetable, custom bell schedule, and day tips as re-importable JSON."""
+    payload: dict[str, Any] = {
+        "class_name": user.get("class_name") or "",
+        "homeroom": user.get("homeroom") or "",
+        "electives_summary": user.get("electives_summary") or "",
+        "cycle_length": len(user.get("cycle_days") or {}) or 6,
+        "bell_schedule": user.get("bell_schedule") or {},
+        "subjects": user.get("subjects") or {},
+        "cycle_days": user.get("cycle_days") or {},
+        "day_tips": user.get("day_tips") or {},
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
 class CustomBellModal(discord.ui.Modal, title="⏱️ 編輯貴校常規與壓縮鐘點"):
     regular_input = discord.ui.TextInput(
         label="常規每節時間（按節次順序，每行或逗號分隔）",
@@ -1730,7 +2015,12 @@ class CalendarMenuView(_OwnerScopedSubMenu):
                 cal_btn.callback = self._on_calibrate  # type: ignore[method-assign]
                 self.add_item(cal_btn)
 
-                switch_btn = discord.ui.Button(label="🔀 更換校曆", style=discord.ButtonStyle.secondary, row=0)
+                if school.get("calendar_mode") in ("offline", "odd_even"):
+                    edit_ev_btn = discord.ui.Button(label="✏️ 假期與考試", style=discord.ButtonStyle.primary, row=0)
+                    edit_ev_btn.callback = self._on_edit_offline_events  # type: ignore[method-assign]
+                    self.add_item(edit_ev_btn)
+
+                switch_btn = discord.ui.Button(label="🔀 更換校曆", style=discord.ButtonStyle.secondary, row=1)
                 switch_btn.callback = self._on_switch_calendar  # type: ignore[method-assign]
                 self.add_item(switch_btn)
 
@@ -1785,6 +2075,9 @@ class CalendarMenuView(_OwnerScopedSubMenu):
             embed=None,
             view=CalibrationView(self.db, self.user_id, self.cooldowns, from_setup=True),
         )
+
+    async def _on_edit_offline_events(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(EditOfflineEventsModal(self.db, self.cooldowns, self.user_id))
 
     async def _on_switch_calendar(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
@@ -1848,6 +2141,10 @@ class TimetableMenuView(_OwnerScopedSubMenu):
             bell_btn = discord.ui.Button(label="⏱️ 編輯鐘點", style=discord.ButtonStyle.secondary, row=1)
             bell_btn.callback = self._on_edit_bell  # type: ignore[method-assign]
             self.add_item(bell_btn)
+
+            edit_one_btn = discord.ui.Button(label="📝 微調單節", style=discord.ButtonStyle.secondary, row=1)
+            edit_one_btn.callback = self._on_edit_single_lesson  # type: ignore[method-assign]
+            self.add_item(edit_one_btn)
         elif not has_school:
             demo_btn = discord.ui.Button(label="✨ 體驗示例", style=discord.ButtonStyle.secondary, row=1)
             demo_btn.callback = self._on_demo  # type: ignore[method-assign]
@@ -1882,6 +2179,9 @@ class TimetableMenuView(_OwnerScopedSubMenu):
 
     async def _on_edit_bell(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(CustomBellModal(self.db, self.cooldowns, self.user_id))
+
+    async def _on_edit_single_lesson(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(EditSingleLessonModal(self.db, self.cooldowns, self.user_id))
 
     async def _on_demo(self, interaction: discord.Interaction) -> None:
         apply_demo_profile(self.db, self.user_id)
@@ -1941,7 +2241,7 @@ class PersonalMenuView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=(
                 f"🔔 **每晚定時私訊明天課表**：目前狀態 `{'開啟（' + cur_time + ' HKT）' if enabled else '關閉'}`。\n"
-                "開啟後機器人每晚會私訊你「🎒 下一個上課天」卡片，放學忘記看也不用怕漏帶體育服或書本！"
+                "開啟後機器人僅在**明天要上課時**自動私訊提醒（週末與假期前一晚自動靜音不打擾），再也不怕漏帶體育服或書本！"
             ),
             embed=None,
             view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
@@ -1967,6 +2267,10 @@ class MoreMenuView(_OwnerScopedSubMenu):
             create_share_btn = discord.ui.Button(label="📤 生分享碼", style=discord.ButtonStyle.success, row=0)
             create_share_btn.callback = self._on_create_share  # type: ignore[method-assign]
             self.add_item(create_share_btn)
+
+            export_btn = discord.ui.Button(label="💾 匯出備份", style=discord.ButtonStyle.secondary, row=1)
+            export_btn.callback = self._on_export_backup  # type: ignore[method-assign]
+            self.add_item(export_btn)
 
         if user is not None:
             delete_btn = discord.ui.Button(label="🗑️ 刪除資料", style=discord.ButtonStyle.danger, row=1)
@@ -2018,6 +2322,23 @@ class MoreMenuView(_OwnerScopedSubMenu):
         await interaction.response.send_message(
             content=code,
             embed=embed,
+            ephemeral=(getattr(interaction, "guild", None) is not None),
+        )
+
+    async def _on_export_backup(self, interaction: discord.Interaction) -> None:
+        user = self.db.get_user(self.user_id)
+        if not user or not user.get("cycle_days"):
+            await interaction.response.send_message("⚠️ 你尚未匯入課表，暫無可匯出的備份哦。", ephemeral=True)
+            return
+        raw_json = build_user_backup_json(user)
+        safe_cls = re.sub(r"[^A-Za-z0-9_-]+", "_", str(user.get("class_name") or "my"))[:20] or "my"
+        buf = io.BytesIO(raw_json.encode("utf-8"))
+        await interaction.response.send_message(
+            content=(
+                "💾 **已匯出你的個人課表 JSON 備份檔**（含每節課表、上下課鐘點與 Day 提醒）！\n"
+                "以後升班或重設時，點 `/setup` → `📄 課表匯入` → `📄 上傳 PDF` 直接上傳這份 `.json` 檔就能秒還原哦！"
+            ),
+            file=discord.File(buf, filename=f"timetable_{safe_cls}_backup.json"),
             ephemeral=(getattr(interaction, "guild", None) is not None),
         )
 
@@ -2132,7 +2453,7 @@ class SetupDashboardView(discord.ui.View):
                 "📄 **課表匯入／更新**：\n"
                 "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`）\n"
                 "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**\n"
-                "• **貴校鐘點時間**：點 **「⏱️ 編輯鐘點」** 自訂常規與壓縮時間表："
+                "• **日常微調**：點 **「⏱️ 編輯鐘點」** 改上下課時間，或點 **「📝 微調單節」** 速改單節／加提醒："
             )
         elif not has_school:
             content = (
@@ -2166,7 +2487,7 @@ class SetupDashboardView(discord.ui.View):
         await interaction.response.edit_message(
             content=(
                 f"🔔 **每晚定時私訊明天課表**：目前狀態 `{'開啟（' + cur_time + ' HKT）' if enabled else '關閉'}`。\n"
-                "開啟後機器人每晚會私訊你「🎒 下一個上課天」卡片，放學忘記看也不用怕漏帶體育服或書本！"
+                "開啟後機器人僅在**明天要上課時**自動私訊提醒（週末與假期前一晚自動靜音不打擾），再也不怕漏帶體育服或書本！"
             ),
             embed=None,
             view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),

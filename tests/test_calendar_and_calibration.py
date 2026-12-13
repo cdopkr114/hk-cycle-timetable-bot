@@ -646,6 +646,80 @@ class TestCalendarAndCalibration(unittest.TestCase):
         emb = build_timetable_embed({"kind": "single", "heading_prefix": "📅 今天", "relative_label": "今天", "info": info}, cfg)
         self.assertTrue(any("暫按常規鐘點" in f.name for f in emb.fields))
 
+    def test_live_lesson_status_highlight_and_2027_2028_holidays_and_9p_alignment(self) -> None:
+        from hk_holidays import BELL_PRESETS, HK_PUBLIC_HOLIDAYS
+        from schedule_engine import compute_live_lesson_status
+        from ui_embeds import build_timetable_embed
+
+        # 1. 2027-2028 HK statutory holidays included & hk_9p compressed dismissal matches Period 9 end
+        holiday_starts = {h["start"] for h in HK_PUBLIC_HOLIDAYS}
+        self.assertIn("2027-09-16", holiday_starts)
+        self.assertIn("2028-01-26", holiday_starts)
+        self.assertIn("2028-04-14", holiday_starts)
+        p9 = BELL_PRESETS["hk_9p"]
+        self.assertEqual(p9["compressed"]["dismissal_hm"], [12, 57])
+        self.assertIn("12:57", p9["label"])
+        self.assertTrue(p9["compressed"]["periods"]["9"].endswith("12:57"))
+
+        # 2. Live lesson status during recess (upcoming), during class (ongoing), after school, and other day
+        hkt = timezone(timedelta(hours=8))
+        lessons = [
+            {"period": 1, "time": "08:30-09:15", "subject": "ENG", "teacher": "T01", "room": "R301"},
+            {"period": 2, "time": "09:30-10:15", "subject": "CHEM", "teacher": "T05", "room": "C.LAB"},
+        ]
+        st_recess = compute_live_lesson_status(
+            lessons, "2026-12-07", datetime(2026, 12, 7, 9, 20, tzinfo=hkt), homeroom="R301"
+        )
+        self.assertIsNotNone(st_recess)
+        self.assertEqual(st_recess["state"], "upcoming")
+        self.assertEqual(st_recess["next_period"], 2)
+        self.assertEqual(st_recess["wait_min"], 10)
+        self.assertIn("C.LAB", st_recess["banner"])
+
+        st_class = compute_live_lesson_status(
+            lessons, "2026-12-07", datetime(2026, 12, 7, 9, 40, tzinfo=hkt), homeroom="R301"
+        )
+        self.assertEqual(st_class["state"], "ongoing")
+        self.assertEqual(st_class["active_period"], 2)
+        self.assertEqual(st_class["remaining_min"], 35)
+
+        st_done = compute_live_lesson_status(
+            lessons, "2026-12-07", datetime(2026, 12, 7, 16, 0, tzinfo=hkt), homeroom="R301"
+        )
+        self.assertEqual(st_done["state"], "finished")
+
+        self.assertIsNone(
+            compute_live_lesson_status(lessons, "2026-12-08", datetime(2026, 12, 7, 9, 20, tzinfo=hkt))
+        )
+
+        # Embed renders banner, ▶️/⏭️ row prefix, and ISO date in footer for persistent ◀️/▶️ stepping
+        emb = build_timetable_embed(
+            {
+                "kind": "single",
+                "heading_prefix": "📅 今天",
+                "relative_label": "今天",
+                "live_status": st_class,
+                "info": {
+                    "date": "2026-12-07",
+                    "weekday": "週一",
+                    "cycle_day": 1,
+                    "calibration_applied": False,
+                    "is_compressed": False,
+                    "is_exam": False,
+                    "is_holiday": False,
+                    "is_weekend": False,
+                    "events": [],
+                    "lessons": lessons,
+                    "tip": "",
+                    "synced_at_local": "2026-12-07 08:00 HKT",
+                },
+            },
+            {"student": {"homeroom": "R301"}, "bell_schedule": get_default_bell_schedule("hk_7p")},
+        )
+        self.assertIn("現正上課", emb.description or "")
+        self.assertIn("▶️ `P2", emb.fields[0].value)
+        self.assertIn("📅 2026-12-07", emb.footer.text or "")
+
 
 if __name__ == "__main__":
     unittest.main()

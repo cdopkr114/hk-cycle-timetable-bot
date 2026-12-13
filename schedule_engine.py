@@ -1653,6 +1653,96 @@ def _relative_label(delta_days: int) -> str:
     return f"{delta_days} 天後" if delta_days > 0 else f"{abs(delta_days)} 天前"
 
 
+def _parse_time_span_minutes(raw: str) -> tuple[int, int] | None:
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*[-–~至]\s*(\d{1,2}):(\d{2})\s*$", str(raw or ""))
+    if not m:
+        return None
+    sh, sm, eh, em = (int(m.group(i)) for i in range(1, 5))
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        return None
+    s_min = sh * 60 + sm
+    e_min = eh * 60 + em
+    return (s_min, e_min) if e_min > s_min else None
+
+
+def compute_live_lesson_status(
+    lessons: list[dict[str, Any]],
+    target_date_iso: str,
+    now_dt: datetime,
+    *,
+    subjects_cfg: dict[str, Any] | None = None,
+    homeroom: str = "",
+) -> dict[str, Any] | None:
+    """Compute current/next period live highlight when viewing today's active school timetable."""
+    if not lessons or target_date_iso != now_dt.date().isoformat():
+        return None
+
+    timed: list[tuple[int, int, dict[str, Any]]] = []
+    for item in lessons:
+        span = _parse_time_span_minutes(str(item.get("time") or ""))
+        if span is not None:
+            timed.append((span[0], span[1], item))
+    if not timed:
+        return None
+
+    timed.sort(key=lambda t: (t[0], int(t[2]["period"])))
+    now_min = now_dt.hour * 60 + now_dt.minute
+    subj_map = subjects_cfg or {}
+
+    def _brief(item: dict[str, Any]) -> str:
+        subj = str(item.get("subject") or "")
+        meta = subj_map.get(subj) or {}
+        zh = str(meta.get("name") or "")
+        label = f"P{item['period']} {subj}" + (f" {zh}" if zh and zh != subj else "")
+        room = str(item.get("room") or "").strip()
+        if room:
+            badge = f" 📍`{room}`" if (homeroom and room != homeroom) else f" `{room}`"
+            label += badge
+        return label
+
+    for idx, (s_min, e_min, item) in enumerate(timed):
+        if s_min <= now_min < e_min:
+            rem = e_min - now_min
+            banner = f"▶️ **現正上課：{_brief(item)}**（餘 `{rem}` 分鐘）"
+            next_period: int | None = None
+            if idx + 1 < len(timed):
+                nxt_item = timed[idx + 1][2]
+                next_period = int(nxt_item["period"])
+                banner += f" → 下一節 `{_brief(nxt_item).replace('`', '')}`"
+            return {
+                "state": "ongoing",
+                "active_period": int(item["period"]),
+                "next_period": next_period,
+                "remaining_min": rem,
+                "wait_min": None,
+                "banner": banner,
+            }
+        if now_min < s_min:
+            wait = s_min - now_min
+            start_hhmm = f"{s_min // 60:02d}:{s_min % 60:02d}"
+            if wait <= 90:
+                banner = f"⏭️ **距離下一節還有 `{wait}` 分鐘：{_brief(item)}**（`{start_hhmm}` 開始）"
+            else:
+                banner = f"🌅 **今日首節（`{start_hhmm}`）：{_brief(item)}**"
+            return {
+                "state": "upcoming",
+                "active_period": None,
+                "next_period": int(item["period"]),
+                "remaining_min": None,
+                "wait_min": wait,
+                "banner": banner,
+            }
+
+    return {
+        "state": "finished",
+        "active_period": None,
+        "next_period": None,
+        "remaining_min": 0,
+        "wait_min": None,
+        "banner": "🎉 **今日常規課堂已全部結束**",
+    }
+
+
 def _build_payload_with_cal(
     config: dict[str, Any],
     cal: dict[str, Any],
@@ -1751,12 +1841,20 @@ def _build_payload_with_cal(
         if target is not None:
             info = get_day_info(config, target, cal=cal)
             delta = (target - today).days
+            live_status = compute_live_lesson_status(
+                info.get("lessons") or [],
+                info["date"],
+                current,
+                subjects_cfg=config.get("subjects"),
+                homeroom=(config.get("student") or {}).get("homeroom", ""),
+            )
             return {
                 "kind": "single",
                 "mode": "custom",
                 "heading_prefix": "🔎 指定日期",
                 "relative_label": _relative_label(delta),
                 "info": info,
+                "live_status": live_status,
                 "intervening_events": [],
                 "sync_banner": None,
             }
@@ -1784,23 +1882,40 @@ def _build_payload_with_cal(
         offset = {"today": 0, "tomorrow": 1, "day_after": 2}[mode_key]
         prefix = {"today": "📅 今天", "tomorrow": "🌅 明天", "day_after": "🗓️ 後天"}[mode_key]
         info = get_day_info(config, today + timedelta(days=offset), cal=cal)
+        live_status = compute_live_lesson_status(
+            info.get("lessons") or [],
+            info["date"],
+            current,
+            subjects_cfg=config.get("subjects"),
+            homeroom=(config.get("student") or {}).get("homeroom", ""),
+        )
         return {
             "kind": "single",
             "mode": mode_key,
             "heading_prefix": prefix,
             "relative_label": _relative_label(offset),
             "info": info,
+            "live_status": live_status,
             "intervening_events": [],
             "sync_banner": sync_banner,
         }
 
     res = find_next_school_day(config, now_dt=current, cal=cal)
+    live_status = compute_live_lesson_status(
+        res["info"].get("lessons") or [],
+        res["info"]["date"],
+        current,
+        subjects_cfg=config.get("subjects"),
+        homeroom=(config.get("student") or {}).get("homeroom", ""),
+    )
     return {
         "kind": "single",
         "mode": "refresh" if sync_banner is not None else "next_school",
         "heading_prefix": "🎒 下一個上課天",
         "relative_label": "今天（上課中）" if res["is_today_ongoing"] else _relative_label(res["delta_days"]),
+        "delta_days": res["delta_days"],
         "info": res["info"],
+        "live_status": live_status,
         "intervening_events": res["intervening_events"],
         "not_found": res["not_found"],
         "sync_banner": sync_banner,

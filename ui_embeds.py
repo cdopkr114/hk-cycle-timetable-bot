@@ -31,7 +31,12 @@ def _add_clamped_field(embed: discord.Embed, *, name: str, value: str, inline: b
     embed.add_field(name=safe_name, value=safe_val, inline=inline)
 
 
-def _format_lesson_row(lesson: dict[str, Any], config: dict[str, Any]) -> str:
+def _format_lesson_row(
+    lesson: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    live_status: dict[str, Any] | None = None,
+) -> str:
     subjects_cfg = config.get("subjects") or {}
     homeroom = (config.get("student") or {}).get("homeroom", "")
     subj = lesson["subject"]
@@ -44,7 +49,18 @@ def _format_lesson_row(lesson: dict[str, Any], config: dict[str, Any]) -> str:
     room_part = f" · {room_badge}" if room_badge else ""
     teacher_part = f" · {teacher}" if teacher else ""
     p_badge = f"P{lesson['period']} {lesson['time']}" if lesson.get("time") else f"P{lesson['period']}"
-    return f"`{p_badge}` {emoji} **{subj}** {zh}{room_part}{teacher_part}"
+    live_prefix = ""
+    if live_status:
+        p_int = int(lesson["period"])
+        if live_status.get("active_period") == p_int:
+            live_prefix = "▶️ "
+        elif (
+            live_status.get("state") == "upcoming"
+            and live_status.get("next_period") == p_int
+            and (live_status.get("wait_min") or 999) <= 90
+        ):
+            live_prefix = "⏭️ "
+    return f"{live_prefix}`{p_badge}` {emoji} **{subj}** {zh}{room_part}{teacher_part}"
 
 
 def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None = None) -> discord.Embed:
@@ -142,7 +158,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
                 inline=False,
             )
 
-        embed.set_footer(text=_clamp(f"🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
+        embed.set_footer(text=_clamp(f"🏷️ Day {day_num} · 🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
         return embed
 
     if kind == "cycle":
@@ -166,7 +182,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             _add_clamped_field(embed, name=reg.get("afternoon_label", "🌤️ 下午課表"), value="\n".join(afternoon), inline=False)
         if payload.get("tip"):
             _add_clamped_field(embed, name="💡 課表小提醒", value=str(payload["tip"]), inline=False)
-        embed.set_footer(text=_clamp(f"🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
+        embed.set_footer(text=_clamp(f"🏷️ Day {day_num} · 🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
         return embed
 
     # Single-day card
@@ -233,6 +249,10 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     if meta_badges:
         desc_parts.append(" ｜ ".join(meta_badges))
 
+    live_status = payload.get("live_status")
+    if isinstance(live_status, dict) and live_status.get("banner"):
+        desc_parts.append(str(live_status["banner"]))
+
     if payload.get("not_found"):
         desc_parts.append("🌴 未來 60 天內暫無常規循環上課日（或尚未設定學校校曆，可輸入 `/setup` 設定）。")
 
@@ -266,14 +286,14 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         if info["is_compressed"] and (bell_cfg.get("compressed") or {}).get("sections"):
             for sec in bell_cfg["compressed"]["sections"]:
                 p_set = set(sec.get("periods") or [])
-                rows = [_format_lesson_row(x, cfg) for x in lessons if x["period"] in p_set]
+                rows = [_format_lesson_row(x, cfg, live_status=live_status) for x in lessons if x["period"] in p_set]
                 if rows:
                     _add_clamped_field(embed, name=sec["label"], value="\n".join(rows), inline=False)
         else:
             reg = bell_cfg.get("regular") or {}
             split_p = int(reg.get("afternoon_start_period") or 6)
-            morning = [_format_lesson_row(x, cfg) for x in lessons if x["period"] < split_p]
-            afternoon = [_format_lesson_row(x, cfg) for x in lessons if x["period"] >= split_p]
+            morning = [_format_lesson_row(x, cfg, live_status=live_status) for x in lessons if x["period"] < split_p]
+            afternoon = [_format_lesson_row(x, cfg, live_status=live_status) for x in lessons if x["period"] >= split_p]
             fallback_suffix = "（暫按常規鐘點）" if info["is_compressed"] else ""
             if morning:
                 m_lbl = f"{reg.get('morning_label', '☀️ 上午課表')}{fallback_suffix}"
@@ -304,7 +324,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
                 rest_msg = "暫無常規循環課表，可輸入 `Day 1` 查固定課表，或用 `🌀 颱風/校準 Day` 設定基準日。"
         _add_clamped_field(embed, name="🗓️ 今日安排", value=rest_msg, inline=False)
 
-    embed.set_footer(text=_clamp(f"🌐 {info.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
+    embed.set_footer(text=_clamp(f"📅 {info['date']} · 🌐 {info.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
     return embed
 
 

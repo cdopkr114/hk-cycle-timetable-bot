@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import secrets
 import shutil
 import sys
 import time
 import traceback
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -180,6 +181,70 @@ class PersistentTimetableSelect(discord.ui.Select):
         )
 
 
+def _extract_card_cursor(message: Any) -> tuple[str, Any]:
+    """Read current card date or cycle day from embed footer so ◀️/▶️ survive bot restarts."""
+    embeds = getattr(message, "embeds", None) or []
+    if not embeds:
+        return "none", None
+    footer_txt = str(getattr(getattr(embeds[0], "footer", None), "text", "") or "")
+    m_iso = re.search(r"📅\s*(\d{4}-\d{2}-\d{2})", footer_txt)
+    if m_iso:
+        try:
+            return "date", date.fromisoformat(m_iso.group(1))
+        except ValueError:
+            pass
+    m_day = re.search(r"🏷️\s*Day\s*(\d{1,2})", footer_txt, re.I)
+    if m_day:
+        return "cycle", int(m_day.group(1))
+    return "none", None
+
+
+class QuickLookupModal(discord.ui.Modal, title="🔎 查詢指定日期或循環日"):
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__()
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.query_input = discord.ui.TextInput(
+            placeholder="例如：Day 3、12-25、2027-01-05 或 Week A Mon",
+            required=True,
+            max_length=32,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text="輸入想查的日期或循環日",
+                component=self.query_input,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw_q = self.query_input.value.strip()
+        await interaction.response.defer()
+        payload, runtime_cfg = await asyncio.to_thread(
+            build_user_schedule_payload,
+            self.db,
+            self.user_id,
+            mode="next_school",
+            custom=raw_q,
+            now_dt=get_local_now(),
+        )
+        embed = build_timetable_embed(payload, runtime_cfg)
+        is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+        cal_mode = payload.get("calendar_mode")
+        await interaction.edit_original_response(
+            embed=embed,
+            view=PersistentTimetableView(
+                db=self.db,
+                cooldowns=self.cooldowns,
+                owner_id=self.user_id,
+                active_mode="next_school",
+                calendar_mode=cal_mode,
+                show_publish=bool(is_ephemeral and interaction.guild is not None),
+                show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+            ),
+        )
+
+
 class PersistentTimetableView(discord.ui.View):
     """Persistent timetable card view (timeout=None + fixed custom_ids) that never expires."""
 
@@ -207,13 +272,92 @@ class PersistentTimetableView(discord.ui.View):
                 calendar_mode=calendar_mode,
             )
         )
+        if calendar_mode == "unconfigured":
+            self.remove_item(self.prev_day_btn)
+            self.remove_item(self.next_day_btn)
+            self.remove_item(self.quick_lookup_btn)
         if not show_calibrate:
             self.remove_item(self.quick_calibrate_btn)
         if not show_publish:
             self.remove_item(self.publish_card_btn)
 
+    async def _step_day(self, interaction: discord.Interaction, delta: int) -> None:
+        if not _check_card_owner(interaction, self.owner_id):
+            await interaction.response.send_message(
+                "這是另一位同學的課表卡片，自己敲 `/timetable` 就能查你的課表哦！",
+                ephemeral=True,
+            )
+            return
+        uid = str(interaction.user.id)
+        kind, cur = _extract_card_cursor(interaction.message)
+        if kind == "date" and isinstance(cur, date):
+            query = (cur + timedelta(days=delta)).isoformat()
+        elif kind == "cycle" and isinstance(cur, int):
+            user = self.db.get_user(uid)
+            school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+            c_len = int((school or {}).get("cycle_length") or len((user or {}).get("cycle_days") or {}) or 6)
+            nxt_day = ((cur - 1 + delta) % max(1, c_len)) + 1
+            query = f"Day {nxt_day}"
+        else:
+            query = (get_local_now().date() + timedelta(days=delta)).isoformat()
+
+        await interaction.response.defer()
+        payload, runtime_cfg = await asyncio.to_thread(
+            build_user_schedule_payload,
+            self.db,
+            uid,
+            mode="next_school",
+            custom=query,
+            now_dt=get_local_now(),
+        )
+        embed = build_timetable_embed(payload, runtime_cfg)
+        is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+        cal_mode = payload.get("calendar_mode")
+        await interaction.edit_original_response(
+            embed=embed,
+            view=PersistentTimetableView(
+                db=self.db,
+                cooldowns=self.cooldowns,
+                owner_id=uid,
+                active_mode="next_school",
+                calendar_mode=cal_mode,
+                show_publish=bool(is_ephemeral and interaction.guild is not None),
+                show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+            ),
+        )
+
     @discord.ui.button(
-        label="🌀 颱風/校準 Day",
+        label="◀️",
+        style=discord.ButtonStyle.secondary,
+        custom_id="hk_tt:prev_day",
+        row=1,
+    )
+    async def prev_day_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._step_day(interaction, -1)
+
+    @discord.ui.button(
+        label="▶️",
+        style=discord.ButtonStyle.secondary,
+        custom_id="hk_tt:next_day",
+        row=1,
+    )
+    async def next_day_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self._step_day(interaction, 1)
+
+    @discord.ui.button(
+        label="🔎 查日期",
+        style=discord.ButtonStyle.secondary,
+        custom_id="hk_tt:quick_lookup",
+        row=1,
+    )
+    async def quick_lookup_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not _check_card_owner(interaction, self.owner_id):
+            await interaction.response.send_message("請自行敲 `/timetable` 查詢你自己的課表哦！", ephemeral=True)
+            return
+        await interaction.response.send_modal(QuickLookupModal(self.db, self.cooldowns, str(interaction.user.id)))
+
+    @discord.ui.button(
+        label="🌀 校準",
         style=discord.ButtonStyle.secondary,
         custom_id="hk_tt:quick_calibrate",
         row=1,
@@ -231,7 +375,7 @@ class PersistentTimetableView(discord.ui.View):
         await interaction.response.send_modal(CalibrationModal(self.db, uid))
 
     @discord.ui.button(
-        label="📢 公開分享到頻道",
+        label="📢 公開",
         style=discord.ButtonStyle.secondary,
         custom_id="hk_tt:publish_card",
         row=1,
@@ -517,7 +661,7 @@ class TimetableBotClient(discord.Client):
                 mode="next_school",
                 now_dt=current,
             )
-            if payload.get("kind") != "single" or payload.get("not_found"):
+            if payload.get("kind") != "single" or payload.get("not_found") or payload.get("delta_days") != 1:
                 await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
                 stats["skipped"] += 1
                 continue

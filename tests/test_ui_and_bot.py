@@ -8,9 +8,17 @@ from unittest.mock import AsyncMock, patch
 
 import discord
 
-from bot import PersistentTimetableView, TimetableBotClient, _check_card_owner, rotate_log_file_if_needed
+from bot import (
+    PersistentTimetableView,
+    QuickLookupModal,
+    TimetableBotClient,
+    _check_card_owner,
+    _extract_card_cursor,
+    rotate_log_file_if_needed,
+)
 from db import CooldownManager, TimetableDB
 from hk_holidays import BELL_PRESETS, get_default_bell_schedule
+from timetable_parser import parse_ai_json_timetable
 from ui_embeds import build_timetable_embed
 from ui_setup import (
     CalendarMenuView,
@@ -19,6 +27,8 @@ from ui_setup import (
     ConfirmDeleteView,
     CustomBellModal,
     DmPushSettingsView,
+    EditOfflineEventsModal,
+    EditSingleLessonModal,
     ElectivePickerView,
     MoreMenuView,
     OfflineCalendarModal,
@@ -27,6 +37,7 @@ from ui_setup import (
     UploadTimetablePdfModal,
     WebsiteIcsModal,
     apply_demo_profile,
+    build_user_backup_json,
 )
 
 
@@ -278,7 +289,17 @@ class TestUIAndBot(unittest.TestCase):
             self.assertIsNone(view.timeout)
             self.assertTrue(view.is_persistent())
             cids = {getattr(it, "custom_id", None) for it in view.children}
-            self.assertEqual(cids, {"hk_tt:mode_select", "hk_tt:quick_calibrate", "hk_tt:publish_card"})
+            self.assertEqual(
+                cids,
+                {
+                    "hk_tt:mode_select",
+                    "hk_tt:prev_day",
+                    "hk_tt:next_day",
+                    "hk_tt:quick_lookup",
+                    "hk_tt:quick_calibrate",
+                    "hk_tt:publish_card",
+                },
+            )
             sel_default = [it for it in view.children if isinstance(it, discord.ui.Select)][0]
             self.assertEqual(len(sel_default.options), 6)
             self.assertIn("refresh", [o.value for o in sel_default.options])
@@ -291,7 +312,16 @@ class TestUIAndBot(unittest.TestCase):
                 show_publish=False,
             )
             cids_off = {getattr(it, "custom_id", None) for it in view_offline_dm.children}
-            self.assertEqual(cids_off, {"hk_tt:mode_select", "hk_tt:quick_calibrate"})
+            self.assertEqual(
+                cids_off,
+                {
+                    "hk_tt:mode_select",
+                    "hk_tt:prev_day",
+                    "hk_tt:next_day",
+                    "hk_tt:quick_lookup",
+                    "hk_tt:quick_calibrate",
+                },
+            )
             sel_off = [it for it in view_offline_dm.children if isinstance(it, discord.ui.Select)][0]
             self.assertNotIn("refresh", [o.value for o in sel_off.options])
 
@@ -767,6 +797,113 @@ class TestUIAndBot(unittest.TestCase):
             self.assertTrue(rotate_log_file_if_needed(fake_log, max_bytes=1024))
             self.assertEqual(fake_log.stat().st_size, 0)
             self.assertEqual((Path(self.tmpdir.name) / "bot.log.1").stat().st_size, 2048)
+
+        asyncio.run(_run())
+
+    def test_card_day_step_quick_lookup_offline_events_single_lesson_and_backup_roundtrip(self) -> None:
+        class _Resp:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+                self.edits: list[dict] = []
+                self.deferred = False
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.sent.append({"content": content, **kwargs})
+
+            async def edit_message(self, content: str = "", **kwargs) -> None:
+                self.edits.append({"content": content, **kwargs})
+
+            async def defer(self, **kwargs) -> None:
+                self.deferred = True
+
+        class _Inter:
+            def __init__(self, uid: str, *, message: object | None = None, guild: object | None = None) -> None:
+                self.user = types.SimpleNamespace(id=uid)
+                self.guild = guild
+                self.message = message
+                self.response = _Resp()
+
+            async def edit_original_response(self, **kwargs) -> None:
+                self.response.edits.append(kwargs)
+
+        async def _run() -> None:
+            apply_demo_profile(self.db, "u_opt")
+
+            # 1. EditOfflineEventsModal pre-fills and saves holidays/exams/compressed dates
+            ev_modal = EditOfflineEventsModal(self.db, self.cooldowns, "u_opt")
+            ev_modal.holidays_input._value = "2026-12-21..2027-01-01 聖誕假期"
+            ev_modal.exams_input._value = "2027-01-04..2027-01-12 上學期考試"
+            ev_modal.compressed_input._value = "2026-12-18 聖誕聯歡壓縮課表"
+            inter_ev = _Inter("u_opt")
+            await ev_modal.on_submit(inter_ev)
+            self.assertIn("校曆特別日程已更新", inter_ev.response.edits[0]["content"])
+            sch = self.db.get_school(self.db.get_user("u_opt")["school_key"])
+            self.assertIsNotNone(sch)
+            self.assertEqual(len(sch["offline_config"]["exams"]), 1)
+            self.assertEqual(len(sch["offline_config"]["compressed"]), 1)
+
+            # 2. EditSingleLessonModal edits period, sets tip, and deletes period
+            ed_lesson = EditSingleLessonModal(self.db, self.cooldowns, "u_opt")
+            ed_lesson.target_slot._value = "Day 1 P2"
+            ed_lesson.subject_or_tip._value = "PHY"
+            ed_lesson.teacher_room._value = "T09 P.LAB"
+            await ed_lesson.on_submit(_Inter("u_opt"))
+            u_after = self.db.get_user("u_opt")
+            p2 = [x for x in u_after["cycle_days"]["1"] if x["period"] == 2][0]
+            self.assertEqual(p2["subject"], "PHY")
+            self.assertEqual(p2["teacher"], "T09")
+            self.assertEqual(p2["room"], "P.LAB")
+
+            ed_tip = EditSingleLessonModal(self.db, self.cooldowns, "u_opt")
+            ed_tip.target_slot._value = "Day 2 提醒"
+            ed_tip.subject_or_tip._value = "記得帶計算機！"
+            ed_tip.teacher_room._value = ""
+            await ed_tip.on_submit(_Inter("u_opt"))
+            self.assertEqual(self.db.get_user("u_opt")["day_tips"]["2"], "記得帶計算機！")
+
+            ed_del = EditSingleLessonModal(self.db, self.cooldowns, "u_opt")
+            ed_del.target_slot._value = "Day 1 P2"
+            ed_del.subject_or_tip._value = ""
+            ed_del.teacher_room._value = ""
+            await ed_del.on_submit(_Inter("u_opt"))
+            self.assertFalse(any(x["period"] == 2 for x in self.db.get_user("u_opt")["cycle_days"]["1"]))
+
+            # 3. Backup JSON export round-trips cleanly via parse_ai_json_timetable
+            more_v = MoreMenuView(self.db, self.cooldowns, "u_opt")
+            inter_exp = _Inter("u_opt", guild=None)
+            await more_v._on_export_backup(inter_exp)
+            self.assertIsInstance(inter_exp.response.sent[0]["file"], discord.File)
+            raw_backup = build_user_backup_json(self.db.get_user("u_opt"))
+            parsed_bk = parse_ai_json_timetable(raw_backup)
+            self.assertTrue(parsed_bk["ok"])
+            self.assertEqual(parsed_bk["template"]["day_tips"]["2"], "記得帶計算機！")
+
+            # 4. Persistent card ◀️/▶️ stepping + QuickLookupModal
+            msg_date = types.SimpleNamespace(
+                embeds=[types.SimpleNamespace(footer=types.SimpleNamespace(text="📅 2026-12-07 · 🌐 離線"))],
+                flags=types.SimpleNamespace(ephemeral=False),
+                interaction_metadata=types.SimpleNamespace(user=types.SimpleNamespace(id="u_opt")),
+            )
+            self.assertEqual(_extract_card_cursor(msg_date)[0], "date")
+            pt_view = PersistentTimetableView(db=self.db, cooldowns=self.cooldowns, owner_id="u_opt")
+            inter_nxt = _Inter("u_opt", message=msg_date)
+            await pt_view.next_day_btn.callback(inter_nxt)
+            self.assertIn("📅 2026-12-08", inter_nxt.response.edits[0]["embed"].footer.text)
+
+            msg_cycle = types.SimpleNamespace(
+                embeds=[types.SimpleNamespace(footer=types.SimpleNamespace(text="🏷️ Day 1 · 🌐 離線"))],
+                flags=types.SimpleNamespace(ephemeral=False),
+                interaction_metadata=types.SimpleNamespace(user=types.SimpleNamespace(id="u_opt")),
+            )
+            inter_prev_cyc = _Inter("u_opt", message=msg_cycle)
+            await pt_view.prev_day_btn.callback(inter_prev_cyc)
+            self.assertIn("🏷️ Day 6", inter_prev_cyc.response.edits[0]["embed"].footer.text)
+
+            ql = QuickLookupModal(self.db, self.cooldowns, "u_opt")
+            ql.query_input._value = "Day 2"
+            inter_ql = _Inter("u_opt", message=msg_date)
+            await ql.on_submit(inter_ql)
+            self.assertIn("Day 2", inter_ql.response.edits[0]["embed"].title)
 
         asyncio.run(_run())
 

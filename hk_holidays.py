@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 hk_holidays.py
-Built-in Hong Kong statutory public holiday presets (2025-2027), common HK secondary
+Built-in Hong Kong statutory public holiday presets (2025-2028), common HK secondary
 school subject metadata, and default regular/compressed bell schedule presets.
 All data here is generic Hong Kong public information with zero personal/school PII.
 """
@@ -37,6 +37,19 @@ HK_PUBLIC_HOLIDAYS: list[dict[str, str]] = [
     {"start": "2027-05-13", "end": "2027-05-13", "label": "佛誕 (Birthday of the Buddha)"},
     {"start": "2027-06-09", "end": "2027-06-09", "label": "端午節 (Tuen Ng Festival)"},
     {"start": "2027-07-01", "end": "2027-07-01", "label": "香港特區成立紀念日 (HKSAR Establishment Day)"},
+    # 2027-2028 School Year
+    {"start": "2027-09-16", "end": "2027-09-16", "label": "中秋節翌日 (Day following Mid-Autumn)"},
+    {"start": "2027-10-01", "end": "2027-10-01", "label": "國慶日 (National Day)"},
+    {"start": "2027-10-08", "end": "2027-10-08", "label": "重陽節 (Chung Yeung Festival)"},
+    {"start": "2027-12-25", "end": "2027-12-27", "label": "聖誕節假期 (Christmas Holiday)"},
+    {"start": "2028-01-01", "end": "2028-01-01", "label": "元旦 (New Year's Day)"},
+    {"start": "2028-01-26", "end": "2028-01-28", "label": "農曆新年 (Lunar New Year)"},
+    {"start": "2028-04-04", "end": "2028-04-04", "label": "清明節 (Ching Ming Festival)"},
+    {"start": "2028-04-14", "end": "2028-04-17", "label": "復活節假期 (Easter Holiday)"},
+    {"start": "2028-05-01", "end": "2028-05-01", "label": "勞動節 (Labour Day)"},
+    {"start": "2028-05-02", "end": "2028-05-02", "label": "佛誕 (Birthday of the Buddha)"},
+    {"start": "2028-05-29", "end": "2028-05-29", "label": "端午節翌日 (Day following Tuen Ng)"},
+    {"start": "2028-07-01", "end": "2028-07-01", "label": "香港特區成立紀念日 (HKSAR Establishment Day)"},
 ]
 
 DEFAULT_SUBJECTS: dict[str, dict[str, str]] = {
@@ -152,7 +165,7 @@ BELL_PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "hk_9p": {
-        "label": "標準 9 節制（08:15–15:40 · 壓縮 13:00 完課）",
+        "label": "標準 9 節制（08:15–15:40 · 壓縮 12:57 完課）",
         "regular": {
             "assembly": "08:00-08:15",
             "morning_label": "☀️ 上午課表（P1–P6）",
@@ -173,12 +186,12 @@ BELL_PRESETS: dict[str, dict[str, Any]] = {
         },
         "compressed": {
             "assembly": "08:00-08:15",
-            "summary_note": "已按壓縮時間表排時（每節 28 分鐘 · 13:00 完課）",
-            "dismissal_hm": [13, 0],
+            "summary_note": "已按壓縮時間表排時（每節 28 分鐘 · 12:57 完課）",
+            "dismissal_hm": [12, 57],
             "sections": [
                 {"label": "☀️ 第一段（P1–P3）", "periods": [1, 2, 3]},
                 {"label": "🌤️ 第二段（P4–P6）", "periods": [4, 5, 6]},
-                {"label": "🕛 第三段（P7–P9 · 13:00 完課）", "periods": [7, 8, 9]},
+                {"label": "🕛 第三段（P7–P9 · 12:57 完課）", "periods": [7, 8, 9]},
             ],
             "periods": {
                 "1": "08:15-08:43",
