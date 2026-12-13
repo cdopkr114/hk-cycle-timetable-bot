@@ -962,11 +962,11 @@ class CalendarSearchModal(discord.ui.Modal):
         lang = _user_lang(self.db, self.user_id)
         q = self.query_input.value.strip()
         yr = (self.year_input.value or "").strip()
-        ics_matches = self.db.search_ics_schools(q, limit=15)
-        snaps = self.db.search_calendar_snapshots(q, academic_year=yr, limit=15)
+        dir_matches = self.db.search_directory_schools(q, limit=18)
+        snaps = self.db.search_calendar_snapshots(q, academic_year=yr, limit=12)
         if not snaps and yr:
-            snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=15)
-        total_found = len(ics_matches) + len(snaps)
+            snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=12)
+        total_found = len(dir_matches) + len(snaps)
         if total_found == 0:
             await interaction.response.edit_message(
                 content=tr(
@@ -983,8 +983,8 @@ class CalendarSearchModal(discord.ui.Modal):
         await interaction.response.edit_message(
             content=tr(
                 lang,
-                f"🏫 找到 `{total_found}` 份相關學校校曆（官網 `.ics` `{len(ics_matches)}` 間 · 校曆快照 `{len(snaps)}` 份），請從下方下拉選單點選一秒綁定：",
-                f"🏫 Found `{total_found}` matching calendar(s) (`{len(ics_matches)}` live `.ics` · `{len(snaps)}` snapshot(s)) — pick one below to bind instantly:",
+                f"🏫 找到 `{total_found}` 份相關學校校曆（校曆目錄 `{len(dir_matches)}` 間 · 校曆快照 `{len(snaps)}` 份），請從下方下拉選單點選一秒綁定：",
+                f"🏫 Found `{total_found}` matching calendar(s) (`{len(dir_matches)}` directory schools · `{len(snaps)}` snapshot(s)) — pick one below to bind instantly:",
             ),
             embed=None,
             view=CalendarSnapshotPickerView(
@@ -992,7 +992,7 @@ class CalendarSearchModal(discord.ui.Modal):
                 self.cooldowns,
                 self.user_id,
                 snaps,
-                ics_schools=ics_matches,
+                ics_schools=dir_matches,
             ),
         )
 
@@ -2425,19 +2425,52 @@ class CalendarSnapshotPickerView(discord.ui.View):
         self.back_lib_btn.label = tr(lang, "⬅️ 返回校曆庫", "⬅️ Cal Library")
         self.home_btn.label = tr(lang, "🏠 返回設定主頁", "🏠 Home")
         options: list[discord.SelectOption] = []
-        for sch in (ics_schools or [])[:15]:
+        for sch in (ics_schools or [])[:18]:
             s_name = sch.get("name") or sch.get("short_name") or sch["school_key"]
             c_len = int(sch.get("cycle_length") or 6)
             days_cnt = len(sch.get("cache_cycle_days") or {})
+            ev_cnt = len(sch.get("cache_events") or {})
+            mode = sch.get("calendar_mode")
+            if sch.get("cycle_ics_url"):
+                badge = "🌐"
+                desc = tr(
+                    lang,
+                    f"官網即時 .ics · Day 1–{c_len}（已快取 {days_cnt} 天循環日）",
+                    f"Live .ics · Day 1–{c_len} ({days_cnt} cached cycle days)",
+                )
+            elif sch.get("events_ics_url"):
+                badge = "📅"
+                if mode == "weekly":
+                    desc = tr(
+                        lang,
+                        f"官網活動 .ics · 固定週一至五（已快取 {ev_cnt} 條活動／假期）",
+                        f"Events .ics · Mon–Fri ({ev_cnt} cached holidays/events)",
+                    )
+                else:
+                    desc = tr(
+                        lang,
+                        f"官網活動 .ics · 循環周＋官方假期（已快取 {ev_cnt} 條活動）",
+                        f"Events .ics · Cycle + official holidays ({ev_cnt} events)",
+                    )
+            else:
+                badge = "🔗"
+                if mode == "weekly":
+                    desc = tr(
+                        lang,
+                        "官網動態校曆 · 固定週一至五（附官網校曆連結）",
+                        "Web Calendar · Mon–Fri (with official calendar URL)",
+                    )
+                else:
+                    desc = tr(
+                        lang,
+                        "官網動態校曆 · 離線循環（綁定後點校準設 Day X）",
+                        "Web Calendar · Cycle (tap Calibrate for Day X)",
+                    )
             options.append(
                 discord.SelectOption(
-                    label=f"🌐 {s_name}"[:100],
+                    label=f"{badge} {s_name}"[:100],
                     value=f"ics:{sch['school_key']}",
-                    description=tr(
-                        lang,
-                        f"官網即時 .ics · Day 1–{c_len}（已快取 {days_cnt} 天循環日）",
-                        f"Live .ics · Day 1–{c_len} ({days_cnt} cached cycle days)",
-                    )[:100],
+                    description=desc[:100],
                 )
             )
         remaining = max(0, 25 - len(options))
@@ -2478,12 +2511,48 @@ class CalendarSnapshotPickerView(discord.ui.View):
                 return
             embed, _ = _dashboard_for_user(self.db, self.user_id)
             days_cnt = len(bound.get("cache_cycle_days") or {})
-            await interaction.response.edit_message(
-                content=tr(
+            ev_cnt = len(bound.get("cache_events") or {})
+            mode = bound.get("calendar_mode")
+            page_url = bound.get("calendar_page_url") or ""
+            if bound.get("cycle_ics_url"):
+                msg = tr(
                     lang,
                     f"✅ **已一鍵綁定官網即時校曆！**（**{bound['name']}** · Day 1–{bound['cycle_length']} · 已快取 `{days_cnt}` 天循環日）",
                     f"✅ **Bound live `.ics` school calendar!** (**{bound['name']}** · Day 1–{bound['cycle_length']} · `{days_cnt}` cached cycle days)",
-                ),
+                )
+            elif bound.get("events_ics_url"):
+                if mode == "weekly":
+                    msg = tr(
+                        lang,
+                        f"✅ **已綁定官網活動 `.ics`（固定週一至五）！**（**{bound['name']}** · 已載入 `{ev_cnt}` 條官方假期與活動，立即生效！）",
+                        f"✅ **Bound official events `.ics` (Fixed Mon–Fri)!** (**{bound['name']}** · `{ev_cnt}` official holidays & events loaded!)",
+                    )
+                else:
+                    msg = tr(
+                        lang,
+                        f"✅ **已綁定官網活動 `.ics`！**（**{bound['name']}** · 已載入 `{ev_cnt}` 條官方假期與活動）\n"
+                        "💡 因貴校 `.ics` 未標註 Day 1–N，點 **「📅 管理校曆 → 🌀 颱風校準」** 設定今天是 Day X 即可自動推算循環日！",
+                        f"✅ **Bound official events `.ics`!** (**{bound['name']}** · `{ev_cnt}` official holidays & events loaded)\n"
+                        "💡 Tap **`📅 Manage Cal → 🌀 Calibrate`** once to set today's Day X for cycle calculation!",
+                    )
+            else:
+                url_note = f"\n🌐 {page_url}" if page_url else ""
+                if mode == "weekly":
+                    msg = tr(
+                        lang,
+                        f"✅ **已綁定學校（固定週一至五）！**（**{bound['name']}** · 已套用香港公眾假期）{url_note}",
+                        f"✅ **Bound school (Fixed Mon–Fri)!** (**{bound['name']}** · HK public holidays enabled){url_note}",
+                    )
+                else:
+                    msg = tr(
+                        lang,
+                        f"✅ **已綁定學校官網校曆目錄！**（**{bound['name']}**）{url_note}\n"
+                        "💡 點 **「📅 管理校曆 → 🌀 颱風校準」** 設定今天是 Day X 即可自動推算循環日（亦可點「✏️ 假期與考試」補充校假）！",
+                        f"✅ **Bound school from directory!** (**{bound['name']}**){url_note}\n"
+                        "💡 Tap **`📅 Manage Cal → 🌀 Calibrate`** once to set today's Day X (or **`✏️ Holidays`** to add school holidays)!",
+                    )
+            await interaction.response.edit_message(
+                content=msg,
                 embed=embed,
                 view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
             )
@@ -2683,9 +2752,9 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
         lang = _user_lang(db, self.user_id)
         self.lang = lang
         snap_count = db.count_calendar_snapshots()
-        ics_count = db.count_ics_schools()
+        dir_counts = db.count_directory_schools()
 
-        if snap_count + ics_count > 0:
+        if snap_count + dir_counts["total"] > 0:
             search_btn = discord.ui.Button(label=tr(lang, "🔎 搜尋校曆庫", "🔎 Search"), style=discord.ButtonStyle.primary, row=0)
             search_btn.callback = self._on_search  # type: ignore[method-assign]
             self.add_item(search_btn)
@@ -2959,22 +3028,33 @@ class DmPushSettingsView(discord.ui.View):
 
 def _format_bound_school_banner(school: dict[str, Any], lang: str = "zh-Hant") -> str:
     mode = school.get("calendar_mode")
+    has_ev_ics = bool(school.get("events_ics_url"))
     if mode == "weekly":
-        mode_desc = tr(lang, "固定星期一至五（小學／固定週）", "Fixed Weekly (Primary Mon–Fri)")
+        mode_desc = (
+            tr(lang, "固定星期一至五＋官網活動 .ics", "Fixed Weekly (Mon–Fri) + Live Events .ics")
+            if has_ev_ics
+            else tr(lang, "固定星期一至五（小學／固定週）", "Fixed Weekly (Primary Mon–Fri)")
+        )
     elif mode == "odd_even":
         mode_desc = tr(lang, "固定單雙周 (Week A/B)", "Fixed Odd/Even (Week A/B)")
     elif mode == "snapshot":
         mode_desc = tr(lang, f"校曆快照 · Day 1–{school['cycle_length']}", f"Snapshot · Day 1–{school['cycle_length']}")
     elif mode == "offline":
-        mode_desc = tr(lang, f"離線循環周 · Day 1–{school['cycle_length']}", f"Offline Cycle · Day 1–{school['cycle_length']}")
+        mode_desc = (
+            tr(lang, f"離線循環周 · Day 1–{school['cycle_length']}＋官網活動 .ics", f"Cycle Day 1–{school['cycle_length']} + Live Events .ics")
+            if has_ev_ics
+            else tr(lang, f"離線循環周 · Day 1–{school['cycle_length']}", f"Offline Cycle · Day 1–{school['cycle_length']}")
+        )
     else:
         mode_desc = tr(lang, f"官網 .ics · Day 1–{school['cycle_length']}", f"Live .ics · Day 1–{school['cycle_length']}")
     name = school.get("name") or school.get("short_name") or tr(lang, "已綁定學校", "Bound School")
+    page_url = (school.get("calendar_page_url") or "").strip()
+    url_line = f"\n🌐 {page_url}" if (page_url and mode in ("weekly", "offline")) else ""
     return tr(
         lang,
-        f"📅 **目前已綁定校曆**：**{name}**（{mode_desc}）\n"
+        f"📅 **目前已綁定校曆**：**{name}**（{mode_desc}）{url_line}\n"
         "如需刷新、颱風停課後手動校準，或更換其他學校校曆，請點下方按鈕：",
-        f"📅 **Bound Calendar**: **{name}** ({mode_desc})\n"
+        f"📅 **Bound Calendar**: **{name}** ({mode_desc}){url_line}\n"
         "Use the buttons below to refresh, calibrate after typhoon suspensions, edit holidays, or switch calendars:",
     )
 
@@ -3084,6 +3164,11 @@ class CalendarMenuView(_OwnerScopedSubMenu):
                 refresh_btn.callback = self._on_refresh  # type: ignore[method-assign]
                 self.add_item(refresh_btn)
 
+                if school.get("events_ics_url"):
+                    refresh_btn = discord.ui.Button(label=tr(lang, "🔄 刷新校曆", "🔄 Refresh"), style=discord.ButtonStyle.primary, row=0)
+                    refresh_btn.callback = self._on_refresh  # type: ignore[method-assign]
+                    self.add_item(refresh_btn)
+
                 cal_btn = discord.ui.Button(label=tr(lang, "🌀 颱風校準", "🌀 Calibrate"), style=discord.ButtonStyle.primary, row=0)
                 cal_btn.callback = self._on_calibrate  # type: ignore[method-assign]
                 self.add_item(cal_btn)
@@ -3096,6 +3181,11 @@ class CalendarMenuView(_OwnerScopedSubMenu):
                 back_btn.callback = self._on_back  # type: ignore[method-assign]
                 self.add_item(back_btn)
             else:
+                if school.get("events_ics_url"):
+                    refresh_btn = discord.ui.Button(label=tr(lang, "🔄 刷新校曆", "🔄 Refresh"), style=discord.ButtonStyle.primary, row=0)
+                    refresh_btn.callback = self._on_refresh  # type: ignore[method-assign]
+                    self.add_item(refresh_btn)
+
                 cal_btn = discord.ui.Button(label=tr(lang, "🌀 颱風校準", "🌀 Calibrate"), style=discord.ButtonStyle.primary, row=0)
                 cal_btn.callback = self._on_calibrate  # type: ignore[method-assign]
                 self.add_item(cal_btn)
@@ -3152,8 +3242,8 @@ class CalendarMenuView(_OwnerScopedSubMenu):
     async def _on_cal_library(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         snap_count = self.db.count_calendar_snapshots()
-        ics_count = self.db.count_ics_schools()
-        if snap_count + ics_count == 0:
+        dir_counts = self.db.count_directory_schools()
+        if snap_count + dir_counts["total"] == 0:
             lib_content = tr(
                 lang,
                 "🏫 **校級校曆庫**：目前尚未收錄校曆，請點「📋 校曆 Prompt」用免費 AI 轉 JSON，成為本校第一位建檔同學！",
@@ -3162,8 +3252,8 @@ class CalendarMenuView(_OwnerScopedSubMenu):
         else:
             lib_content = tr(
                 lang,
-                f"🏫 **校級校曆庫**（已收錄 `{ics_count}` 間官網 `.ics` 學校 · `{snap_count}` 份校曆快照，點「🔎 搜尋校曆庫」輸入校名或網址即可 1 秒綁定）：",
-                f"🏫 **School Calendar Library** (`{ics_count}` live `.ics` schools · `{snap_count}` snapshot(s) — tap **`🔎 Search`** to find and bind your school in 1 second):",
+                f"🏫 **校級校曆庫**（已收錄循環 `.ics` `{dir_counts['ics_cycle']}` 間 · 活動 `.ics` `{dir_counts['ics_events']}` 間 · 官網動態校曆 `{dir_counts['web_calendar']}` 間 · 校曆快照 `{snap_count}` 份；點「🔎 搜尋校曆庫」輸入校名或網址即可 1 秒綁定）：",
+                f"🏫 **School Calendar Library** (`{dir_counts['ics_cycle']}` live `.ics` · `{dir_counts['ics_events']}` events `.ics` · `{dir_counts['web_calendar']}` web calendars · `{snap_count}` snapshot(s) — tap **`🔎 Search`** to find and bind your school in 1 second):",
             )
         await interaction.response.edit_message(
             content=lib_content,

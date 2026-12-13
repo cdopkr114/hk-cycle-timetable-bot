@@ -662,7 +662,7 @@ def _clean_school_title(raw_title: str) -> str:
     return cleaned[:64]
 
 
-def discover_school_ics(raw_url: str) -> dict[str, Any]:
+def discover_school_ics(raw_url: str, *, include_partial: bool = False) -> dict[str, Any]:
     """
     Auto-discover public cycle & event .ics feeds from either:
     - a direct .ics URL
@@ -715,6 +715,23 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
         events = parse_ics_events(body)
         cycle_days = _extract_cycle_days_from_events(events)
         if not cycle_days:
+            if include_partial and events:
+                parsed = urllib.parse.urlsplit(final_url)
+                host_label = parsed.hostname or "School"
+                ev_ranges = _build_event_ranges(events)
+                return {
+                    "source_type": "ics_events",
+                    "school_key": make_school_key(final_url),
+                    "name_hint": host_label,
+                    "calendar_page_url": final_url,
+                    "cycle_ics_url": "",
+                    "events_ics_url": final_url,
+                    "cycle_length": 6,
+                    "cycle_days_count": 0,
+                    "events_count": len(ev_ranges),
+                    "cycle_days": {},
+                    "event_ranges": ev_ranges,
+                }
             raise ValueError(
                 "已成功讀取該 `.ics` 日曆檔，但裡面沒有標註 `Day 1–N` 循環日；"
                 "若此連結僅含假期／活動，建議改用「📆 離線循環」或「🗓️ 單雙周」。"
@@ -723,6 +740,7 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
         parsed = urllib.parse.urlsplit(final_url)
         host_label = parsed.hostname or "School"
         return {
+            "source_type": "ics_cycle",
             "school_key": make_school_key(final_url),
             "name_hint": host_label,
             "calendar_page_url": final_url,
@@ -791,6 +809,24 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
                 "💡 建議下載該 PDF 後點下方 **「🏫 校曆庫 → 📋 校曆 Prompt」** 交給免費 AI 轉 JSON 建檔，或直接點 **「📆 離線循環」** 10 秒設定！"
             )
         if found_calendar_subpages:
+            if include_partial:
+                title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+                page_title = _clean_school_title(title_m.group(1)) if title_m else ""
+                parsed = urllib.parse.urlsplit(found_calendar_subpages[0])
+                host_name = parsed.hostname or "School"
+                return {
+                    "source_type": "web_calendar",
+                    "school_key": make_school_key(found_calendar_subpages[0]),
+                    "name_hint": page_title or host_name,
+                    "calendar_page_url": found_calendar_subpages[0],
+                    "cycle_ics_url": "",
+                    "events_ics_url": "",
+                    "cycle_length": 6,
+                    "cycle_days_count": 0,
+                    "events_count": 0,
+                    "cycle_days": {},
+                    "event_ranges": [],
+                }
             raise ValueError(
                 f"已找到貴校校曆網頁（{found_calendar_subpages[0]}），但該頁採用網頁動態排版而非公開 `.ics` 訂閱源。\n"
                 "💡 建議直接點下方 **「📆 離線循環」**（10 秒免官網設定），或把校曆截圖交給 **「🏫 校曆庫 → 📋 校曆 Prompt」** 建檔！"
@@ -818,6 +854,29 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
     if not cycle_entries:
         total_events = sum(len(item[1]) for item in probed)
         if total_events > 0:
+            if include_partial:
+                non_empty = [item for item in probed if item[1]]
+                school_specific = [item for item in non_empty if "holiday%40group.v.calendar.google.com" not in item[0].lower()]
+                pick_pool = school_specific or non_empty
+                ev_url, raw_evs, _ = max(pick_pool, key=lambda x: len(x[1]))
+                ev_ranges = _build_event_ranges(raw_evs)
+                title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+                page_title = _clean_school_title(title_m.group(1)) if title_m else ""
+                parsed = urllib.parse.urlsplit(final_url)
+                host_name = parsed.hostname or "School"
+                return {
+                    "source_type": "ics_events",
+                    "school_key": make_school_key(ev_url),
+                    "name_hint": page_title or host_name,
+                    "calendar_page_url": final_url,
+                    "cycle_ics_url": "",
+                    "events_ics_url": ev_url,
+                    "cycle_length": 6,
+                    "cycle_days_count": 0,
+                    "events_count": len(ev_ranges),
+                    "cycle_days": {},
+                    "event_ranges": ev_ranges,
+                }
             raise ValueError(
                 f"已成功讀取貴校公開日曆（共 `{total_events}` 條活動／假期），但該日曆沒有標註 `Day 1–N` 循環日。"
             )
@@ -844,6 +903,7 @@ def discover_school_ics(raw_url: str) -> dict[str, Any]:
     cycle_len = max(best_cycle_days.values())
 
     return {
+        "source_type": "ics_cycle",
         "school_key": make_school_key(cycle_ics_url),
         "name_hint": name_hint,
         "calendar_page_url": final_url,
@@ -909,44 +969,81 @@ def sync_school_calendar(
             "last_error": tr(lang, "找不到學校資料", "School record not found"),
         }
 
-    if school["calendar_mode"] == "offline":
-        return {
-            "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": tr(lang, "離線循環推算引擎（免官網）", "Offline Cycle Engine"),
-            "cycle_days_count": 0,
-            "event_ranges_count": 0,
-            "cycle_days": {},
-            "event_ranges": [],
-            "live_ok": True,
-            "last_error": "",
-        }
-
-    if school["calendar_mode"] == "odd_even":
-        return {
-            "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": tr(lang, "固定單雙周推算引擎（Week A / B）", "Fixed Odd/Even Engine (Week A / B)"),
-            "cycle_days_count": 0,
-            "event_ranges_count": 0,
-            "cycle_days": {},
-            "event_ranges": [],
-            "live_ok": True,
-            "last_error": "",
-        }
-
-    if school["calendar_mode"] == "weekly":
-        return {
-            "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": tr(lang, "固定星期一至五（小學／固定週）", "Fixed Weekly Engine (Mon–Fri)"),
-            "cycle_days_count": 0,
-            "event_ranges_count": 0,
-            "cycle_days": {},
-            "event_ranges": [],
-            "live_ok": True,
-            "last_error": "",
-        }
-
     cached_days = school.get("cache_cycle_days") or {}
     cached_events = school.get("cache_events") or []
+    ttl = int(school.get("cache_ttl_seconds") or 21600)
+    now_ts = time.time()
+
+    if school["calendar_mode"] in ("offline", "odd_even", "weekly"):
+        mode_labels = {
+            "offline": tr(lang, "離線循環推算引擎（免官網）", "Offline Cycle Engine"),
+            "odd_even": tr(lang, "固定單雙周推算引擎（Week A / B）", "Fixed Odd/Even Engine (Week A / B)"),
+            "weekly": tr(lang, "固定星期一至五（小學／固定週）", "Fixed Weekly Engine (Mon–Fri)"),
+        }
+        events_url = (school.get("events_ics_url") or "").strip()
+        if not events_url:
+            return {
+                "synced_at_ts": school["synced_at_ts"],
+                "synced_at_local": mode_labels[school["calendar_mode"]],
+                "cycle_days_count": 0,
+                "event_ranges_count": len(cached_events),
+                "cycle_days": {},
+                "event_ranges": cached_events,
+                "live_ok": True,
+                "last_error": "",
+            }
+        # Hybrid mode: offline/weekly/odd_even schedule + live official events/holidays .ics feed
+        if (
+            not force
+            and school.get("synced_at_ts")
+            and (now_ts - float(school["synced_at_ts"])) < ttl
+            and cached_events
+        ):
+            return {
+                "synced_at_ts": school["synced_at_ts"],
+                "synced_at_local": school.get("synced_at_local") or tr(lang, "官網活動 .ics 快取", "Events .ics Cached"),
+                "cycle_days_count": 0,
+                "event_ranges_count": len(cached_events),
+                "cycle_days": {},
+                "event_ranges": cached_events,
+                "live_ok": True,
+                "last_error": "",
+            }
+        try:
+            ev_res = safe_fetch_text(events_url, max_bytes=MAX_ICS_BYTES)
+            ev_ranges = _build_event_ranges(parse_ics_events(ev_res.body))
+            if not ev_ranges and cached_events:
+                ev_ranges = cached_events
+            synced_local = get_local_now().strftime("%Y-%m-%d %H:%M HKT")
+            db.update_school_cache(
+                school_key,
+                cycle_days={},
+                event_ranges=ev_ranges,
+                synced_at_ts=now_ts,
+                synced_at_local=synced_local,
+                last_error="",
+            )
+            return {
+                "synced_at_ts": now_ts,
+                "synced_at_local": synced_local,
+                "cycle_days_count": 0,
+                "event_ranges_count": len(ev_ranges),
+                "cycle_days": {},
+                "event_ranges": ev_ranges,
+                "live_ok": True,
+                "last_error": "",
+            }
+        except Exception as err:
+            return {
+                "synced_at_ts": float(school.get("synced_at_ts") or 0),
+                "synced_at_local": school.get("synced_at_local") or mode_labels[school["calendar_mode"]],
+                "cycle_days_count": 0,
+                "event_ranges_count": len(cached_events),
+                "cycle_days": {},
+                "event_ranges": cached_events,
+                "live_ok": False,
+                "last_error": str(err)[:160],
+            }
 
     if school["calendar_mode"] == "snapshot":
         return {
@@ -959,9 +1056,6 @@ def sync_school_calendar(
             "live_ok": True,
             "last_error": "",
         }
-
-    ttl = int(school.get("cache_ttl_seconds") or 21600)
-    now_ts = time.time()
 
     if (
         not force
@@ -1527,7 +1621,7 @@ def get_day_info(
             d,
             offline_cfg,
             calibration=calibration,
-            ics_events=[],
+            ics_events=event_ranges,
         )
         calibration_applied = bool(is_cal_active or is_cal_suspended)
     elif calendar_mode == "snapshot":

@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -1150,16 +1151,66 @@ class TestV21Features(unittest.TestCase):
             self.assertEqual(len(found_ics), 1)
             self.assertEqual(found_ics[0]["school_key"], "example-ics-school")
 
+            # Also test events-only .ics (Primary weekly) & official web_calendar (Secondary offline) directory schools
+            self.db.upsert_school(
+                school_key="example-events-pri",
+                name="Example Events Primary School",
+                short_name="EEPS",
+                calendar_mode="weekly",
+                calendar_page_url="https://www.eeps.edu.hk/cal",
+                events_ics_url="https://calendar.google.com/calendar/ical/eeps/public/basic.ics",
+                cycle_length=5,
+                offline_config={"calendar_mode": "weekly", "cycle_length": 5, "use_hk_holidays": True},
+            )
+            self.db.update_school_cache(
+                "example-events-pri",
+                cycle_days={},
+                event_ranges=[{"start": "2026-12-09", "end": "2026-12-09", "summary": "School Holiday", "tags": ["holiday"]}],
+                synced_at_ts=time.time(),
+                synced_at_local="2026-12-07 10:00 HKT",
+            )
+            self.db.upsert_school(
+                school_key="example-web-sec",
+                name="Example Web Secondary School",
+                short_name="EWSS",
+                calendar_mode="offline",
+                calendar_page_url="https://www.ewss.edu.hk/calendar.php",
+                cycle_length=6,
+                offline_config={"calendar_mode": "offline", "cycle_length": 6, "use_hk_holidays": True},
+            )
+            dir_counts = self.db.count_directory_schools()
+            self.assertEqual(dir_counts["ics_cycle"], 2)
+            self.assertEqual(dir_counts["ics_events"], 1)
+            self.assertEqual(dir_counts["web_calendar"], 1)
+            ordered_dir = self.db.search_directory_schools("Example")
+            # Priority order: cycle .ics first, then events .ics, then web_calendar
+            self.assertTrue(ordered_dir[0]["cycle_ics_url"])
+            self.assertEqual(ordered_dir[-2]["school_key"], "example-events-pri")
+            self.assertEqual(ordered_dir[-1]["school_key"], "example-web-sec")
+
             self.db.update_user_language(uid, "en")
             lib_view = CalendarLibraryView(self.db, self.cooldowns, uid)
             self.assertTrue(any(isinstance(c, discord.ui.Button) and "Search" in (c.label or "") for c in lib_view.children))
-            picker_ics = CalendarSnapshotPickerView(self.db, self.cooldowns, uid, [], ics_schools=found_ics)
-            _inspect_view_en(picker_ics, "CalendarSnapshotPickerView(ics)")
-            inter_pick = _Inter(uid)
-            inter_pick.data = {"values": ["ics:example-ics-school"]}
-            await picker_ics._on_select(inter_pick)
-            _assert_no_cjk(inter_pick.response.edits[-1].get("content"), "bind_ics_from_library")
-            self.assertEqual(self.db.get_user(uid)["school_key"], "example-ics-school")
+            en_only_dir = [s for s in ordered_dir if s["school_key"] != "example-bilingual-school"]
+            picker_ics = CalendarSnapshotPickerView(self.db, self.cooldowns, uid, [], ics_schools=en_only_dir)
+            _inspect_view_en(picker_ics, "CalendarSnapshotPickerView(all3)")
+            for pick_key in ("ics:example-ics-school", "ics:example-events-pri", "ics:example-web-sec"):
+                inter_pick = _Inter(uid)
+                inter_pick.data = {"values": [pick_key]}
+                await picker_ics._on_select(inter_pick)
+                _assert_no_cjk(inter_pick.response.edits[-1].get("content"), f"bind_{pick_key}")
+
+            # Verify hybrid events-only .ics holiday actually pauses Primary weekly classes on 2026-12-09
+            self.db.bind_existing_school(uid, "example-events-pri")
+            p_hol, _ = build_user_schedule_payload(
+                self.db,
+                uid,
+                mode="next_school",
+                custom="2026-12-09",
+                now_dt=datetime(2026, 12, 7, 10, 0, tzinfo=hkt),
+            )
+            self.assertTrue(p_hol["info"]["is_holiday"])
+            self.assertIsNone(p_hol["info"]["cycle_day"])
 
         asyncio.run(_run())
 

@@ -3,11 +3,14 @@
 scan_hk_schools.py
 Polite concurrent scanner that reads the official Hong Kong Education Bureau (EDB)
 open dataset (SCH_LOC_EDB.json), probes each primary & secondary school's public
-website via discover_school_ics() (with SSRF guard & time budgets), and saves
-all discovered live .ics cycle-day school calendars into SQLite `schools` table.
+website via discover_school_ics(include_partial=True) (with SSRF guard & budgets),
+and saves all three verified calendar categories into SQLite `schools` table:
+  1. Full live cycle-day .ics calendars (calendar_mode='ics')
+  2. Live events/holidays-only .ics calendars (Primary='weekly', Secondary='offline' + events_ics_url)
+  3. Official dynamic web calendar pages (Primary='weekly', Secondary='offline' + calendar_page_url)
 
 Usage:
-  .venv/bin/python scan_hk_schools.py [--level all|secondary|primary] [--workers 24] [--limit 0]
+  .venv/bin/python scan_hk_schools.py [--level all|secondary|primary] [--workers 28] [--limit 0]
 """
 
 from __future__ import annotations
@@ -15,7 +18,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import sys
 import time
 import urllib.parse
 import urllib.request
@@ -101,40 +103,153 @@ def _format_bilingual_names(entry: dict[str, str], fallback_hint: str) -> tuple[
 
 
 def _probe_one(entry: dict[str, str], *, min_cycle_days: int = 15) -> dict[str, Any]:
-    """Probe one school website with discover_school_ics() and classify outcome."""
+    """Probe one school website with discover_school_ics(include_partial=True) and classify outcome."""
     url = entry["url"]
     try:
-        info = discover_school_ics(url)
-        if int(info.get("cycle_days_count", 0)) < min_cycle_days:
-            return {
-                "status": "ics_events_only",
-                "entry": entry,
-                "detail": f"Only {info.get('cycle_days_count', 0)} cycle day(s) detected (< {min_cycle_days})",
-            }
-        return {"status": "ics_cycle_ok", "entry": entry, "info": info}
+        info = discover_school_ics(url, include_partial=True)
+        src_type = info.get("source_type") or "ics_cycle"
+        if src_type == "ics_cycle":
+            if int(info.get("cycle_days_count", 0)) >= min_cycle_days:
+                return {"status": "ics_cycle_ok", "entry": entry, "info": info}
+            # Stray 1-2 day sports/camp "Day 1/2" match: fall back to events-only if events exist
+            ev_url = info.get("events_ics_url") or info.get("cycle_ics_url") or ""
+            ev_ranges = info.get("event_ranges") or []
+            if ev_url and ev_ranges:
+                info = dict(info)
+                info["source_type"] = "ics_events"
+                info["cycle_ics_url"] = ""
+                info["events_ics_url"] = ev_url
+                info["cycle_days"] = {}
+                info["cycle_days_count"] = 0
+                return {"status": "ics_events_only", "entry": entry, "info": info}
+            return {"status": "no_ics_found", "entry": entry, "detail": "too_few_cycle_days"}
+        if src_type == "ics_events":
+            return {"status": "ics_events_only", "entry": entry, "info": info}
+        if src_type == "web_calendar":
+            return {"status": "web_calendar_only", "entry": entry, "info": info}
+        return {"status": "no_ics_found", "entry": entry, "detail": src_type}
     except (SSRFBlockedError, FetchBlockedError) as err:
         return {"status": "unreachable", "entry": entry, "detail": str(err)}
     except ValueError as err:
         msg = str(err)
-        if msg.startswith("已成功讀取"):
-            return {"status": "ics_events_only", "entry": entry, "detail": msg}
         if msg.startswith("已找到貴校官網的 PDF 校曆"):
             return {"status": "pdf_found", "entry": entry, "detail": msg}
-        if msg.startswith("已找到貴校校曆網頁"):
-            return {"status": "web_calendar_only", "entry": entry, "detail": msg}
         return {"status": "no_ics_found", "entry": entry, "detail": msg}
     except Exception as err:
         return {"status": "error", "entry": entry, "detail": f"{type(err).__name__}: {err}"}
+
+
+def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str], info: dict[str, Any]) -> str | None:
+    """Persist discovered cycle .ics, events-only .ics, or web calendar into SQLite `schools` table."""
+    s_key = info["school_key"]
+    existing = db.get_school(s_key)
+    bilingual_name, bilingual_short = _format_bilingual_names(entry, info.get("name_hint", ""))
+    keep_name = existing["name"] if (existing and existing.get("name")) else bilingual_name
+    keep_short = existing["short_name"] if (existing and existing.get("short_name")) else bilingual_short
+    is_primary = entry.get("level", "").upper() == "PRIMARY"
+    now_local = get_local_now()
+
+    if status == "ics_cycle_ok":
+        db.upsert_school(
+            school_key=s_key,
+            name=keep_name,
+            short_name=keep_short,
+            calendar_mode="ics",
+            calendar_page_url=info["calendar_page_url"],
+            cycle_ics_url=info["cycle_ics_url"],
+            events_ics_url=info["events_ics_url"],
+            cycle_length=info["cycle_length"],
+        )
+        db.update_school_cache(
+            s_key,
+            cycle_days=info["cycle_days"],
+            event_ranges=info["event_ranges"],
+            synced_at_ts=now_local.timestamp(),
+            synced_at_local=now_local.strftime("%Y-%m-%d %H:%M HKT"),
+            last_error="",
+        )
+        return s_key
+
+    # Never downgrade an existing full live cycle .ics school
+    if existing and existing.get("calendar_mode") == "ics" and existing.get("cycle_ics_url"):
+        return None
+
+    if status == "ics_events_only":
+        mode = "weekly" if is_primary else "offline"
+        c_len = 5 if is_primary else 6
+        off_cfg: dict[str, Any] = {
+            "calendar_mode": mode,
+            "cycle_length": c_len,
+            "use_hk_holidays": True,
+            "school_weekdays": [0, 1, 2, 3, 4],
+            "directory_source": "ics_events",
+            "school_level": entry.get("level", ""),
+            "holidays": [],
+            "exams": [],
+            "compressed": [],
+        }
+        db.upsert_school(
+            school_key=s_key,
+            name=keep_name,
+            short_name=keep_short,
+            calendar_mode=mode,
+            calendar_page_url=info["calendar_page_url"],
+            cycle_ics_url="",
+            events_ics_url=info["events_ics_url"],
+            cycle_length=c_len,
+            offline_config=off_cfg,
+        )
+        db.update_school_cache(
+            s_key,
+            cycle_days={},
+            event_ranges=info.get("event_ranges") or [],
+            synced_at_ts=now_local.timestamp(),
+            synced_at_local=now_local.strftime("%Y-%m-%d %H:%M HKT"),
+            last_error="",
+        )
+        return s_key
+
+    if status == "web_calendar_only":
+        # Never downgrade an existing events .ics school to plain web_calendar
+        if existing and existing.get("events_ics_url"):
+            return None
+        mode = "weekly" if is_primary else "offline"
+        c_len = 5 if is_primary else 6
+        off_cfg = {
+            "calendar_mode": mode,
+            "cycle_length": c_len,
+            "use_hk_holidays": True,
+            "school_weekdays": [0, 1, 2, 3, 4],
+            "directory_source": "web_calendar",
+            "school_level": entry.get("level", ""),
+            "holidays": [],
+            "exams": [],
+            "compressed": [],
+        }
+        db.upsert_school(
+            school_key=s_key,
+            name=keep_name,
+            short_name=keep_short,
+            calendar_mode=mode,
+            calendar_page_url=info["calendar_page_url"],
+            cycle_ics_url="",
+            events_ics_url="",
+            cycle_length=c_len,
+            offline_config=off_cfg,
+        )
+        return s_key
+
+    return None
 
 
 def scan_and_populate(
     *,
     db_path: Path | str | None = None,
     level: str = "all",
-    workers: int = 24,
+    workers: int = 28,
     limit: int = 0,
 ) -> dict[str, Any]:
-    """Run polite concurrent scan across HK schools and upsert discovered .ics calendars into SQLite."""
+    """Run polite concurrent scan across HK schools and upsert all 3 calendar categories into SQLite."""
     t0 = time.monotonic()
     entries = fetch_edb_school_entries(level_filter=level)
     if limit > 0:
@@ -146,13 +261,13 @@ def scan_and_populate(
     counts: dict[str, int] = {
         "ics_cycle_ok": 0,
         "ics_events_only": 0,
-        "pdf_found": 0,
         "web_calendar_only": 0,
+        "pdf_found": 0,
         "no_ics_found": 0,
         "unreachable": 0,
         "error": 0,
     }
-    saved_keys: list[str] = []
+    saved_counts = {"ics_cycle_ok": 0, "ics_events_only": 0, "web_calendar_only": 0}
     done = 0
 
     try:
@@ -164,47 +279,22 @@ def scan_and_populate(
                 st = res["status"]
                 counts[st] = counts.get(st, 0) + 1
 
-                if st == "ics_cycle_ok":
-                    entry = res["entry"]
-                    info = res["info"]
-                    s_key = info["school_key"]
-                    existing = db.get_school(s_key)
-                    bilingual_name, bilingual_short = _format_bilingual_names(entry, info.get("name_hint", ""))
-                    # Preserve existing user-customized display name if already stored
-                    keep_name = (existing["name"] if (existing and existing.get("name")) else bilingual_name)
-                    keep_short = (existing["short_name"] if (existing and existing.get("short_name")) else bilingual_short)
-                    db.upsert_school(
-                        school_key=s_key,
-                        name=keep_name,
-                        short_name=keep_short,
-                        calendar_mode="ics",
-                        calendar_page_url=info["calendar_page_url"],
-                        cycle_ics_url=info["cycle_ics_url"],
-                        events_ics_url=info["events_ics_url"],
-                        cycle_length=info["cycle_length"],
-                    )
-                    now_local = get_local_now()
-                    db.update_school_cache(
-                        s_key,
-                        cycle_days=info["cycle_days"],
-                        event_ranges=info["event_ranges"],
-                        synced_at_ts=now_local.timestamp(),
-                        synced_at_local=now_local.strftime("%Y-%m-%d %H:%M HKT"),
-                        last_error="",
-                    )
-                    saved_keys.append(s_key)
+                if st in ("ics_cycle_ok", "ics_events_only", "web_calendar_only") and "info" in res:
+                    saved_key = _save_discovered_school(db, st, res["entry"], res["info"])
+                    if saved_key:
+                        saved_counts[st] += 1
 
                 if done % 100 == 0 or done == total:
                     elapsed = time.monotonic() - t0
                     print(
                         f"[PROGRESS] {done}/{total} ({elapsed:.1f}s) | "
-                        f"live_ics={counts['ics_cycle_ok']} events_only={counts['ics_events_only']} "
-                        f"pdf={counts['pdf_found']} web={counts['web_calendar_only']} "
+                        f"live_ics={counts['ics_cycle_ok']} events_ics={counts['ics_events_only']} "
+                        f"web_cal={counts['web_calendar_only']} pdf={counts['pdf_found']} "
                         f"none={counts['no_ics_found']} unreachable={counts['unreachable']}",
                         flush=True,
                     )
+        dir_totals = db.count_directory_schools()
     finally:
-        total_in_db = len(db.search_ics_schools("", limit=2000)) if hasattr(db, "search_ics_schools") else len(saved_keys)
         db.close()
 
     elapsed_total = round(time.monotonic() - t0, 1)
@@ -212,17 +302,17 @@ def scan_and_populate(
         "total_scanned": total,
         "elapsed_seconds": elapsed_total,
         "counts": counts,
-        "saved_ics_count": len(saved_keys),
-        "total_ics_in_db": total_in_db,
+        "saved_counts": saved_counts,
+        "db_directory_totals": dir_totals,
     }
     print(f"[DONE] Summary: {json.dumps(summary, ensure_ascii=False)}", flush=True)
     return summary
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Scan HK schools for public .ics calendars and save to SQLite.")
+    parser = argparse.ArgumentParser(description="Scan HK schools for .ics & web calendars and save to SQLite.")
     parser.add_argument("--level", choices=["all", "secondary", "primary"], default="all")
-    parser.add_argument("--workers", type=int, default=24)
+    parser.add_argument("--workers", type=int, default=28)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--db-path", type=str, default="")
     args = parser.parse_args()

@@ -334,7 +334,7 @@ class TimetableDB:
                         calendar_mode,
                         calendar_page_url or existing["calendar_page_url"],
                         cycle_ics_url if calendar_mode != "offline" else existing["cycle_ics_url"],
-                        events_ics_url if calendar_mode != "offline" else existing["events_ics_url"],
+                        events_ics_url or existing["events_ics_url"],
                         int(cycle_length),
                         _json_dumps(offline_config if offline_config is not None else existing["offline_config"]),
                         int(cache_ttl_seconds),
@@ -386,8 +386,8 @@ class TimetableDB:
                 SELECT DISTINCT s.*
                 FROM schools s
                 INNER JOIN users u ON u.school_key = s.school_key
-                WHERE s.calendar_mode IN ('ics', 'hybrid')
-                  AND s.cycle_ics_url != ''
+                WHERE (s.calendar_mode IN ('ics', 'hybrid') AND s.cycle_ics_url != '')
+                   OR s.events_ics_url != ''
                 """
             ).fetchall()
             return [self._row_to_school(r) for r in rows if r is not None]  # type: ignore[misc]
@@ -402,6 +402,33 @@ class TimetableDB:
                 """
             ).fetchone()
             return int(row[0]) if row is not None else 0
+
+    def count_directory_schools(self) -> dict[str, int]:
+        """Count pre-indexed schools in `schools` table broken down by source type."""
+        with self._lock:
+            ics_cycle = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM schools WHERE calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != ''"
+                ).fetchone()[0]
+            )
+            ics_events = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM schools WHERE cycle_ics_url = '' AND events_ics_url != ''"
+                ).fetchone()[0]
+            )
+            web_cal = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM schools "
+                    "WHERE cycle_ics_url = '' AND events_ics_url = '' "
+                    "AND calendar_page_url != '' AND calendar_mode != 'snapshot'"
+                ).fetchone()[0]
+            )
+            return {
+                "ics_cycle": ics_cycle,
+                "ics_events": ics_events,
+                "web_calendar": web_cal,
+                "total": ics_cycle + ics_events + web_cal,
+            }
 
     def search_ics_schools(self, query: str = "", *, limit: int = 20) -> list[dict[str, Any]]:
         q = (query or "").strip()
@@ -418,6 +445,43 @@ class TimetableDB:
             "SELECT * FROM schools WHERE "
             + " AND ".join(clauses)
             + " ORDER BY name COLLATE NOCASE ASC LIMIT ?"
+        )
+        params.append(max(1, min(limit, 50)))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_school(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def search_directory_schools(self, query: str = "", *, limit: int = 20) -> list[dict[str, Any]]:
+        """
+        Search all pre-indexed schools (live cycle .ics, live events .ics, and official web calendars),
+        prioritized by fidelity: cycle .ics > events .ics > web calendar.
+        """
+        q = (query or "").strip()
+        clauses = [
+            "("
+            "(calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != '') "
+            "OR events_ics_url != '' "
+            "OR (calendar_page_url != '' AND calendar_mode != 'snapshot')"
+            ")"
+        ]
+        params: list[Any] = []
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(LOWER(name) LIKE LOWER(?) OR LOWER(short_name) LIKE LOWER(?) "
+                "OR LOWER(calendar_page_url) LIKE LOWER(?) OR LOWER(school_key) LIKE LOWER(?))"
+            )
+            params.extend([like, like, like, like])
+        sql = (
+            "SELECT * FROM schools WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY "
+            "CASE "
+            "  WHEN calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != '' THEN 0 "
+            "  WHEN events_ics_url != '' THEN 1 "
+            "  ELSE 2 "
+            "END ASC, "
+            "name COLLATE NOCASE ASC LIMIT ?"
         )
         params.append(max(1, min(limit, 50)))
         with self._lock:
