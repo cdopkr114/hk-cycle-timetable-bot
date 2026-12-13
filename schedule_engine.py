@@ -25,7 +25,15 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from db import TimetableDB
-from hk_holidays import HK_PUBLIC_HOLIDAYS, get_default_bell_schedule, merge_subject_metadata
+from hk_holidays import (
+    HIGHLIGHT_CHAIN_CODES,
+    HK_PUBLIC_HOLIDAYS,
+    build_auto_day_reminders,
+    get_default_bell_schedule,
+    lookup_subject_meta,
+    merge_subject_metadata,
+    normalize_subject_code_base,
+)
 from ssrf_guard import (
     MAX_ICS_BYTES,
     FetchBlockedError,
@@ -1541,7 +1549,8 @@ def get_day_info(
     is_compressed = "compressed" in tags
     is_exam = "exam" in tags
     lessons = _resolve_lessons(config, cycle_day, is_compressed) if cycle_day else []
-    tip = (config.get("day_tips") or {}).get(str(cycle_day), "") if cycle_day else ""
+    saved_tip = (config.get("day_tips") or {}).get(str(cycle_day), "") if cycle_day else ""
+    tip = saved_tip or (build_auto_day_reminders(lessons) if lessons else "")
 
     return {
         "date": iso,
@@ -1633,8 +1642,9 @@ def compact_lesson_chain(lessons: list[dict[str, Any]], subjects_cfg: dict[str, 
     tokens: list[str] = []
     for subj, cnt in grouped:
         label = f"{subj}×{cnt}" if cnt > 1 else subj
-        emoji = (subjects_cfg.get(subj) or {}).get("emoji", "")
-        if subj in ("PE", "CHEM", "ICT", "HIST", "CHIS", "PHY", "BIO") and emoji:
+        base_code = normalize_subject_code_base(subj)
+        emoji = lookup_subject_meta(subj, subjects_cfg).get("emoji", "")
+        if base_code in HIGHLIGHT_CHAIN_CODES and emoji:
             tokens.append(f"`{label} {emoji}`")
         else:
             tokens.append(f"`{label}`")
@@ -1691,7 +1701,7 @@ def compute_live_lesson_status(
 
     def _brief(item: dict[str, Any]) -> str:
         subj = str(item.get("subject") or "")
-        meta = subj_map.get(subj) or {}
+        meta = lookup_subject_meta(subj, subj_map)
         zh = str(meta.get("name") or "")
         label = f"P{item['period']} {subj}" + (f" {zh}" if zh and zh != subj else "")
         room = str(item.get("room") or "").strip()
@@ -1785,13 +1795,15 @@ def _build_payload_with_cal(
                         "message": f"你的課表裡找不到 `{format_cycle_slot_label(slot, 'odd_even')}`（第 {slot} 欄）哦。",
                         "synced_at_local": cal.get("synced_at_local", "未知"),
                     }
+                lessons_wk = _resolve_lessons(config, slot, compressed=False)
+                saved_tip_wk = (config.get("day_tips") or {}).get(str(slot), "")
                 return {
                     "kind": "cycle",
                     "mode": "custom",
                     "cycle_day": slot,
                     "cycle_label": format_cycle_slot_label(slot, "odd_even"),
-                    "lessons": _resolve_lessons(config, slot, compressed=False),
-                    "tip": (config.get("day_tips") or {}).get(str(slot), ""),
+                    "lessons": lessons_wk,
+                    "tip": saved_tip_wk or build_auto_day_reminders(lessons_wk),
                     "synced_at_local": cal.get("synced_at_local", "未知"),
                     "sync_banner": None,
                 }
@@ -1806,13 +1818,15 @@ def _build_payload_with_cal(
                     "message": f"你的課表裡找不到 `Day {day_num}` 哦。",
                     "synced_at_local": cal.get("synced_at_local", "未知"),
                 }
+            lessons_day = _resolve_lessons(config, day_num, compressed=False)
+            saved_tip_day = (config.get("day_tips") or {}).get(str(day_num), "")
             return {
                 "kind": "cycle",
                 "mode": "custom",
                 "cycle_day": day_num,
                 "cycle_label": format_cycle_slot_label(day_num, cal_mode),
-                "lessons": _resolve_lessons(config, day_num, compressed=False),
-                "tip": (config.get("day_tips") or {}).get(str(day_num), ""),
+                "lessons": lessons_day,
+                "tip": saved_tip_day or build_auto_day_reminders(lessons_day),
                 "synced_at_local": cal.get("synced_at_local", "未知"),
                 "sync_banner": None,
             }

@@ -9,6 +9,7 @@ All data here is generic Hong Kong public information with zero personal/school 
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Any
 
 HK_PUBLIC_HOLIDAYS: list[dict[str, str]] = [
@@ -53,37 +54,282 @@ HK_PUBLIC_HOLIDAYS: list[dict[str, str]] = [
 ]
 
 DEFAULT_SUBJECTS: dict[str, dict[str, str]] = {
+    # Core Languages & Literature
     "CHIN": {"name": "中文", "emoji": "📖"},
     "CHI": {"name": "中文", "emoji": "📖"},
+    "CHLANG": {"name": "中文", "emoji": "📖"},
+    "CHIL": {"name": "中國文學", "emoji": "📚"},
+    "CLIT": {"name": "中國文學", "emoji": "📚"},
     "ENG": {"name": "英文", "emoji": "🔤"},
+    "EL": {"name": "英文", "emoji": "🔤"},
+    "ENGL": {"name": "英文", "emoji": "🔤"},
     "ENGO": {"name": "英文口語", "emoji": "🗣️"},
+    "ORAL": {"name": "英語口語", "emoji": "🗣️"},
+    "NET": {"name": "外籍英語", "emoji": "🗣️"},
+    "ELIT": {"name": "英國文學", "emoji": "🪶"},
+    "LIT": {"name": "文學", "emoji": "🪶"},
+    "READ": {"name": "閱讀課", "emoji": "📚"},
+    "PTH": {"name": "普通話", "emoji": "🗣️"},
+    "PUT": {"name": "普通話", "emoji": "🗣️"},
+    "FREN": {"name": "法文", "emoji": "🇫🇷"},
+    "FRE": {"name": "法文", "emoji": "🇫🇷"},
+    "JAP": {"name": "日文", "emoji": "🇯🇵"},
+    "JPN": {"name": "日文", "emoji": "🇯🇵"},
+    "SPAN": {"name": "西班牙文", "emoji": "🇪🇸"},
+    "SPA": {"name": "西班牙文", "emoji": "🇪🇸"},
+    "KOR": {"name": "韓文", "emoji": "🇰🇷"},
+    # Mathematics
     "MATH": {"name": "數學", "emoji": "📐"},
+    "MAT": {"name": "數學", "emoji": "📐"},
+    "MATHS": {"name": "數學", "emoji": "📐"},
     "M1": {"name": "數學延伸(M1)", "emoji": "📊"},
     "M2": {"name": "數學延伸(M2)", "emoji": "📈"},
+    # Citizenship, Humanities & Business
     "CS": {"name": "公社", "emoji": "🌏"},
     "CSD": {"name": "公社", "emoji": "🌏"},
-    "PHY": {"name": "物理", "emoji": "⚡"},
-    "CHEM": {"name": "化學", "emoji": "🧪"},
-    "BIO": {"name": "生物", "emoji": "🧬"},
-    "ICT": {"name": "資訊科技", "emoji": "💻"},
+    "LS": {"name": "通識/公社", "emoji": "🌏"},
+    "CES": {"name": "公民經濟與社會", "emoji": "🏛️"},
+    "L&S": {"name": "生活與社會", "emoji": "🏛️"},
+    "LNS": {"name": "生活與社會", "emoji": "🏛️"},
+    "PSHE": {"name": "個人社會及人文", "emoji": "🌐"},
     "CHIS": {"name": "中史", "emoji": "📜"},
+    "CHIST": {"name": "中史", "emoji": "📜"},
     "HIST": {"name": "世界歷史", "emoji": "🏛️"},
+    "WHIST": {"name": "世界歷史", "emoji": "🏛️"},
     "GEOG": {"name": "地理", "emoji": "🗺️"},
+    "GEO": {"name": "地理", "emoji": "🗺️"},
     "ECON": {"name": "經濟", "emoji": "💹"},
+    "ECO": {"name": "經濟", "emoji": "💹"},
     "BAFS": {"name": "企會財", "emoji": "🧾"},
+    "BAF": {"name": "企會財", "emoji": "🧾"},
+    "ACC": {"name": "會計", "emoji": "🧾"},
+    "ACCT": {"name": "會計", "emoji": "🧾"},
+    "BUS": {"name": "商業", "emoji": "💼"},
+    "BM": {"name": "商業管理", "emoji": "💼"},
+    "THS": {"name": "旅遊與款待", "emoji": "✈️"},
+    "TH": {"name": "旅遊與款待", "emoji": "✈️"},
+    "HMSC": {"name": "健康管理與社會關懷", "emoji": "🩺"},
+    "HMS": {"name": "健康管理", "emoji": "🩺"},
+    # Sciences & STEM / IT
+    "PHY": {"name": "物理", "emoji": "⚡"},
+    "PHYS": {"name": "物理", "emoji": "⚡"},
+    "CHEM": {"name": "化學", "emoji": "🧪"},
+    "CHE": {"name": "化學", "emoji": "🧪"},
+    "BIO": {"name": "生物", "emoji": "🧬"},
+    "BIOL": {"name": "生物", "emoji": "🧬"},
+    "IS": {"name": "綜合科學", "emoji": "🔬"},
+    "SCI": {"name": "科學", "emoji": "🔬"},
+    "CSCI": {"name": "組合科學", "emoji": "⚗️"},
+    "ICT": {"name": "資訊科技", "emoji": "💻"},
+    "IT": {"name": "資訊科技", "emoji": "💻"},
+    "CL": {"name": "電腦", "emoji": "💻"},
+    "COMP": {"name": "電腦", "emoji": "💻"},
+    "COM": {"name": "電腦", "emoji": "💻"},
+    "STEAM": {"name": "STEAM創科", "emoji": "🤖"},
+    "STEM": {"name": "STEM創科", "emoji": "🤖"},
+    "AI": {"name": "人工智能", "emoji": "🤖"},
+    "CODE": {"name": "編程", "emoji": "⌨️"},
+    "ROBOT": {"name": "機械人", "emoji": "🤖"},
+    "DAT": {"name": "設計與應用科技", "emoji": "🛠️"},
+    "DT": {"name": "設計與科技", "emoji": "🛠️"},
+    "D&T": {"name": "設計與科技", "emoji": "🛠️"},
+    "TE": {"name": "科技教育", "emoji": "🛠️"},
+    "TL": {"name": "科技與生活", "emoji": "🧵"},
+    # Arts, Home Economics & Sports
     "VA": {"name": "視藝", "emoji": "🎨"},
+    "ART": {"name": "視藝", "emoji": "🎨"},
+    "ARTD": {"name": "視藝設計", "emoji": "🎨"},
     "MUS": {"name": "音樂", "emoji": "🎵"},
+    "MUSIC": {"name": "音樂", "emoji": "🎵"},
+    "DRAMA": {"name": "戲劇", "emoji": "🎭"},
+    "DRA": {"name": "戲劇", "emoji": "🎭"},
+    "HE": {"name": "家政", "emoji": "🍳"},
+    "HEC": {"name": "家政", "emoji": "🍳"},
+    "HECON": {"name": "家政", "emoji": "🍳"},
+    "TLF": {"name": "科技與生活(食物)", "emoji": "🍳"},
+    "COOK": {"name": "烹飪/家政", "emoji": "🍳"},
+    "FN": {"name": "食物科學", "emoji": "🍳"},
+    "F&N": {"name": "食物及營養", "emoji": "🍳"},
+    "SEW": {"name": "縫紉/服裝", "emoji": "🧵"},
     "PE": {"name": "體育", "emoji": "👕"},
+    "PED": {"name": "體育", "emoji": "👕"},
+    "P.E.": {"name": "體育", "emoji": "👕"},
+    "SPORT": {"name": "體育", "emoji": "👕"},
+    "SWIM": {"name": "游泳", "emoji": "🏊"},
+    # Ethics, Religion, Pastoral & Activities
     "RME": {"name": "宗教/倫理", "emoji": "🕊️"},
     "ERS": {"name": "倫理與宗教", "emoji": "🕊️"},
+    "RS": {"name": "宗教科", "emoji": "🕊️"},
+    "REL": {"name": "宗教科", "emoji": "🕊️"},
+    "RE": {"name": "宗教教育", "emoji": "🕊️"},
+    "BIBLE": {"name": "聖經科", "emoji": "🕊️"},
+    "BK": {"name": "聖經知識", "emoji": "🕊️"},
+    "ETH": {"name": "倫理", "emoji": "🕊️"},
+    "ME": {"name": "德育課", "emoji": "💛"},
+    "MCE": {"name": "德育及公民教育", "emoji": "💛"},
     "LWL": {"name": "全方位學習", "emoji": "🌱"},
-    "PTH": {"name": "普通話", "emoji": "🗣️"},
-    "DAT": {"name": "設計與應用科技", "emoji": "🛠️"},
-    "THS": {"name": "旅遊與款待", "emoji": "✈️"},
+    "OLE": {"name": "其他學習經歷", "emoji": "🌱"},
+    "ECA": {"name": "課外活動", "emoji": "🎪"},
+    "CCA": {"name": "聯課活動", "emoji": "🎪"},
+    "CLUB": {"name": "學會活動", "emoji": "🎪"},
+    "ACT": {"name": "校園活動", "emoji": "🎉"},
     "HM": {"name": "班主任課", "emoji": "🏫"},
-    "IS": {"name": "綜合科學", "emoji": "🔬"},
-    "CL": {"name": "電腦", "emoji": "💻"},
+    "CT": {"name": "班主任課", "emoji": "🏫"},
+    "CTP": {"name": "班主任課", "emoji": "🏫"},
+    "FORM": {"name": "班主任課", "emoji": "🏫"},
+    "FT": {"name": "班主任課", "emoji": "🏫"},
+    "TUT": {"name": "導修課", "emoji": "🏫"},
+    "ASM": {"name": "週會/早會", "emoji": "📣"},
+    "ASS": {"name": "週會/早會", "emoji": "📣"},
+    "ASSEM": {"name": "週會/早會", "emoji": "📣"},
+    "LIB": {"name": "圖書館課", "emoji": "📚"},
+    "STUDY": {"name": "自修課", "emoji": "🤫"},
+    "SS": {"name": "自修課", "emoji": "🤫"},
+    "SELF": {"name": "自修課", "emoji": "🤫"},
+    "GUID": {"name": "成長/輔導課", "emoji": "🧭"},
+    "CAREER": {"name": "生涯規劃", "emoji": "🧭"},
+    "CLP": {"name": "生涯規劃", "emoji": "🧭"},
+    "LP": {"name": "生命教育", "emoji": "🧭"},
 }
+
+_ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
+    (("體育", "体育"), "PE", "👕"),
+    (("游泳", "游水"), "SWIM", "🏊"),
+    (("視藝", "视艺", "美術", "美术"), "VA", "🎨"),
+    (("音樂", "音乐"), "MUS", "🎵"),
+    (("家政", "烹飪", "烹饪", "食物"), "HE", "🍳"),
+    (("設計", "设计", "科技與生活", "科技与生活"), "DAT", "🛠️"),
+    (("化學", "化学"), "CHEM", "🧪"),
+    (("物理",), "PHY", "⚡"),
+    (("生物",), "BIO", "🧬"),
+    (("科學", "科学"), "IS", "🔬"),
+    (("資訊", "资讯", "電腦", "电脑", "編程", "编程"), "ICT", "💻"),
+    (("中史", "中國歷史", "中国历史"), "CHIS", "📜"),
+    (("歷史", "历史"), "HIST", "🏛️"),
+    (("地理",), "GEOG", "🗺️"),
+    (("經濟", "经济"), "ECON", "💹"),
+    (("企會財", "企会财", "會計", "会计"), "BAFS", "🧾"),
+    (("公社", "公民", "通識", "通识"), "CS", "🌏"),
+    (("普通話", "普通话"), "PTH", "🗣️"),
+    (("數學", "数学"), "MATH", "📐"),
+    (("中文", "中國語文", "中国语文"), "CHIN", "📖"),
+    (("英文", "英國語文", "英国语文", "英語", "英语"), "ENG", "🔤"),
+    (("宗教", "聖經", "圣经", "倫理", "伦理"), "RME", "🕊️"),
+    (("班主任", "班會", "班会"), "HM", "🏫"),
+    (("週會", "周会", "早會", "早会"), "ASM", "📣"),
+    (("自修",), "STUDY", "🤫"),
+    (("圖書", "图书", "閱讀", "阅读"), "LIB", "📚"),
+    (("戲劇", "戏剧"), "DRAMA", "🎭"),
+    (("旅遊", "旅游"), "THS", "✈️"),
+]
+
+PE_SUBJECT_CODES: frozenset[str] = frozenset({"PE", "PED", "P.E.", "SPORT", "SWIM"})
+LAB_SUBJECT_CODES: frozenset[str] = frozenset({"CHEM", "CHE", "PHY", "PHYS", "BIO", "BIOL", "IS", "SCI", "CSCI"})
+HIGHLIGHT_CHAIN_CODES: frozenset[str] = frozenset(
+    {
+        "PE", "PED", "P.E.", "SPORT", "SWIM",
+        "CHEM", "CHE", "PHY", "PHYS", "BIO", "BIOL", "IS", "SCI", "CSCI",
+        "ICT", "IT", "CL", "COMP", "STEAM", "STEM", "AI", "DAT", "DT", "D&T",
+        "VA", "ART", "MUS", "MUSIC", "HE", "HEC", "HECON", "TLF", "COOK", "FN", "F&N",
+        "CHIS", "HIST", "GEOG", "ECON", "BAFS", "M1", "M2", "DRAMA",
+    }
+)
+
+
+def normalize_subject_code_base(raw_subject: str) -> str:
+    """Normalize codes like 'CHEM(1)', 'P.E.', 'ENG-2' to their base uppercase lookup token."""
+    raw = str(raw_subject or "").strip()
+    if not raw:
+        return ""
+    up = raw.upper()
+    if up in DEFAULT_SUBJECTS:
+        return up
+    no_dots = up.replace(".", "")
+    if no_dots in DEFAULT_SUBJECTS:
+        return no_dots
+    base = re.sub(r"[\s(\[（\-_/].*$", "", up).strip()
+    if base in DEFAULT_SUBJECTS:
+        return base
+    for keywords, code, _ in _ZH_SUBJECT_FALLBACKS:
+        if any(kw in raw for kw in keywords):
+            return code
+    return up
+
+
+def lookup_subject_meta(raw_subject: str, subjects_cfg: dict[str, Any] | None = None) -> dict[str, str]:
+    """Resolve display name and emoji for any subject code, alias, group suffix, or Chinese name."""
+    raw = str(raw_subject or "").strip()
+    cfg = subjects_cfg if isinstance(subjects_cfg, dict) else DEFAULT_SUBJECTS
+    if raw in cfg and isinstance(cfg[raw], dict):
+        return {"name": str(cfg[raw].get("name") or raw), "emoji": str(cfg[raw].get("emoji") or "📘")}
+    up = raw.upper()
+    if up in cfg and isinstance(cfg[up], dict):
+        return {"name": str(cfg[up].get("name") or raw), "emoji": str(cfg[up].get("emoji") or "📘")}
+    base = normalize_subject_code_base(raw)
+    if base in cfg and isinstance(cfg[base], dict):
+        return {"name": str(cfg[base].get("name") or raw), "emoji": str(cfg[base].get("emoji") or "📘")}
+    if base in DEFAULT_SUBJECTS:
+        return dict(DEFAULT_SUBJECTS[base])
+    return {"name": raw, "emoji": "📘"}
+
+
+def is_pe_subject(raw_subject: str) -> bool:
+    """Return True if *raw_subject* is PE / Sports / Swimming."""
+    base = normalize_subject_code_base(raw_subject)
+    return base in PE_SUBJECT_CODES
+
+
+def build_auto_day_reminders(
+    lessons: list[dict[str, Any]],
+    *,
+    special_notes: list[str] | None = None,
+    max_lines: int = 3,
+) -> str:
+    """
+    Generate concise, practical daily packing/preparation reminders based on today's subjects
+    and lab rooms (PE, Swim, Lab, Visual Arts, Music, Home Economics, D&T/STEM, ICT).
+    """
+    if not lessons and not special_notes:
+        return ""
+
+    codes = [normalize_subject_code_base(str(it.get("subject") or "")) for it in lessons]
+    code_set = set(codes)
+    reminders: list[str] = []
+
+    if "SWIM" in code_set:
+        reminders.append("🏊 今天有游泳課，記得帶泳衣、泳鏡、泳帽和毛巾！")
+    elif code_set & {"PE", "PED", "P.E.", "SPORT"}:
+        reminders.append("👕 今天有體育課，記得帶體育服、運動鞋和水壺！")
+
+    if special_notes:
+        reminders.append("📍 " + "；".join(special_notes))
+
+    # Science lab reminder when a science class is scheduled in a lab room
+    lab_rooms: list[str] = []
+    for it, c in zip(lessons, codes):
+        room = str(it.get("room") or "").strip()
+        if c in LAB_SUBJECT_CODES and room and re.search(r"(?:LAB|實驗|实验)", room, re.I):
+            if room not in lab_rooms:
+                lab_rooms.append(room)
+    if lab_rooms:
+        reminders.append(f"🧪 今天有科學實驗課（`{' / '.join(lab_rooms[:2])}`），記得帶實驗袍與實驗簿！")
+
+    if code_set & {"VA", "ART", "ARTD"}:
+        reminders.append("🎨 今天有視藝課，記得帶畫具、顏料或作品資料夾！")
+    if code_set & {"HE", "HEC", "HECON", "TLF", "COOK", "FN", "F&N", "SEW"}:
+        reminders.append("🍳 今天有家政／科技與生活課，記得帶圍裙、食材或針線材料！")
+    if code_set & {"MUS", "MUSIC"}:
+        reminders.append("🎵 今天有音樂課，記得帶樂譜或牧童笛／樂器！")
+    if code_set & {"DAT", "DT", "D&T", "TE", "STEAM", "STEM", "ROBOT"}:
+        reminders.append("🛠️ 今天有設計與科技／STEM 課，記得帶草圖或作品材料！")
+    if code_set & {"ICT", "IT", "CL", "COMP", "COM", "CODE"} and any(
+        re.search(r"(?:COMP|ICT|MMLC|IT|電腦|电脑)", str(it.get("room") or ""), re.I)
+        for it, c in zip(lessons, codes)
+        if c in {"ICT", "IT", "CL", "COMP", "COM", "CODE"}
+    ):
+        reminders.append("💻 今天有電腦室課堂，記得帶練習檔／USB 或確認登入帳號！")
+
+    return "\n".join(reminders[:max_lines])
 
 BELL_PRESETS: dict[str, dict[str, Any]] = {
     "hk_7p": {

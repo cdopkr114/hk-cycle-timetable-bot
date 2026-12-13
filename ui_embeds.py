@@ -14,6 +14,7 @@ from typing import Any
 
 import discord
 
+from hk_holidays import is_pe_subject, lookup_subject_meta
 from schedule_engine import compact_lesson_chain
 
 
@@ -40,9 +41,10 @@ def _format_lesson_row(
     subjects_cfg = config.get("subjects") or {}
     homeroom = (config.get("student") or {}).get("homeroom", "")
     subj = lesson["subject"]
-    meta = subjects_cfg.get(subj) or {}
+    meta = lookup_subject_meta(subj, subjects_cfg)
     zh = meta.get("name", subj)
     emoji = meta.get("emoji", "📘")
+    zh_part = f" {zh}" if zh and zh != subj else ""
     room = lesson.get("room", "")
     teacher = lesson.get("teacher", "")
     room_badge = f"**`📍{room}`**" if room and room != homeroom else (f"`{room}`" if room else "")
@@ -60,7 +62,7 @@ def _format_lesson_row(
             and (live_status.get("wait_min") or 999) <= 90
         ):
             live_prefix = "⏭️ "
-    return f"{live_prefix}`{p_badge}` {emoji} **{subj}** {zh}{room_part}{teacher_part}"
+    return f"{live_prefix}`{p_badge}` {emoji} **{subj}**{zh_part}{room_part}{teacher_part}"
 
 
 def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None = None) -> discord.Embed:
@@ -123,7 +125,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             today_mark = " · 今天" if idx == 0 else ""
 
             if info["cycle_day"]:
-                has_pe = any(x["subject"] == "PE" for x in info["lessons"])
+                has_pe = any(is_pe_subject(x["subject"]) for x in info["lessons"])
                 icon = "👕" if has_pe else "📘"
                 slot_label = info.get("cycle_label") or f"Day {info['cycle_day']}"
                 tags = [slot_label]
@@ -165,7 +167,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         day_num = int(payload["cycle_day"])
         slot_label = payload.get("cycle_label") or f"Day {day_num}"
         lessons = payload.get("lessons") or []
-        has_pe = any(x["subject"] == "PE" for x in lessons)
+        has_pe = any(is_pe_subject(x["subject"]) for x in lessons)
         reg = bell_cfg.get("regular") or {}
         split_p = int(reg.get("afternoon_start_period") or 6)
         embed = discord.Embed(
@@ -192,7 +194,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     prefix = payload.get("heading_prefix", "📅 校曆")
     rel_label = payload.get("relative_label", "")
     lessons = info.get("lessons") or []
-    has_pe = any(x["subject"] == "PE" for x in lessons)
+    has_pe = any(is_pe_subject(x["subject"]) for x in lessons)
 
     slot_label = info.get("cycle_label") or (f"Day {info['cycle_day']}" if info["cycle_day"] else "")
     if info["cycle_day"]:

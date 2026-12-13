@@ -720,6 +720,63 @@ class TestCalendarAndCalibration(unittest.TestCase):
         self.assertIn("▶️ `P2", emb.fields[0].value)
         self.assertIn("📅 2026-12-07", emb.footer.text or "")
 
+    def test_expanded_subject_codes_fuzzy_lookup_and_smart_day_reminders(self) -> None:
+        from hk_holidays import (
+            DEFAULT_SUBJECTS,
+            build_auto_day_reminders,
+            is_pe_subject,
+            lookup_subject_meta,
+        )
+
+        # 1. Expanded HK subject catalog & fuzzy/suffix/Chinese matching
+        self.assertGreaterEqual(len(DEFAULT_SUBJECTS), 100)
+        self.assertEqual(lookup_subject_meta("HE")["emoji"], "🍳")
+        self.assertEqual(lookup_subject_meta("STEAM")["emoji"], "🤖")
+        self.assertEqual(lookup_subject_meta("DRAMA")["emoji"], "🎭")
+        self.assertEqual(lookup_subject_meta("HMSC")["emoji"], "🩺")
+        self.assertEqual(lookup_subject_meta("CHEM(1)")["emoji"], "🧪")
+        self.assertEqual(lookup_subject_meta("P.E.")["emoji"], "👕")
+        self.assertEqual(lookup_subject_meta("視藝")["emoji"], "🎨")
+        self.assertEqual(lookup_subject_meta("家政")["emoji"], "🍳")
+        self.assertTrue(is_pe_subject("P.E."))
+        self.assertTrue(is_pe_subject("SWIM"))
+        self.assertTrue(is_pe_subject("體育"))
+        self.assertFalse(is_pe_subject("ENG"))
+
+        # 2. Smart auto reminders for Swim, Lab, VA, HE, Music, D&T, ICT computer room (capped at 3 lines)
+        rem_lab_art = build_auto_day_reminders(
+            [
+                {"period": 1, "subject": "CHEM(1)", "room": "C.LAB"},
+                {"period": 2, "subject": "VA", "room": "ART RM"},
+                {"period": 3, "subject": "MUS", "room": "MUS RM"},
+                {"period": 4, "subject": "HE", "room": "HE RM"},
+            ]
+        )
+        self.assertIn("科學實驗課", rem_lab_art)
+        self.assertIn("C.LAB", rem_lab_art)
+        self.assertIn("視藝課", rem_lab_art)
+        self.assertLessEqual(len(rem_lab_art.splitlines()), 3)
+
+        rem_swim_ict = build_auto_day_reminders(
+            [
+                {"period": 1, "subject": "SWIM", "room": "POOL"},
+                {"period": 2, "subject": "ICT", "room": "MMLC"},
+            ]
+        )
+        self.assertIn("游泳課", rem_swim_ict)
+        self.assertIn("電腦室課堂", rem_swim_ict)
+
+        # 3. get_day_info dynamically falls back to smart reminders even when day_tips is empty
+        cal_data = {"cycle_days": {"2026-12-07": 1}, "event_ranges": [], "synced_at_local": "ok", "live_ok": True}
+        cfg = {
+            "school": {"calendar_mode": "ics", "cycle_length": 6},
+            "cycle_days": {"1": [{"period": 1, "subject": "DAT", "room": "DT RM"}]},
+            "day_tips": {},
+            "bell_schedule": get_default_bell_schedule("hk_7p"),
+        }
+        info = get_day_info(cfg, "2026-12-07", cal=cal_data)
+        self.assertIn("設計與科技", info["tip"])
+
 
 if __name__ == "__main__":
     unittest.main()

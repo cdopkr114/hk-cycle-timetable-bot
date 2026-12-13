@@ -19,7 +19,12 @@ import re
 from copy import deepcopy
 from typing import Any
 
-from hk_holidays import DEFAULT_SUBJECTS, get_default_bell_schedule, merge_subject_metadata
+from hk_holidays import (
+    DEFAULT_SUBJECTS,
+    build_auto_day_reminders,
+    get_default_bell_schedule,
+    merge_subject_metadata,
+)
 
 MAX_PDF_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_PDF_PAGES = 3
@@ -941,7 +946,6 @@ def resolve_template_with_electives(
     for day_key, items in source_grid.items():
         day_lessons: list[dict[str, Any]] = []
         special_notes: list[str] = []
-        has_pe = False
 
         for item in items:
             p = int(item["period"])
@@ -974,9 +978,6 @@ def resolve_template_with_electives(
                     room = overrides[subj]
                     special_notes.append(f"第 {p} 節 **{subj}** 於 **`{room}`** 上課")
 
-            if subj == "PE":
-                has_pe = True
-
             day_lessons.append(
                 {
                     "period": p,
@@ -992,13 +993,9 @@ def resolve_template_with_electives(
         resolved_days[str(day_key)] = day_lessons
 
         if str(day_key) not in auto_tips:
-            tip_parts: list[str] = []
-            if has_pe:
-                tip_parts.append("👕 今天有體育課，記得帶體育服和水壺！")
-            if special_notes:
-                tip_parts.append("📍 " + "；".join(special_notes))
-            if tip_parts:
-                auto_tips[str(day_key)] = "\n".join(tip_parts)
+            built_tip = build_auto_day_reminders(day_lessons, special_notes=special_notes)
+            if built_tip:
+                auto_tips[str(day_key)] = built_tip
 
     chosen_list: list[str] = []
     for g in elective_groups.keys():

@@ -31,7 +31,12 @@ from calendar_parser import (
     validate_calendar_json_with_weekday_crosscheck,
 )
 from db import CooldownManager, TimetableDB, infer_academic_year
-from hk_holidays import get_default_bell_schedule, merge_subject_metadata
+from hk_holidays import (
+    build_auto_day_reminders,
+    get_default_bell_schedule,
+    lookup_subject_meta,
+    merge_subject_metadata,
+)
 from schedule_engine import (
     DEFAULT_CONFIG_PATH,
     build_user_schedule_payload,
@@ -1264,7 +1269,7 @@ def _build_day_editor_embed(
         p = int(item.get("period", 0))
         t_str = str(bell_reg.get(str(p)) or item.get("time") or "")
         subj = str(item.get("subject") or "")
-        meta = subjects_cfg.get(subj) or {}
+        meta = lookup_subject_meta(subj, subjects_cfg)
         zh = str(meta.get("name") or "")
         emoji = str(meta.get("emoji") or "📘")
         room = str(item.get("room") or "")
@@ -1276,8 +1281,14 @@ def _build_day_editor_embed(
         lines.append(f"`{p_badge}` {emoji} **{subj}**{zh_part}{room_badge}{teacher_part}")
 
     tip_txt = str(((user or {}).get("day_tips") or {}).get(str(day_num)) or "").strip()
+    auto_tip_txt = build_auto_day_reminders(lessons)
     body = "\n".join(lines) if lines else "*(這一天目前尚未排課，可點下方「➕ 新增節次」加入課堂)*"
-    tip_block = f"\n\n💡 **本日小提醒**：{tip_txt}" if tip_txt else "\n\n💡 **本日小提醒**：*（未設定，點下方「💡 本日提醒」新增）*"
+    if tip_txt:
+        tip_block = f"\n\n💡 **本日自訂小提醒**：{tip_txt}"
+    elif auto_tip_txt:
+        tip_block = f"\n\n💡 **系統自動提醒**：\n{auto_tip_txt}"
+    else:
+        tip_block = "\n\n💡 **本日小提醒**：*（未設定，點下方「💡 本日提醒」新增）*"
 
     embed = discord.Embed(
         title=f"📝 課表微調 — {slot_label}（共 {len(lessons)} 節）",
@@ -2339,7 +2350,7 @@ class EditTimetableView(_OwnerScopedSubMenu):
         for item in cur_lessons[:24]:
             p = int(item.get("period", 0))
             subj = str(item.get("subject") or "")
-            meta = subjects_cfg.get(subj) or {}
+            meta = lookup_subject_meta(subj, subjects_cfg)
             zh = str(meta.get("name") or "")
             zh_s = f"（{zh}）" if zh and zh != subj else ""
             t_str = str(bell_reg.get(str(p)) or item.get("time") or "")
