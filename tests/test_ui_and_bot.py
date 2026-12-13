@@ -21,19 +21,23 @@ from hk_holidays import BELL_PRESETS, get_default_bell_schedule
 from timetable_parser import parse_ai_json_timetable
 from ui_embeds import build_timetable_embed
 from ui_setup import (
+    AddLessonModal,
     CalendarMenuView,
     CalibrationModal,
     CalibrationView,
     ConfirmDeleteView,
     CustomBellModal,
     DmPushSettingsView,
+    EditDayTipModal,
+    EditLessonDetailModal,
     EditOfflineEventsModal,
-    EditSingleLessonModal,
+    EditTimetableView,
     ElectivePickerView,
     MoreMenuView,
     OfflineCalendarModal,
     SetupDashboardView,
     ShareCodeRedeemModal,
+    TimetableMenuView,
     UploadTimetablePdfModal,
     WebsiteIcsModal,
     apply_demo_profile,
@@ -842,31 +846,59 @@ class TestUIAndBot(unittest.TestCase):
             self.assertEqual(len(sch["offline_config"]["exams"]), 1)
             self.assertEqual(len(sch["offline_config"]["compressed"]), 1)
 
-            # 2. EditSingleLessonModal edits period, sets tip, and deletes period
-            ed_lesson = EditSingleLessonModal(self.db, self.cooldowns, "u_opt")
-            ed_lesson.target_slot._value = "Day 1 P2"
-            ed_lesson.subject_or_tip._value = "PHY"
-            ed_lesson.teacher_room._value = "T09 P.LAB"
-            await ed_lesson.on_submit(_Inter("u_opt"))
+            # 2. Visual EditTimetableView + pre-filled EditLessonDetailModal / AddLessonModal / EditDayTipModal
+            tt_menu = TimetableMenuView(self.db, self.cooldowns, "u_opt")
+            inter_open_ed = _Inter("u_opt")
+            await tt_menu._on_edit_single_lesson(inter_open_ed)
+            self.assertIsInstance(inter_open_ed.response.edits[0]["view"], EditTimetableView)
+            self.assertIn("Day 1", inter_open_ed.response.edits[0]["embed"].title)
+
+            # Pre-filled EditLessonDetailModal loads existing subject/teacher/room and stays on EditTimetableView
+            ed_modal = EditLessonDetailModal(self.db, self.cooldowns, "u_opt", day_num=1, period_num=2)
+            self.assertTrue(bool(ed_modal.subject_input.default))
+            ed_modal.subject_input._value = "PHY"
+            ed_modal.teacher_input._value = "T09"
+            ed_modal.room_input._value = "P.LAB"
+            inter_ed = _Inter("u_opt")
+            await ed_modal.on_submit(inter_ed)
+            self.assertIsInstance(inter_ed.response.edits[0]["view"], EditTimetableView)
+            self.assertEqual(inter_ed.response.edits[0]["view"].day_num, 1)
             u_after = self.db.get_user("u_opt")
             p2 = [x for x in u_after["cycle_days"]["1"] if x["period"] == 2][0]
             self.assertEqual(p2["subject"], "PHY")
             self.assertEqual(p2["teacher"], "T09")
             self.assertEqual(p2["room"], "P.LAB")
 
-            ed_tip = EditSingleLessonModal(self.db, self.cooldowns, "u_opt")
-            ed_tip.target_slot._value = "Day 2 提醒"
-            ed_tip.subject_or_tip._value = "記得帶計算機！"
-            ed_tip.teacher_room._value = ""
-            await ed_tip.on_submit(_Inter("u_opt"))
+            # Pre-filled EditDayTipModal sets tip and stays on Day 2
+            tip_modal = EditDayTipModal(self.db, self.cooldowns, "u_opt", day_num=2)
+            tip_modal.tip_input._value = "記得帶計算機！"
+            inter_tip = _Inter("u_opt")
+            await tip_modal.on_submit(inter_tip)
+            self.assertIsInstance(inter_tip.response.edits[0]["view"], EditTimetableView)
             self.assertEqual(self.db.get_user("u_opt")["day_tips"]["2"], "記得帶計算機！")
+            tip_modal2 = EditDayTipModal(self.db, self.cooldowns, "u_opt", day_num=2)
+            self.assertEqual(tip_modal2.tip_input.default, "記得帶計算機！")
 
-            ed_del = EditSingleLessonModal(self.db, self.cooldowns, "u_opt")
-            ed_del.target_slot._value = "Day 1 P2"
-            ed_del.subject_or_tip._value = ""
-            ed_del.teacher_room._value = ""
-            await ed_del.on_submit(_Inter("u_opt"))
+            # Leaving subject blank deletes P2 (making it free), then AddLessonModal suggests P2 automatically!
+            del_modal = EditLessonDetailModal(self.db, self.cooldowns, "u_opt", day_num=1, period_num=2)
+            del_modal.subject_input._value = ""
+            del_modal.teacher_input._value = ""
+            del_modal.room_input._value = ""
+            await del_modal.on_submit(_Inter("u_opt"))
             self.assertFalse(any(x["period"] == 2 for x in self.db.get_user("u_opt")["cycle_days"]["1"]))
+
+            add_modal = AddLessonModal(self.db, self.cooldowns, "u_opt", day_num=1)
+            self.assertEqual(add_modal.period_input.default, "2")
+            add_modal.period_input._value = "2"
+            add_modal.subject_input._value = "BIO"
+            add_modal.teacher_input._value = "T11"
+            add_modal.room_input._value = "B.LAB"
+            inter_add = _Inter("u_opt")
+            await add_modal.on_submit(inter_add)
+            self.assertIsInstance(inter_add.response.edits[0]["view"], EditTimetableView)
+            p2_new = [x for x in self.db.get_user("u_opt")["cycle_days"]["1"] if x["period"] == 2][0]
+            self.assertEqual(p2_new["subject"], "BIO")
+            self.assertEqual(p2_new["room"], "B.LAB")
 
             # 3. Backup JSON export round-trips cleanly via parse_ai_json_timetable
             more_v = MoreMenuView(self.db, self.cooldowns, "u_opt")
