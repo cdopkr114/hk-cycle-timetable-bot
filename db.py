@@ -20,6 +20,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from i18n import normalize_lang
+
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "timetable.db"
 SHARE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -138,6 +140,7 @@ class TimetableDB:
                     dm_push_enabled INTEGER NOT NULL DEFAULT 0,
                     dm_push_time TEXT NOT NULL DEFAULT '21:00',
                     dm_last_pushed_date TEXT NOT NULL DEFAULT '',
+                    language TEXT NOT NULL DEFAULT 'zh-Hant',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -185,6 +188,8 @@ class TimetableDB:
                 cur.execute("ALTER TABLE users ADD COLUMN dm_push_time TEXT NOT NULL DEFAULT '21:00'")
             if "dm_last_pushed_date" not in cols:
                 cur.execute("ALTER TABLE users ADD COLUMN dm_last_pushed_date TEXT NOT NULL DEFAULT ''")
+            if "language" not in cols:
+                cur.execute("ALTER TABLE users ADD COLUMN language TEXT NOT NULL DEFAULT 'zh-Hant'")
             self._conn.commit()
 
     def close(self) -> None:
@@ -233,6 +238,7 @@ class TimetableDB:
             "dm_push_enabled": bool(row["dm_push_enabled"]),
             "dm_push_time": row["dm_push_time"] or "21:00",
             "dm_last_pushed_date": row["dm_last_pushed_date"] or "",
+            "language": normalize_lang(row["language"]) if "language" in row.keys() else "zh-Hant",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -412,9 +418,11 @@ class TimetableDB:
         day_tips: dict[str, Any] | None = None,
         calibration: dict[str, Any] | None = None,
         clear_calibration: bool = False,
+        language: str | None = None,
     ) -> dict[str, Any]:
         uid = str(discord_user_id)
         now = _utc_now_iso()
+        norm_lang = normalize_lang(language) if language is not None else None
         with self._lock:
             if school_key is not None:
                 school_key = school_key.strip() or None
@@ -428,8 +436,8 @@ class TimetableDB:
                         discord_user_id, school_key, class_name, homeroom,
                         electives_summary, bell_schedule_json, subjects_json,
                         cycle_days_json, raw_class_template_json, day_tips_json,
-                        calibration_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        calibration_json, language, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         uid,
@@ -443,6 +451,7 @@ class TimetableDB:
                         _json_dumps(raw_class_template or {}),
                         _json_dumps(day_tips or {}),
                         "" if clear_calibration or calibration is None else _json_dumps(calibration),
+                        norm_lang or "zh-Hant",
                         now,
                         now,
                     ),
@@ -466,6 +475,7 @@ class TimetableDB:
                         raw_class_template_json = ?,
                         day_tips_json = ?,
                         calibration_json = ?,
+                        language = ?,
                         updated_at = ?
                     WHERE discord_user_id = ?
                     """,
@@ -480,12 +490,18 @@ class TimetableDB:
                         _json_dumps(raw_class_template if raw_class_template is not None else existing["raw_class_template"]),
                         _json_dumps(day_tips if day_tips is not None else existing["day_tips"]),
                         next_cal,
+                        norm_lang if norm_lang is not None else existing.get("language", "zh-Hant"),
                         now,
                         uid,
                     ),
                 )
             self._conn.commit()
             return self.get_user(uid)  # type: ignore[return-value]
+
+    def update_user_language(self, discord_user_id: str | int, language: str) -> dict[str, Any]:
+        uid = str(discord_user_id)
+        norm = normalize_lang(language)
+        return self.upsert_user(uid, language=norm)
 
     def update_user_calibration(
         self,

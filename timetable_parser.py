@@ -25,6 +25,7 @@ from hk_holidays import (
     get_default_bell_schedule,
     merge_subject_metadata,
 )
+from i18n import normalize_lang, to_zh_hans
 
 MAX_PDF_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_PDF_PAGES = 3
@@ -34,6 +35,13 @@ NON_LESSON_RE = re.compile(
     re.I,
 )
 DAY_HEADER_RE = re.compile(r"\b(?:Day|Cycle\s*Day|D)\s*([1-9]\d?)\b", re.I)
+WEEKDAY_HEADER_PATTERNS: list[tuple[re.Pattern[str], int]] = [
+    (re.compile(r"(?:\bMon(?:day)?\b|[週周]一|星期一)", re.I), 1),
+    (re.compile(r"(?:\bTue(?:s|sday)?\b|[週周]二|星期二)", re.I), 2),
+    (re.compile(r"(?:\bWed(?:nesday)?\b|[週周]三|星期三)", re.I), 3),
+    (re.compile(r"(?:\bThu(?:r|rs|rsday)?\b|[週周]四|星期四)", re.I), 4),
+    (re.compile(r"(?:\bFri(?:day)?\b|[週周]五|星期五)", re.I), 5),
+]
 
 KNOWN_TEACHER_SKIP = frozenset({"ROOM", "TEACHER", "DAY", "PERIOD", "TIME", "ELECTIVE", "CLASS", "BREAK", "LUNCH"})
 COMMON_ROOM_RE = re.compile(
@@ -41,18 +49,40 @@ COMMON_ROOM_RE = re.compile(
     re.I,
 )
 
-AI_CONVERSION_PROMPT = """請幫我把這張香港中學課表圖片／PDF 轉換成嚴格的純 JSON 格式，只輸出單行緊湊 JSON（不要多餘解釋文字、縮進空格或換行，確保總字數小於 3800 字）。
+AI_CONVERSION_PROMPT = """請幫我把這張香港中／小學課表圖片／PDF 轉換成嚴格的純 JSON 格式，只輸出單行緊湊 JSON（不要多餘解釋文字、縮進空格或換行，確保總字數小於 3800 字）。
 規則：
-1. 若這是我個人的課表，填在 `cycle_days`（鍵為 "1", "2"...）；若這是全班課表（含選修組別），請把選修選項填進 `elective_groups`，並把每日節次填進 `grid`。
+1. 若這是個人課表或小學固定星期一至五課表，填在 `cycle_days`（循環周鍵為 "1","2"...；小學固定星期一至五請用 "1"=週一 至 "5"=週五）；若含選修分組，把選項填進 `elective_groups`，每日節次填進 `grid`。
 2. 若某節選修課在特定日子使用「特例課室」（例如平時在實驗室，但 Day 1 第 1 節改在普通課室），請在該節加上 `room_override`: `{"CHEM":"R302"}`。
 3. 雙老師或分班課室請保留斜線格式，例如 `"teacher":"T02/T09","room":"R301/R501"`。
 4. 務必壓縮成單行輸出（不要縮進與換行），避免超過 Discord 彈窗 4000 字上限！
-5. 若課表有寫每節時間，請一併填入 `bell`（如 `"bell":{"regular":{"1":"08:30-09:15",...}}`；若同時附有壓縮時間表可再加 `"compressed":{"1":"08:15-08:50",...}`）。
+5. 若課表有寫每節時間，請一併填入 `bell`（如 `"bell":{"regular":{"1":"08:30-09:15",...}}`；若有壓縮／半日時間表可加 `"compressed":{...}`）。
 
 請嚴格套用以下單行緊湊 JSON 結構：
 ```json
 {"class_name":"4A","homeroom":"R301","cycle_length":6,"bell":{"regular":{"1":"08:30-09:15","2":"09:30-10:15","3":"10:20-11:05"}},"elective_groups":{"Elective 1":[{"subject":"CHEM","teacher":"T05","room":"C.LAB"},{"subject":"PHY","teacher":"T08","room":"P.LAB"}]},"grid":{"1":[{"period":1,"subject":"Elective 1","room_override":{"CHEM":"R302"}},{"period":2,"subject":"ENG","teacher":"T02","room":"R301"},{"period":3,"subject":"PE","teacher":"T10","room":"GYM"}]}}
 ```"""
+
+AI_CONVERSION_PROMPT_EN = """Please convert this Hong Kong Primary/Secondary school timetable image/PDF into strict single-line compact JSON (no extra commentary, no indentation or newlines, under 3800 chars).
+Rules:
+1. For a personal or Primary fixed Mon–Fri timetable, put lessons in `cycle_days` (use "1".."5" for Mon–Fri, or "1".."N" for Cycle Days). For class timetables with elective splits, list options under `elective_groups` and slots under `grid`.
+2. If an elective uses a special room on a specific period, add `"room_override":{"CHEM":"R302"}`.
+3. Keep slash notation for split teachers/rooms, e.g. `"teacher":"T02/T09","room":"R301/R501"`.
+4. Output strictly as ONE compact line (no pretty-printing) so it fits Discord's 4000-char modal limit.
+5. If period times are shown, include `"bell":{"regular":{"1":"08:30-09:15",...}}` (and `"compressed":{...}` if shown).
+
+Follow this exact single-line JSON schema:
+```json
+{"class_name":"P4A","homeroom":"R301","cycle_length":5,"bell":{"regular":{"1":"08:20-08:55","2":"08:55-09:30"}},"cycle_days":{"1":[{"period":1,"subject":"CHIN","teacher":"T01","room":"R301"},{"period":2,"subject":"GS","teacher":"T04","room":"R301"},{"period":3,"subject":"PE","teacher":"T10","room":"GYM"}]}}
+```"""
+
+
+def get_ai_conversion_prompt(lang: str = "zh-Hant") -> str:
+    norm = normalize_lang(lang)
+    if norm == "en":
+        return AI_CONVERSION_PROMPT_EN
+    if norm == "zh-Hans":
+        return to_zh_hans(AI_CONVERSION_PROMPT)
+    return AI_CONVERSION_PROMPT
 
 
 def _normalize_group_key(name: str) -> str:
@@ -604,7 +634,7 @@ def _extract_metadata_from_text(full_text: str) -> tuple[str, str]:
             clean_ln = ln.strip()
             if not clean_ln or DAY_HEADER_RE.search(clean_ln) or "period" in clean_ln.lower():
                 continue
-            m_hdr = re.match(r"^([1-6][A-Z])\s+.+?\s+([A-Z]?\d{3,4}[A-Z]?)$", clean_ln, re.I)
+            m_hdr = re.match(r"^([PS]?[1-6][A-Z])\s+.+?\s+([A-Z]?\d{3,4}[A-Z]?)$", clean_ln, re.I)
             if m_hdr:
                 if not class_name:
                     class_name = m_hdr.group(1).upper()
@@ -634,17 +664,32 @@ def parse_timetable_tables(
         if not tbl or len(tbl) < 2:
             continue
         found_days: dict[int, int] = {}
-        # Scan top 4 rows for Day 1..N headers
+        # Scan top 4 rows for Day 1..N headers, or Primary Mon..Fri weekday headers
         for row in tbl[:4]:
+            row_days: dict[int, int] = {}
             for col_idx, cell in enumerate(row):
                 if not cell:
                     continue
-                m_d = DAY_HEADER_RE.search(str(cell))
+                cell_s = str(cell)
+                m_d = DAY_HEADER_RE.search(cell_s)
                 if m_d:
                     d_num = int(m_d.group(1))
                     if 1 <= d_num <= 14:
-                        found_days[col_idx] = d_num
-            if len(found_days) >= 3:
+                        row_days[col_idx] = d_num
+            if len(row_days) < 3:
+                row_wd: dict[int, int] = {}
+                for col_idx, cell in enumerate(row):
+                    if not cell:
+                        continue
+                    cell_s = str(cell)
+                    for pat, wd_num in WEEKDAY_HEADER_PATTERNS:
+                        if pat.search(cell_s):
+                            row_wd[col_idx] = wd_num
+                            break
+                if len(row_wd) >= 3:
+                    row_days = row_wd
+            if len(row_days) >= 3:
+                found_days = row_days
                 break
 
         if len(found_days) >= 3 and len(found_days) > len(day_col_map):
@@ -674,7 +719,7 @@ def parse_timetable_tables(
     header_row_idx = 0
     for idx, row in enumerate(main_grid_table[:4]):
         row_txt = " ".join(str(c or "") for c in row)
-        if len(DAY_HEADER_RE.findall(row_txt)) >= 3:
+        if len(DAY_HEADER_RE.findall(row_txt)) >= 3 or sum(1 for pat, _ in WEEKDAY_HEADER_PATTERNS if pat.search(row_txt)) >= 3:
             header_row_idx = idx
             break
 

@@ -28,6 +28,7 @@ from ui_setup import (
     CalendarMenuView,
     CalibrationView,
     DmPushSettingsView,
+    LanguagePickerView,
     MoreMenuView,
     OddEvenCalendarModal,
     PasteAiJsonModal,
@@ -35,6 +36,7 @@ from ui_setup import (
     SetupDashboardView,
     SnapshotPreviewConfirmView,
     TimetableMenuView,
+    WeeklyCalendarModal,
     build_snapshot_preview_text,
 )
 
@@ -435,10 +437,10 @@ class TestV21Features(unittest.TestCase):
         }
 
         async def _check() -> None:
-            # 1. Brand-new user: hides Personal hub, hides Share/Delete, keeps quick Redeem & Demo
+            # 1. Brand-new user: hides Personal hub, hides Share/Delete, keeps quick Redeem & Language
             v_dash_new = SetupDashboardView(self.db, "u_new", self.cooldowns)
             new_labels = [c.label for c in v_dash_new.children if isinstance(c, discord.ui.Button)]
-            self.assertEqual(new_labels, ["📅 校曆設定", "📄 課表匯入", "🔗 輸分享碼"])
+            self.assertEqual(new_labels, ["📅 校曆設定", "📄 課表匯入", "🔗 輸分享碼", "🌐 語言"])
             self.assertEqual(v_dash_new.timeout, 1800)
             v_tt_new = TimetableMenuView(self.db, self.cooldowns, "u_new")
             self.assertEqual(v_tt_new.timeout, 1800)
@@ -467,7 +469,7 @@ class TestV21Features(unittest.TestCase):
             self.assertEqual(v_dash_bound.open_calendar_hub.label, "📅 管理校曆")
             self.assertEqual(
                 [c.label for c in v_dash_bound.children if isinstance(c, discord.ui.Button)],
-                ["📅 管理校曆", "📄 課表匯入", "🔗 分享更多"],
+                ["📅 管理校曆", "📄 課表匯入", "🔗 分享更多", "🌐 語言"],
             )
             v_tt_bound = TimetableMenuView(self.db, self.cooldowns, "u_bound_only")
             self.assertEqual(
@@ -481,7 +483,7 @@ class TestV21Features(unittest.TestCase):
             )
             v_cal_unbound = CalendarMenuView(self.db, self.cooldowns, "u_new")
             self.assertFalse(v_cal_unbound.is_manage_mode)
-            self.assertEqual(len(v_cal_unbound.children), 5)
+            self.assertEqual(len(v_cal_unbound.children), 6)
             v_cal_bound = CalendarMenuView(self.db, self.cooldowns, "u_bound_only")
             self.assertTrue(v_cal_bound.is_manage_mode)
             self.assertEqual(len(v_cal_bound.children), 4)
@@ -495,7 +497,7 @@ class TestV21Features(unittest.TestCase):
             self.assertEqual(v_dash.timeout, 1800)
             self.assertEqual(
                 [c.label for c in v_dash.children if isinstance(c, discord.ui.Button)],
-                ["📅 校曆設定", "📄 更新課表", "🔔 每晚私訊", "🔗 分享更多"],
+                ["📅 校曆設定", "📄 更新課表", "🔔 每晚私訊", "🔗 分享更多", "🌐 語言"],
             )
             v_tt_saved = TimetableMenuView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
@@ -534,7 +536,7 @@ class TestV21Features(unittest.TestCase):
             v_dash_elec = SetupDashboardView(self.db, "u_elec", self.cooldowns)
             self.assertEqual(
                 [c.label for c in v_dash_elec.children if isinstance(c, discord.ui.Button)],
-                ["📅 校曆設定", "📄 更新課表", "⚙️ 個人提醒", "🔗 分享更多"],
+                ["📅 校曆設定", "📄 更新課表", "⚙️ 個人提醒", "🔗 分享更多", "🌐 語言"],
             )
             v_per_elec = PersonalMenuView(self.db, self.cooldowns, "u_elec")
             self.assertEqual(
@@ -693,6 +695,133 @@ class TestV21Features(unittest.TestCase):
             self.assertIn("4000 字上限", trunc_msg)
             self.assertIn("單行無換行格式", trunc_msg)
             self.assertIn("上傳 PDF", trunc_msg)
+
+        asyncio.run(_run())
+
+    def test_primary_weekly_mode_pdf_and_trilingual_localization(self) -> None:
+        from hk_holidays import build_auto_day_reminders, lookup_subject_meta
+        from schedule_engine import compute_weekly_day, format_cycle_slot_label
+        from timetable_parser import get_ai_conversion_prompt, parse_timetable_tables
+
+        # 1. Primary school fixed Mon-Fri PDF parsing (weekday headers + P4A + GS/PH/PS/HW)
+        primary_table = [
+            ["Time", "Mon", "Tue", "Wed", "Thu", "Fri"],
+            ["08:20-08:55", "CHIN", "ENG", "MATH", "GS", "PH"],
+            ["08:55-09:30", "PS\nSCI RM", "PE\nPLAYGROUND", "VA\nART RM", "MUS\nMUS RM", "HW"],
+        ]
+        parsed_pri = parse_timetable_tables([primary_table], full_text="Class: P4A  Room: 401")
+        self.assertTrue(parsed_pri["ok"])
+        self.assertEqual(parsed_pri["template"]["class_name"], "P4A")
+        self.assertEqual(parsed_pri["template"]["cycle_length"], 5)
+        self.assertEqual(parsed_pri["template"]["grid"]["4"][0]["subject"], "GS")
+        self.assertEqual(parsed_pri["template"]["grid"]["5"][0]["subject"], "PH")
+
+        # 2. Fixed weekly calendar mode: holiday on Thursday Oct 1 does NOT shift Friday (still slot 5!)
+        off_cfg = {"use_hk_holidays": True, "school_weekdays": [0, 1, 2, 3, 4], "holidays": [], "exams": [], "compressed": []}
+        thu_slot, thu_ev, thu_tags = compute_weekly_day(date(2026, 10, 1), off_cfg)
+        self.assertIsNone(thu_slot)
+        self.assertIn("holiday", thu_tags)
+        self.assertTrue(any("National Day" in e for e in thu_ev))
+        fri_slot, _, _ = compute_weekly_day(date(2026, 10, 2), off_cfg)
+        self.assertEqual(fri_slot, 5)  # Friday stays slot 5!
+
+        # 3. Trilingual support (zh-Hant / zh-Hans / en) across subjects, reminders, prompts, embeds, and UI buttons
+        self.assertEqual(lookup_subject_meta("GS", lang="zh-Hant")["name"], "常識")
+        self.assertEqual(lookup_subject_meta("GS", lang="zh-Hans")["name"], "常识")
+        self.assertEqual(lookup_subject_meta("GS", lang="en")["name"], "General Studies")
+        self.assertEqual(lookup_subject_meta("PH", lang="en")["name"], "Primary Humanities")
+        self.assertEqual(lookup_subject_meta("PS", lang="en")["name"], "Primary Science")
+
+        self.assertEqual(format_cycle_slot_label(3, "weekly", lang="zh-Hant"), "週三")
+        self.assertEqual(format_cycle_slot_label(3, "weekly", lang="zh-Hans"), "周三")
+        self.assertEqual(format_cycle_slot_label(3, "weekly", lang="en"), "Wed")
+
+        en_rem = build_auto_day_reminders([{"period": 1, "subject": "PE", "room": "GYM"}], lang="en")
+        self.assertIn("PE kit", en_rem)
+        hans_rem = build_auto_day_reminders([{"period": 1, "subject": "PE", "room": "GYM"}], lang="zh-Hans")
+        self.assertIn("体育服", hans_rem)
+
+        self.assertIn("Primary/Secondary", get_ai_conversion_prompt("en"))
+        self.assertIn("小学", get_ai_conversion_prompt("zh-Hans"))
+
+        class _DummyResp:
+            def __init__(self) -> None:
+                self.edits: list[dict] = []
+
+            async def edit_message(self, **kwargs) -> None:
+                self.edits.append(kwargs)
+
+        class _DummyInter:
+            def __init__(self, uid: str) -> None:
+                self.user = type("U", (), {"id": uid})()
+                self.response = _DummyResp()
+
+        async def _run() -> None:
+            # WeeklyCalendarModal binds primary school cleanly
+            wk_modal = WeeklyCalendarModal(self.db, self.cooldowns, "u_pri")
+            wk_modal.school_name._value = "Example Primary School"
+            wk_modal.hk_holidays._value = "Yes"
+            wk_modal.custom_holidays._value = ""
+            await wk_modal.on_submit(_DummyInter("u_pri"))
+            u_pri = self.db.get_user("u_pri")
+            sch_pri = self.db.get_school(u_pri["school_key"])
+            self.assertEqual(sch_pri["calendar_mode"], "weekly")
+            self.assertEqual(sch_pri["cycle_length"], 5)
+
+            # Attach primary timetable & verify zh-Hans and en embeds + button labels (all <= 12 chars)
+            self.db.upsert_user(
+                "u_pri",
+                class_name="P4A",
+                homeroom="401",
+                cycle_days={
+                    "1": [{"period": 1, "time": "08:20-08:55", "subject": "GS", "room": "401"}],
+                    "3": [{"period": 1, "time": "08:20-08:55", "subject": "PE", "room": "GYM"}],
+                },
+            )
+            for lang_code, expected_title, expected_lang_btn in (
+                ("zh-Hant", "香港中小學課表機器人", "🌐 語言"),
+                ("zh-Hans", "香港中小学课表机器人", "🌐 语言"),
+                ("en", "HK School Timetable Bot", "🌐 Language"),
+            ):
+                self.db.update_user_language("u_pri", lang_code)
+                u_rec = self.db.get_user("u_pri")
+                self.assertEqual(u_rec["language"], lang_code)
+                dash_emb = build_setup_dashboard_embed(u_rec, sch_pri)
+                self.assertIn(expected_title, dash_emb.title or "")
+
+                v_dash = SetupDashboardView(self.db, "u_pri", self.cooldowns)
+                labels = [c.label for c in v_dash.children if isinstance(c, discord.ui.Button)]
+                self.assertIn(expected_lang_btn, labels)
+                for hub in (
+                    v_dash,
+                    CalendarMenuView(self.db, self.cooldowns, "u_pri"),
+                    CalendarMenuView(self.db, self.cooldowns, "u_pri", force_bind=True),
+                    TimetableMenuView(self.db, self.cooldowns, "u_pri"),
+                    MoreMenuView(self.db, self.cooldowns, "u_pri"),
+                    LanguagePickerView(self.db, self.cooldowns, "u_pri"),
+                ):
+                    for btn in hub.children:
+                        if isinstance(btn, discord.ui.Button):
+                            self.assertLessEqual(len(btn.label or ""), 12)
+
+                hkt = timezone(timedelta(hours=8))
+                payload, rcfg = build_user_schedule_payload(
+                    self.db,
+                    "u_pri",
+                    mode="next_school",
+                    custom="Wed",
+                    now_dt=datetime(2026, 12, 7, 10, 0, tzinfo=hkt),
+                )
+                tt_emb = build_timetable_embed(payload, rcfg)
+                if lang_code == "en":
+                    self.assertIn("Wed Full Timetable", tt_emb.title or "")
+                    self.assertIn("PE kit", tt_emb.fields[-1].value)
+                elif lang_code == "zh-Hans":
+                    self.assertIn("周三 完整课表", tt_emb.title or "")
+                    self.assertIn("体育服", tt_emb.fields[-1].value)
+                else:
+                    self.assertIn("週三 完整課表", tt_emb.title or "")
+                    self.assertIn("體育服", tt_emb.fields[-1].value)
 
         asyncio.run(_run())
 

@@ -12,6 +12,8 @@ from copy import deepcopy
 import re
 from typing import Any
 
+from i18n import normalize_lang, to_zh_hans, tr
+
 HK_PUBLIC_HOLIDAYS: list[dict[str, str]] = [
     # 2025-2026 School Year
     {"start": "2025-10-01", "end": "2025-10-01", "label": "國慶日 (National Day)"},
@@ -190,9 +192,63 @@ DEFAULT_SUBJECTS: dict[str, dict[str, str]] = {
     "CAREER": {"name": "生涯規劃", "emoji": "🧭"},
     "CLP": {"name": "生涯規劃", "emoji": "🧭"},
     "LP": {"name": "生命教育", "emoji": "🧭"},
+    # Hong Kong Primary School Curriculum (including 2025/26 Primary Humanities & Primary Science)
+    "GS": {"name": "常識", "emoji": "🌐"},
+    "GEN": {"name": "常識", "emoji": "🌐"},
+    "PH": {"name": "小學人文", "emoji": "🌏"},
+    "PHUM": {"name": "小學人文", "emoji": "🌏"},
+    "HUM": {"name": "人文科", "emoji": "🌏"},
+    "PS": {"name": "小學科學", "emoji": "🔬"},
+    "PSCI": {"name": "小學科學", "emoji": "🔬"},
+    "HW": {"name": "導修/功課", "emoji": "✏️"},
+    "GD": {"name": "功課輔導", "emoji": "✏️"},
+    "MR": {"name": "早讀課", "emoji": "📚"},
+    "MGA": {"name": "成長課", "emoji": "🌱"},
+    "MGE": {"name": "德育成長", "emoji": "🌱"},
+    "LIFE": {"name": "生命教育", "emoji": "🌱"},
+}
+
+SUBJECT_EN_NAMES: dict[str, str] = {
+    "CHIN": "Chinese", "CHI": "Chinese", "CHLANG": "Chinese", "CHIL": "Chinese Lit.", "CLIT": "Chinese Lit.",
+    "ENG": "English", "EL": "English", "ENGL": "English", "ENGO": "Eng. Oral", "ORAL": "Oral", "NET": "NET",
+    "ELIT": "Eng. Lit.", "LIT": "Literature", "READ": "Reading", "MR": "Morning Reading",
+    "PTH": "Putonghua", "PUT": "Putonghua",
+    "FREN": "French", "FRE": "French", "JAP": "Japanese", "JPN": "Japanese", "SPAN": "Spanish", "SPA": "Spanish", "KOR": "Korean",
+    "MATH": "Maths", "MAT": "Maths", "MATHS": "Maths", "M1": "Maths (M1)", "M2": "Maths (M2)",
+    "CS": "Citizenship", "CSD": "Citizenship", "LS": "Liberal Studies",
+    "CES": "Citizenship & Econ", "L&S": "Life & Society", "LNS": "Life & Society", "PSHE": "PSHE",
+    "CHIS": "Chinese History", "CHIST": "Chinese History", "HIST": "History", "WHIST": "World History",
+    "GEOG": "Geography", "GEO": "Geography", "ECON": "Economics", "ECO": "Economics",
+    "BAFS": "BAFS", "BAF": "BAFS", "ACC": "Accounting", "ACCT": "Accounting", "BUS": "Business", "BM": "Business Mgmt",
+    "THS": "Tourism", "TH": "Tourism", "HMSC": "Health Mgmt", "HMS": "Health Mgmt",
+    "PHY": "Physics", "PHYS": "Physics", "CHEM": "Chemistry", "CHE": "Chemistry", "BIO": "Biology", "BIOL": "Biology",
+    "IS": "Int. Science", "SCI": "Science", "CSCI": "Combined Sci.", "PS": "Primary Science", "PSCI": "Primary Science",
+    "GS": "General Studies", "GEN": "General Studies", "PH": "Primary Humanities", "PHUM": "Primary Humanities", "HUM": "Humanities",
+    "ICT": "ICT", "IT": "IT", "CL": "Computer", "COMP": "Computer", "COM": "Computer",
+    "STEAM": "STEAM", "STEM": "STEM", "AI": "AI", "CODE": "Coding", "ROBOT": "Robotics",
+    "DAT": "Design & Tech", "DT": "Design & Tech", "D&T": "Design & Tech", "TE": "Tech Ed.", "TL": "Tech & Living",
+    "VA": "Visual Arts", "ART": "Visual Arts", "ARTD": "Art & Design",
+    "MUS": "Music", "MUSIC": "Music", "DRAMA": "Drama", "DRA": "Drama",
+    "HE": "Home Econ.", "HEC": "Home Econ.", "HECON": "Home Econ.", "TLF": "Food & Living",
+    "COOK": "Cooking", "FN": "Food Science", "F&N": "Food & Nutrition", "SEW": "Needlework",
+    "PE": "PE", "PED": "PE", "P.E.": "PE", "SPORT": "Sports", "SWIM": "Swimming",
+    "RME": "Religious Ed.", "ERS": "Ethics & Rel.", "RS": "Religious Studies", "REL": "Religion", "RE": "Religious Ed.",
+    "BIBLE": "Bible", "BK": "Bible Knowledge", "ETH": "Ethics", "ME": "Moral Ed.", "MCE": "Moral & Civic",
+    "LWL": "Life-wide Learning", "OLE": "OLE", "ECA": "ECA", "CCA": "CCA", "CLUB": "Club", "ACT": "Activity",
+    "HM": "Class Period", "CT": "Class Teacher", "CTP": "Class Period", "FORM": "Form Period", "FT": "Form Teacher",
+    "TUT": "Tutorial", "HW": "Homework", "GD": "Guided Study", "MGA": "Growth Ed.", "MGE": "Moral Growth", "LIFE": "Life Ed.",
+    "ASM": "Assembly", "ASS": "Assembly", "ASSEM": "Assembly",
+    "LIB": "Library", "STUDY": "Self-Study", "SS": "Self-Study", "SELF": "Self-Study",
+    "GUID": "Guidance", "CAREER": "Career Planning", "CLP": "Life Planning", "LP": "Life Ed.",
 }
 
 _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
+    (("常識", "常识"), "GS", "🌐"),
+    (("小學人文", "小学人文", "人文"), "PH", "🌏"),
+    (("小學科學", "小学科学"), "PS", "🔬"),
+    (("導修", "导修", "功課", "功课"), "HW", "✏️"),
+    (("早讀", "早读"), "MR", "📚"),
+    (("成長", "成长"), "MGA", "🌱"),
     (("體育", "体育"), "PE", "👕"),
     (("游泳", "游水"), "SWIM", "🏊"),
     (("視藝", "视艺", "美術", "美术"), "VA", "🎨"),
@@ -224,11 +280,11 @@ _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
 ]
 
 PE_SUBJECT_CODES: frozenset[str] = frozenset({"PE", "PED", "P.E.", "SPORT", "SWIM"})
-LAB_SUBJECT_CODES: frozenset[str] = frozenset({"CHEM", "CHE", "PHY", "PHYS", "BIO", "BIOL", "IS", "SCI", "CSCI"})
+LAB_SUBJECT_CODES: frozenset[str] = frozenset({"CHEM", "CHE", "PHY", "PHYS", "BIO", "BIOL", "IS", "SCI", "CSCI", "PS", "PSCI"})
 HIGHLIGHT_CHAIN_CODES: frozenset[str] = frozenset(
     {
         "PE", "PED", "P.E.", "SPORT", "SWIM",
-        "CHEM", "CHE", "PHY", "PHYS", "BIO", "BIOL", "IS", "SCI", "CSCI",
+        "CHEM", "CHE", "PHY", "PHYS", "BIO", "BIOL", "IS", "SCI", "CSCI", "PS", "PSCI", "GS", "PH", "PHUM",
         "ICT", "IT", "CL", "COMP", "STEAM", "STEM", "AI", "DAT", "DT", "D&T",
         "VA", "ART", "MUS", "MUSIC", "HE", "HEC", "HECON", "TLF", "COOK", "FN", "F&N",
         "CHIS", "HIST", "GEOG", "ECON", "BAFS", "M1", "M2", "DRAMA",
@@ -256,20 +312,35 @@ def normalize_subject_code_base(raw_subject: str) -> str:
     return up
 
 
-def lookup_subject_meta(raw_subject: str, subjects_cfg: dict[str, Any] | None = None) -> dict[str, str]:
-    """Resolve display name and emoji for any subject code, alias, group suffix, or Chinese name."""
+def lookup_subject_meta(
+    raw_subject: str,
+    subjects_cfg: dict[str, Any] | None = None,
+    lang: str = "zh-Hant",
+) -> dict[str, str]:
+    """Resolve localized display name and emoji for any subject code, alias, suffix, or Chinese name."""
     raw = str(raw_subject or "").strip()
+    norm_lang = normalize_lang(lang)
     cfg = subjects_cfg if isinstance(subjects_cfg, dict) else DEFAULT_SUBJECTS
+    base = normalize_subject_code_base(raw)
+
+    def _localize_meta(name_val: str, emoji_val: str, code_hint: str) -> dict[str, str]:
+        if norm_lang == "en":
+            en_name = SUBJECT_EN_NAMES.get(code_hint) or SUBJECT_EN_NAMES.get(base)
+            return {"name": en_name or name_val, "emoji": emoji_val}
+        if norm_lang == "zh-Hans":
+            return {"name": to_zh_hans(name_val), "emoji": emoji_val}
+        return {"name": name_val, "emoji": emoji_val}
+
     if raw in cfg and isinstance(cfg[raw], dict):
-        return {"name": str(cfg[raw].get("name") or raw), "emoji": str(cfg[raw].get("emoji") or "📘")}
+        return _localize_meta(str(cfg[raw].get("name") or raw), str(cfg[raw].get("emoji") or "📘"), raw.upper())
     up = raw.upper()
     if up in cfg and isinstance(cfg[up], dict):
-        return {"name": str(cfg[up].get("name") or raw), "emoji": str(cfg[up].get("emoji") or "📘")}
-    base = normalize_subject_code_base(raw)
+        return _localize_meta(str(cfg[up].get("name") or raw), str(cfg[up].get("emoji") or "📘"), up)
     if base in cfg and isinstance(cfg[base], dict):
-        return {"name": str(cfg[base].get("name") or raw), "emoji": str(cfg[base].get("emoji") or "📘")}
+        return _localize_meta(str(cfg[base].get("name") or raw), str(cfg[base].get("emoji") or "📘"), base)
     if base in DEFAULT_SUBJECTS:
-        return dict(DEFAULT_SUBJECTS[base])
+        d = DEFAULT_SUBJECTS[base]
+        return _localize_meta(d["name"], d["emoji"], base)
     return {"name": raw, "emoji": "📘"}
 
 
@@ -284,10 +355,11 @@ def build_auto_day_reminders(
     *,
     special_notes: list[str] | None = None,
     max_lines: int = 3,
+    lang: str = "zh-Hant",
 ) -> str:
     """
-    Generate concise, practical daily packing/preparation reminders based on today's subjects
-    and lab rooms (PE, Swim, Lab, Visual Arts, Music, Home Economics, D&T/STEM, ICT).
+    Generate concise, practical daily packing/preparation reminders in zh-Hant / zh-Hans / en
+    based on today's subjects and lab rooms (PE, Swim, Lab, VA, Music, HE, D&T/STEM, ICT).
     """
     if not lessons and not special_notes:
         return ""
@@ -297,37 +369,88 @@ def build_auto_day_reminders(
     reminders: list[str] = []
 
     if "SWIM" in code_set:
-        reminders.append("🏊 今天有游泳課，記得帶泳衣、泳鏡、泳帽和毛巾！")
+        reminders.append(
+            tr(
+                lang,
+                "🏊 今天有游泳課，記得帶泳衣、泳鏡、泳帽和毛巾！",
+                "🏊 Swimming today — remember your swimwear, goggles, cap, and towel!",
+            )
+        )
     elif code_set & {"PE", "PED", "P.E.", "SPORT"}:
-        reminders.append("👕 今天有體育課，記得帶體育服、運動鞋和水壺！")
+        reminders.append(
+            tr(
+                lang,
+                "👕 今天有體育課，記得帶體育服、運動鞋和水壺！",
+                "👕 PE today — remember your PE kit, sports shoes, and water bottle!",
+            )
+        )
 
     if special_notes:
-        reminders.append("📍 " + "；".join(special_notes))
+        sep = "; " if normalize_lang(lang) == "en" else "；"
+        notes_joined = sep.join(to_zh_hans(n) if normalize_lang(lang) == "zh-Hans" else n for n in special_notes)
+        reminders.append(f"📍 {notes_joined}")
 
-    # Science lab reminder when a science class is scheduled in a lab room
+    # Science lab reminder when a science class is scheduled in a lab / science room
     lab_rooms: list[str] = []
     for it, c in zip(lessons, codes):
         room = str(it.get("room") or "").strip()
-        if c in LAB_SUBJECT_CODES and room and re.search(r"(?:LAB|實驗|实验)", room, re.I):
+        if c in LAB_SUBJECT_CODES and room and re.search(r"(?:LAB|SCI|STEM|實驗|实验|科學|科学)", room, re.I):
             if room not in lab_rooms:
                 lab_rooms.append(room)
     if lab_rooms:
-        reminders.append(f"🧪 今天有科學實驗課（`{' / '.join(lab_rooms[:2])}`），記得帶實驗袍與實驗簿！")
+        rooms_str = " / ".join(lab_rooms[:2])
+        reminders.append(
+            tr(
+                lang,
+                f"🧪 今天有科學實驗課（`{rooms_str}`），記得帶實驗袍與實驗簿！",
+                f"🧪 Science Lab today (`{rooms_str}`) — remember your lab coat & workbook!",
+            )
+        )
 
     if code_set & {"VA", "ART", "ARTD"}:
-        reminders.append("🎨 今天有視藝課，記得帶畫具、顏料或作品資料夾！")
+        reminders.append(
+            tr(
+                lang,
+                "🎨 今天有視藝課，記得帶畫具、顏料或作品資料夾！",
+                "🎨 Visual Arts today — remember your art supplies & portfolio!",
+            )
+        )
     if code_set & {"HE", "HEC", "HECON", "TLF", "COOK", "FN", "F&N", "SEW"}:
-        reminders.append("🍳 今天有家政／科技與生活課，記得帶圍裙、食材或針線材料！")
+        reminders.append(
+            tr(
+                lang,
+                "🍳 今天有家政／科技與生活課，記得帶圍裙、食材或針線材料！",
+                "🍳 Home Econ / Tech & Living today — remember your apron & materials!",
+            )
+        )
     if code_set & {"MUS", "MUSIC"}:
-        reminders.append("🎵 今天有音樂課，記得帶樂譜或牧童笛／樂器！")
+        reminders.append(
+            tr(
+                lang,
+                "🎵 今天有音樂課，記得帶樂譜或牧童笛／樂器！",
+                "🎵 Music today — remember your music book & recorder/instrument!",
+            )
+        )
     if code_set & {"DAT", "DT", "D&T", "TE", "STEAM", "STEM", "ROBOT"}:
-        reminders.append("🛠️ 今天有設計與科技／STEM 課，記得帶草圖或作品材料！")
+        reminders.append(
+            tr(
+                lang,
+                "🛠️ 今天有設計與科技／STEM 課，記得帶草圖或作品材料！",
+                "🛠️ D&T / STEM today — remember your sketches & project materials!",
+            )
+        )
     if code_set & {"ICT", "IT", "CL", "COMP", "COM", "CODE"} and any(
         re.search(r"(?:COMP|ICT|MMLC|IT|電腦|电脑)", str(it.get("room") or ""), re.I)
         for it, c in zip(lessons, codes)
         if c in {"ICT", "IT", "CL", "COMP", "COM", "CODE"}
     ):
-        reminders.append("💻 今天有電腦室課堂，記得帶練習檔／USB 或確認登入帳號！")
+        reminders.append(
+            tr(
+                lang,
+                "💻 今天有電腦室課堂，記得帶練習檔／USB 或確認登入帳號！",
+                "💻 Computer Room lesson today — remember your files/USB & login!",
+            )
+        )
 
     return "\n".join(reminders[:max_lines])
 

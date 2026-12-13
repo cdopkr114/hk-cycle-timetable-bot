@@ -26,6 +26,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 
 from db import CooldownManager, TimetableDB
+from i18n import normalize_lang, tr
 from schedule_engine import (
     build_user_schedule_payload,
     get_local_now,
@@ -90,6 +91,17 @@ def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str |
     return False
 
 
+def _get_timetable_menu_options(lang: str = "zh-Hant") -> list[tuple[str, str, str, str]]:
+    return [
+        ("next_school", tr(lang, "下一個上課天（預設）", "Next School Day (Default)"), "🎒", tr(lang, "自動定位最近一個上課日（放學後自動切換下一天）", "Auto-focus next active school day")),
+        ("today", tr(lang, "今天", "Today"), "📅", tr(lang, "查看今天的校曆與個人課表", "View today's schedule")),
+        ("tomorrow", tr(lang, "明天", "Tomorrow"), "🌅", tr(lang, "查看明天的校曆與個人課表", "View tomorrow's schedule")),
+        ("day_after", tr(lang, "後天", "In 2 Days"), "🗓️", tr(lang, "查看後天的校曆與個人課表", "View schedule in 2 days")),
+        ("week", tr(lang, "本周（未來 7 天）", "Next 7 Days"), "📆", tr(lang, "按天分欄速覽未來 7 天活動與課表", "7-day compact overview")),
+        ("refresh", tr(lang, "刷新官網校曆", "Refresh Live .ics"), "🔄", tr(lang, "立即直連學校公開日曆源重新抓取最新數據", "Fetch latest school .ics feed")),
+    ]
+
+
 class PersistentTimetableSelect(discord.ui.Select):
     """Persistent dropdown select surviving timeouts and bot restarts."""
 
@@ -101,15 +113,18 @@ class PersistentTimetableSelect(discord.ui.Select):
         owner_id: str | None = None,
         active_mode: str = "next_school",
         calendar_mode: str | None = None,
+        lang: str = "zh-Hant",
     ) -> None:
         self.db = db
         self.cooldowns = cooldowns
         self.owner_id = owner_id
+        self.lang = normalize_lang(lang)
         include_refresh = calendar_mode in (None, "ics", "hybrid")
+        menu_opts = _get_timetable_menu_options(self.lang)
         active_opts = (
-            TIMETABLE_MENU_OPTIONS
+            menu_opts
             if include_refresh
-            else [opt for opt in TIMETABLE_MENU_OPTIONS if opt[0] != "refresh"]
+            else [opt for opt in menu_opts if opt[0] != "refresh"]
         )
         options = [
             discord.SelectOption(
@@ -122,9 +137,9 @@ class PersistentTimetableSelect(discord.ui.Select):
             for val, label, emoji, desc in active_opts
         ]
         placeholder = (
-            "📋 切換課表視角（預設下一個上課天 / 本周 / 刷新）..."
+            tr(self.lang, "📋 切換課表視角（預設下一個上課天 / 本周 / 刷新）...", "📋 Switch view (Next Day / 7 Days / Refresh)...")
             if include_refresh
-            else "📋 切換課表視角（預設下一個上課天 / 本周）..."
+            else tr(self.lang, "📋 切換課表視角（預設下一個上課天 / 本周）...", "📋 Switch view (Next Day / 7 Days)...")
         )
         super().__init__(
             custom_id="hk_tt:mode_select",
@@ -167,6 +182,7 @@ class PersistentTimetableSelect(discord.ui.Select):
         next_active = "next_school" if chosen == "refresh" else chosen
         is_ephemeral = bool(getattr(getattr(select_interaction.message, "flags", None), "ephemeral", False))
         cal_mode = payload.get("calendar_mode")
+        user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
         await select_interaction.edit_original_response(
             embed=embed,
             view=PersistentTimetableView(
@@ -177,6 +193,7 @@ class PersistentTimetableSelect(discord.ui.Select):
                 calendar_mode=cal_mode,
                 show_publish=bool(is_ephemeral and select_interaction.guild is not None),
                 show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+                lang=user_lang,
             ),
         )
 
@@ -231,6 +248,7 @@ class QuickLookupModal(discord.ui.Modal, title="🔎 查詢指定日期或循環
         embed = build_timetable_embed(payload, runtime_cfg)
         is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
         cal_mode = payload.get("calendar_mode")
+        user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
         await interaction.edit_original_response(
             embed=embed,
             view=PersistentTimetableView(
@@ -241,6 +259,7 @@ class QuickLookupModal(discord.ui.Modal, title="🔎 查詢指定日期或循環
                 calendar_mode=cal_mode,
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
                 show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+                lang=user_lang,
             ),
         )
 
@@ -258,11 +277,13 @@ class PersistentTimetableView(discord.ui.View):
         calendar_mode: str | None = None,
         show_publish: bool = True,
         show_calibrate: bool = True,
+        lang: str = "zh-Hant",
     ) -> None:
         super().__init__(timeout=None)
         self.db = db
         self.cooldowns = cooldowns
         self.owner_id = owner_id
+        self.lang = normalize_lang(lang)
         self.add_item(
             PersistentTimetableSelect(
                 db=db,
@@ -270,8 +291,12 @@ class PersistentTimetableView(discord.ui.View):
                 owner_id=owner_id,
                 active_mode=active_mode,
                 calendar_mode=calendar_mode,
+                lang=self.lang,
             )
         )
+        self.quick_lookup_btn.label = tr(self.lang, "🔎 查日期", "🔎 Lookup")
+        self.quick_calibrate_btn.label = tr(self.lang, "🌀 校準", "🌀 Calibrate")
+        self.publish_card_btn.label = tr(self.lang, "📢 公開", "📢 Publish")
         if calendar_mode == "unconfigured":
             self.remove_item(self.prev_day_btn)
             self.remove_item(self.next_day_btn)
@@ -313,6 +338,7 @@ class PersistentTimetableView(discord.ui.View):
         embed = build_timetable_embed(payload, runtime_cfg)
         is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
         cal_mode = payload.get("calendar_mode")
+        user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
         await interaction.edit_original_response(
             embed=embed,
             view=PersistentTimetableView(
@@ -323,6 +349,7 @@ class PersistentTimetableView(discord.ui.View):
                 calendar_mode=cal_mode,
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
                 show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+                lang=user_lang,
             ),
         )
 
@@ -577,6 +604,7 @@ class TimetableBotClient(discord.Client):
 
             active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
             cal_mode = payload.get("calendar_mode")
+            user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
             await interaction.followup.send(
                 embed=embed,
                 view=PersistentTimetableView(
@@ -587,6 +615,7 @@ class TimetableBotClient(discord.Client):
                     calendar_mode=cal_mode,
                     show_publish=bool(is_ephemeral and interaction.guild is not None),
                     show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+                    lang=user_lang,
                 ),
                 ephemeral=is_ephemeral,
             )
@@ -672,8 +701,13 @@ class TimetableBotClient(discord.Client):
                 if discord_user is None:
                     discord_user = await self.fetch_user(uid_int)
                 embed = build_timetable_embed(payload, runtime_cfg)
+                user_lang = normalize_lang((runtime_cfg or {}).get("language") or u.get("language"))
                 await discord_user.send(
-                    content="🌙 **每晚課表小提醒：下一個上課天的課表來啦！**",
+                    content=tr(
+                        user_lang,
+                        "🌙 **每晚課表小提醒：下一個上課天的課表來啦！**",
+                        "🌙 **Nightly Timetable Reminder: Tomorrow's classes are ready!**",
+                    ),
                     embed=embed,
                 )
                 await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)

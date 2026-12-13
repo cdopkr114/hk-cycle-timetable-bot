@@ -2,9 +2,9 @@
 
 # 📅 HK Cycle Timetable Bot
 
-### 香港中學循環周 Discord 課表機器人（免電腦 · 20 秒手機上手）
+### 香港中小學課表 Discord 機器人（免電腦 · 20 秒手機上手 · 繁／簡／英三語）
 
-*A zero-PC, multi-school Discord timetable bot tailored for Hong Kong secondary school rotating cycle days (Day 1–N), compressed timetables, typhoon calibration, and elective splits.*
+*A zero-PC, trilingual (繁體 / 简体 / English), multi-school Discord timetable bot for Hong Kong Primary & Secondary schools (Fixed Mon–Fri Weekly, Cycle Day 1–N, Odd/Even Week A/B, compressed timetables, typhoon calibration, and elective splits).*
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![discord.py](https://img.shields.io/badge/discord.py-2.x-5865F2?logo=discord&logoColor=white)](https://github.com/Rapptz/discord.py)
@@ -27,7 +27,9 @@
 
 ## ✨ 核心特色
 
-- **🌐 雙主引擎＋多制度校曆（官網 `.ics` / 離線循環周 / 固定單雙周 / 校級校曆庫）**：
+- **🌐 多學制校曆引擎（小學固定週 / 離線循環周 / 固定單雙周 / 官網 `.ics` / 校級校曆庫）＋ 繁／簡／英三語**：
+  - **🏫 香港小學固定週（星期一至五）**：專為小學及固定星期制學校設計，免設基準日、遇到公眾假期絕不順延後續星期，內建小學常識（`GS`）、小學人文（`PH`）、小學科學（`PS`）、導修（`HW`）、早讀（`MR`）等 120+ 科目代碼與圖標，PDF 上傳亦原生支援 `Mon–Fri` / `週一至週五` 表頭；
+  - **🌐 繁體中文 / 简体中文 / English 三語切換**：在 `/setup` 點擊 **「🌐 語言 / Language」** 一鍵切換全介面語言（涵蓋設定精靈、課表卡片、即時上課倒數、科目名稱、帶物小提醒與 AI Prompt）；
   - **官網 `.ics` 自動探測（含嚴格防 SSRF 護盾＋12 秒限時預算）**：貼上學校官網網址或公開 `.ics`，自動跳過無關前端庫並掃描子頁，辨識數字 `Day 1–14`、羅馬數字 `1-I~VI` 與字母 `Day A–H` 並每 6 小時靜默快取；若貴校官網僅提供 PDF 校曆或網頁動態校曆，亦會自動回傳校曆直鏈並引導一鍵切換離線循環／校曆庫；
   - **離線循環周主引擎**：搭配內建 2025–2028 香港法定公眾假期離線精準推算全年，並可在「✏️ 假期與考試」隨時編輯學校假期、考試周與壓縮時間表日；
   - **固定單雙周（Week A / Week B）**：原生支援固定星期一至五配單雙周切換，遇到期中公眾假期不會誤把後續星期日錯位；
@@ -114,7 +116,7 @@ python bot.py
 python -m unittest discover -s tests -v
 ```
 
-測試套件（共 60 項）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與分享碼/刪檔清理、`.ics` 解析與 12 秒探測／PDF 校曆識別／離線循環周／颱風校準／實時上課高亮、PDF 髒表格解析與自訂鐘點／單節微調／備份還原、彈窗檔案上傳與卡片翻頁，以及全倉庫零敏感詞脫敏掃描。
+測試套件（共 62 項）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與分享碼/刪檔清理、`.ics` 解析與 12 秒探測／小學固定週／離線循環周／颱風校準／實時上課高亮、中／小學 PDF 表格解析與 120+ 三語科目與智能帶物提醒、視覺化單節微調／備份還原、繁／簡／英三語切換，以及全倉庫零敏感詞脫敏掃描。
 
 ---
 

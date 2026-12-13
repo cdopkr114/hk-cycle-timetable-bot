@@ -34,6 +34,7 @@ from hk_holidays import (
     merge_subject_metadata,
     normalize_subject_code_base,
 )
+from i18n import localize_event_text, normalize_lang, tr, weekday_name
 from ssrf_guard import (
     MAX_ICS_BYTES,
     FetchBlockedError,
@@ -867,16 +868,24 @@ def normalize_week_parity(raw: str) -> str:
     raise ValueError(f"無法識別單雙周標記：{raw!r}（請填 Week A / Week B 或 單周 / 雙周）")
 
 
-def format_cycle_slot_label(cycle_day: int | None, calendar_mode: str = "offline") -> str:
-    """Render 'Day N' for cycle mode or 'Week A（週一）' for fixed odd/even week mode."""
+def format_cycle_slot_label(
+    cycle_day: int | None,
+    calendar_mode: str = "offline",
+    lang: str = "zh-Hant",
+) -> str:
+    """Render localized slot label for cycle ('Day N'), weekly ('週一'/'Mon'), or odd/even ('Week A（週一）')."""
     if not cycle_day:
         return ""
-    if calendar_mode == "odd_even" and 1 <= int(cycle_day) <= 10:
-        idx = int(cycle_day) - 1
+    norm_lang = normalize_lang(lang)
+    d_int = int(cycle_day)
+    if calendar_mode == "weekly" and 1 <= d_int <= 5:
+        return weekday_name(d_int - 1, norm_lang)
+    if calendar_mode == "odd_even" and 1 <= d_int <= 10:
+        idx = d_int - 1
         week_ch = "A" if idx < 5 else "B"
-        wd_zh = WEEKDAY_ZH[idx % 5]
-        return f"Week {week_ch}（{wd_zh}）"
-    return f"Day {int(cycle_day)}"
+        wd_txt = weekday_name(idx % 5, norm_lang)
+        return f"Week {week_ch} ({wd_txt})" if norm_lang == "en" else f"Week {week_ch}（{wd_txt}）"
+    return f"Day {d_int}"
 
 
 def sync_school_calendar(db: TimetableDB, school_key: str, *, force: bool = False) -> dict[str, Any]:
@@ -1321,6 +1330,28 @@ def compute_odd_even_day(
     return slot, events, tags
 
 
+def compute_weekly_day(
+    target_date: date,
+    offline_cfg: dict[str, Any],
+    calibration: dict[str, Any] | None = None,
+    *,
+    ics_events: list[dict[str, Any]] | None = None,
+) -> tuple[int | None, list[str], set[str]]:
+    """
+    Compute fixed Monday-Friday weekly slot (1=Mon .. 5=Fri), ideal for Hong Kong primary schools
+    and fixed-week secondary schools. Mid-week holidays never shift subsequent weekdays.
+    """
+    _is_school_day, events, tags = _prepare_calendar_context(
+        target_date,
+        offline_cfg,
+        calibration=calibration,
+        ics_events=ics_events,
+    )
+    if not _is_school_day(target_date) or target_date.weekday() >= 5:
+        return None, events, tags
+    return target_date.weekday() + 1, events, tags
+
+
 # ---------- Legacy & Unified Runtime Schedule Resolution ----------
 
 
@@ -1457,7 +1488,15 @@ def get_day_info(
     )
 
     calibration_applied = False
-    if calendar_mode == "odd_even":
+    if calendar_mode == "weekly":
+        cycle_day, events, tags = compute_weekly_day(
+            d,
+            offline_cfg,
+            calibration=calibration,
+            ics_events=event_ranges,
+        )
+        calibration_applied = bool(is_cal_suspended)
+    elif calendar_mode == "odd_even":
         cycle_day, events, tags = compute_odd_even_day(
             d,
             offline_cfg,
@@ -1544,30 +1583,33 @@ def get_day_info(
                 events.append(ev["summary"])
                 tags.update(ev.get("tags") or [])
 
+    lang = normalize_lang(config.get("language"))
     is_weekend = d.weekday() >= 5
     is_holiday = "holiday" in tags
     is_compressed = "compressed" in tags
     is_exam = "exam" in tags
     lessons = _resolve_lessons(config, cycle_day, is_compressed) if cycle_day else []
     saved_tip = (config.get("day_tips") or {}).get(str(cycle_day), "") if cycle_day else ""
-    tip = saved_tip or (build_auto_day_reminders(lessons) if lessons else "")
+    tip = saved_tip or (build_auto_day_reminders(lessons, lang=lang) if lessons else "")
+    loc_events = [localize_event_text(ev, lang) for ev in events]
 
     return {
         "date": iso,
-        "weekday": WEEKDAY_ZH[d.weekday()],
+        "weekday": weekday_name(d.weekday(), lang),
         "is_weekend": is_weekend,
         "cycle_day": cycle_day,
-        "cycle_label": format_cycle_slot_label(cycle_day, calendar_mode),
-        "events": events,
+        "cycle_label": format_cycle_slot_label(cycle_day, calendar_mode, lang=lang),
+        "events": loc_events,
         "is_holiday": is_holiday,
         "is_compressed": is_compressed,
         "is_exam": is_exam,
         "lessons": lessons,
         "tip": tip,
-        "synced_at_local": cal_data.get("synced_at_local", "未知"),
+        "synced_at_local": cal_data.get("synced_at_local", tr(lang, "未知", "Unknown")),
         "live_ok": cal_data.get("live_ok", True),
         "calibration_applied": calibration_applied,
         "calendar_mode": calendar_mode,
+        "language": lang,
     }
 
 
@@ -1651,16 +1693,18 @@ def compact_lesson_chain(lessons: list[dict[str, Any]], subjects_cfg: dict[str, 
     return " ".join(tokens)
 
 
-def _relative_label(delta_days: int) -> str:
+def _relative_label(delta_days: int, lang: str = "zh-Hant") -> str:
     if delta_days == 0:
-        return "今天"
+        return tr(lang, "今天", "Today")
     if delta_days == 1:
-        return "明天"
+        return tr(lang, "明天", "Tomorrow")
     if delta_days == 2:
-        return "後天"
+        return tr(lang, "後天", "In 2 days")
     if delta_days == -1:
-        return "昨天"
-    return f"{delta_days} 天後" if delta_days > 0 else f"{abs(delta_days)} 天前"
+        return tr(lang, "昨天", "Yesterday")
+    if delta_days > 0:
+        return tr(lang, f"{delta_days} 天後", f"In {delta_days} days")
+    return tr(lang, f"{abs(delta_days)} 天前", f"{abs(delta_days)} days ago")
 
 
 def _parse_time_span_minutes(raw: str) -> tuple[int, int] | None:
@@ -1682,6 +1726,7 @@ def compute_live_lesson_status(
     *,
     subjects_cfg: dict[str, Any] | None = None,
     homeroom: str = "",
+    lang: str = "zh-Hant",
 ) -> dict[str, Any] | None:
     """Compute current/next period live highlight when viewing today's active school timetable."""
     if not lessons or target_date_iso != now_dt.date().isoformat():
@@ -1701,9 +1746,9 @@ def compute_live_lesson_status(
 
     def _brief(item: dict[str, Any]) -> str:
         subj = str(item.get("subject") or "")
-        meta = lookup_subject_meta(subj, subj_map)
+        meta = lookup_subject_meta(subj, subj_map, lang=lang)
         zh = str(meta.get("name") or "")
-        label = f"P{item['period']} {subj}" + (f" {zh}" if zh and zh != subj else "")
+        label = f"P{item['period']} {subj}" + (f" {zh}" if zh and zh.upper() != subj.upper() else "")
         room = str(item.get("room") or "").strip()
         if room:
             badge = f" 📍`{room}`" if (homeroom and room != homeroom) else f" `{room}`"
@@ -1713,12 +1758,18 @@ def compute_live_lesson_status(
     for idx, (s_min, e_min, item) in enumerate(timed):
         if s_min <= now_min < e_min:
             rem = e_min - now_min
-            banner = f"▶️ **現正上課：{_brief(item)}**（餘 `{rem}` 分鐘）"
+            cur_b = _brief(item)
+            banner = tr(
+                lang,
+                f"▶️ **現正上課：{cur_b}**（餘 `{rem}` 分鐘）",
+                f"▶️ **In Class: {cur_b}** (`{rem}` min left)",
+            )
             next_period: int | None = None
             if idx + 1 < len(timed):
                 nxt_item = timed[idx + 1][2]
                 next_period = int(nxt_item["period"])
-                banner += f" → 下一節 `{_brief(nxt_item).replace('`', '')}`"
+                nxt_b = _brief(nxt_item).replace("`", "")
+                banner += tr(lang, f" → 下一節 `{nxt_b}`", f" → Next `{nxt_b}`")
             return {
                 "state": "ongoing",
                 "active_period": int(item["period"]),
@@ -1730,10 +1781,19 @@ def compute_live_lesson_status(
         if now_min < s_min:
             wait = s_min - now_min
             start_hhmm = f"{s_min // 60:02d}:{s_min % 60:02d}"
+            cur_b = _brief(item)
             if wait <= 90:
-                banner = f"⏭️ **距離下一節還有 `{wait}` 分鐘：{_brief(item)}**（`{start_hhmm}` 開始）"
+                banner = tr(
+                    lang,
+                    f"⏭️ **距離下一節還有 `{wait}` 分鐘：{cur_b}**（`{start_hhmm}` 開始）",
+                    f"⏭️ **Next in `{wait}` min: {cur_b}** (starts `{start_hhmm}`)",
+                )
             else:
-                banner = f"🌅 **今日首節（`{start_hhmm}`）：{_brief(item)}**"
+                banner = tr(
+                    lang,
+                    f"🌅 **今日首節（`{start_hhmm}`）：{cur_b}**",
+                    f"🌅 **First Period (`{start_hhmm}`): {cur_b}**",
+                )
             return {
                 "state": "upcoming",
                 "active_period": None,
@@ -1749,7 +1809,7 @@ def compute_live_lesson_status(
         "next_period": None,
         "remaining_min": 0,
         "wait_min": None,
-        "banner": "🎉 **今日常規課堂已全部結束**",
+        "banner": tr(lang, "🎉 **今日常規課堂已全部結束**", "🎉 **All regular classes finished for today**"),
     }
 
 
@@ -1764,14 +1824,40 @@ def _build_payload_with_cal(
     current = now_dt or get_local_now()
     today = current.date()
     custom_q = (custom or "").strip()
+    lang = normalize_lang(config.get("language"))
 
     if custom_q:
         q_low = custom_q.lower()
         cal_mode = (config.get("school") or {}).get("calendar_mode", "offline")
 
+        # Support direct weekday queries (especially for fixed weekly primary timetables): Mon..Fri / 週一..週五
+        wd_direct_map = {
+            "mon": 1, "monday": 1, "週一": 1, "周一": 1, "星期一": 1,
+            "tue": 2, "tues": 2, "tuesday": 2, "週二": 2, "周二": 2, "星期二": 2,
+            "wed": 3, "wednesday": 3, "週三": 3, "周三": 3, "星期三": 3,
+            "thu": 4, "thur": 4, "thurs": 4, "thursday": 4, "週四": 4, "周四": 4, "星期四": 4,
+            "fri": 5, "friday": 5, "週五": 5, "周五": 5, "星期五": 5,
+        }
+        if q_low in wd_direct_map:
+            wd_slot = wd_direct_map[q_low]
+            if str(wd_slot) in (config.get("cycle_days") or {}):
+                lessons_wd = _resolve_lessons(config, wd_slot, compressed=False)
+                saved_tip_wd = (config.get("day_tips") or {}).get(str(wd_slot), "")
+                return {
+                    "kind": "cycle",
+                    "mode": "custom",
+                    "cycle_day": wd_slot,
+                    "cycle_label": format_cycle_slot_label(wd_slot, "weekly", lang=lang),
+                    "lessons": lessons_wd,
+                    "tip": saved_tip_wd or build_auto_day_reminders(lessons_wd, lang=lang),
+                    "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
+                    "sync_banner": None,
+                    "language": lang,
+                }
+
         # Support Odd/Even Week queries such as 'Week A Mon', 'Week B 週三', 'A1'..'B5'
         m_wk = re.fullmatch(
-            r"(?:week|wk|周|週)?\s*([ab])\s*[-:/ ]?\s*(mon|tue|tues|wed|thu|thur|thurs|fri|週?[一二三四五]|星期[一二三四五]|[1-5])",
+            r"(?:week|wk|周|週)?\s*([ab])\s*[-:/ ]?\s*(mon|tue|tues|wed|thu|thur|thurs|fri|[週周]?[一二三四五]|星期[一二三四五]|[1-5])",
             q_low,
             re.I,
         )
@@ -1779,21 +1865,23 @@ def _build_payload_with_cal(
             wk_idx = 0 if m_wk.group(1).upper() == "A" else 1
             wd_tok = m_wk.group(2).lower()
             wd_map = {
-                "mon": 1, "週一": 1, "一": 1, "星期一": 1, "1": 1,
-                "tue": 2, "tues": 2, "週二": 2, "二": 2, "星期二": 2, "2": 2,
-                "wed": 3, "週三": 3, "三": 3, "星期三": 3, "3": 3,
-                "thu": 4, "thur": 4, "thurs": 4, "週四": 4, "四": 4, "星期四": 4, "4": 4,
-                "fri": 5, "週五": 5, "五": 5, "星期五": 5, "5": 5,
+                "mon": 1, "週一": 1, "周一": 1, "一": 1, "星期一": 1, "1": 1,
+                "tue": 2, "tues": 2, "週二": 2, "周二": 2, "二": 2, "星期二": 2, "2": 2,
+                "wed": 3, "週三": 3, "周三": 3, "三": 3, "星期三": 3, "3": 3,
+                "thu": 4, "thur": 4, "thurs": 4, "週四": 4, "周四": 4, "四": 4, "星期四": 4, "4": 4,
+                "fri": 5, "週五": 5, "周五": 5, "五": 5, "星期五": 5, "5": 5,
             }
             wd_num = wd_map.get(wd_tok)
             if wd_num is not None:
                 slot = wk_idx * 5 + wd_num
                 if str(slot) not in (config.get("cycle_days") or {}):
+                    lbl = format_cycle_slot_label(slot, "odd_even", lang=lang)
                     return {
                         "kind": "error",
                         "mode": "custom",
-                        "message": f"你的課表裡找不到 `{format_cycle_slot_label(slot, 'odd_even')}`（第 {slot} 欄）哦。",
-                        "synced_at_local": cal.get("synced_at_local", "未知"),
+                        "message": tr(lang, f"你的課表裡找不到 `{lbl}`（第 {slot} 欄）哦。", f"`{lbl}` (slot {slot}) was not found in your timetable."),
+                        "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
+                        "language": lang,
                     }
                 lessons_wk = _resolve_lessons(config, slot, compressed=False)
                 saved_tip_wk = (config.get("day_tips") or {}).get(str(slot), "")
@@ -1801,11 +1889,12 @@ def _build_payload_with_cal(
                     "kind": "cycle",
                     "mode": "custom",
                     "cycle_day": slot,
-                    "cycle_label": format_cycle_slot_label(slot, "odd_even"),
+                    "cycle_label": format_cycle_slot_label(slot, "odd_even", lang=lang),
                     "lessons": lessons_wk,
-                    "tip": saved_tip_wk or build_auto_day_reminders(lessons_wk),
-                    "synced_at_local": cal.get("synced_at_local", "未知"),
+                    "tip": saved_tip_wk or build_auto_day_reminders(lessons_wk, lang=lang),
+                    "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
                     "sync_banner": None,
+                    "language": lang,
                 }
 
         m_day = re.fullmatch(r"(?:day\s*|d\s*)([1-9]\d?)", q_low)
@@ -1815,8 +1904,9 @@ def _build_payload_with_cal(
                 return {
                     "kind": "error",
                     "mode": "custom",
-                    "message": f"你的課表裡找不到 `Day {day_num}` 哦。",
-                    "synced_at_local": cal.get("synced_at_local", "未知"),
+                    "message": tr(lang, f"你的課表裡找不到 `Day {day_num}` 哦。", f"`Day {day_num}` was not found in your timetable."),
+                    "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
+                    "language": lang,
                 }
             lessons_day = _resolve_lessons(config, day_num, compressed=False)
             saved_tip_day = (config.get("day_tips") or {}).get(str(day_num), "")
@@ -1824,11 +1914,12 @@ def _build_payload_with_cal(
                 "kind": "cycle",
                 "mode": "custom",
                 "cycle_day": day_num,
-                "cycle_label": format_cycle_slot_label(day_num, cal_mode),
+                "cycle_label": format_cycle_slot_label(day_num, cal_mode, lang=lang),
                 "lessons": lessons_day,
-                "tip": saved_tip_day or build_auto_day_reminders(lessons_day),
-                "synced_at_local": cal.get("synced_at_local", "未知"),
+                "tip": saved_tip_day or build_auto_day_reminders(lessons_day, lang=lang),
+                "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
                 "sync_banner": None,
+                "language": lang,
             }
 
         target: date | None = None
@@ -1837,7 +1928,12 @@ def _build_payload_with_cal(
             try:
                 target = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
             except ValueError:
-                return {"kind": "error", "mode": "custom", "message": f"日期 `{custom_q}` 無效，請重新檢查。"}
+                return {
+                    "kind": "error",
+                    "mode": "custom",
+                    "message": tr(lang, f"日期 `{custom_q}` 無效，請重新檢查。", f"Invalid date `{custom_q}`."),
+                    "language": lang,
+                }
         else:
             m_md = re.fullmatch(r"(\d{1,2})[-/.月](\d{1,2})日?", custom_q)
             if m_md:
@@ -1850,7 +1946,12 @@ def _build_payload_with_cal(
                 try:
                     target = date(year, month, day_val)
                 except ValueError:
-                    return {"kind": "error", "mode": "custom", "message": f"日期 `{custom_q}` 不存在，請重新檢查。"}
+                    return {
+                        "kind": "error",
+                        "mode": "custom",
+                        "message": tr(lang, f"日期 `{custom_q}` 不存在，請重新檢查。", f"Date `{custom_q}` does not exist."),
+                        "language": lang,
+                    }
 
         if target is not None:
             info = get_day_info(config, target, cal=cal)
@@ -1861,23 +1962,30 @@ def _build_payload_with_cal(
                 current,
                 subjects_cfg=config.get("subjects"),
                 homeroom=(config.get("student") or {}).get("homeroom", ""),
+                lang=lang,
             )
             return {
                 "kind": "single",
                 "mode": "custom",
-                "heading_prefix": "🔎 指定日期",
-                "relative_label": _relative_label(delta),
+                "heading_prefix": tr(lang, "🔎 指定日期", "🔎 Date Lookup"),
+                "relative_label": _relative_label(delta, lang),
                 "info": info,
                 "live_status": live_status,
                 "intervening_events": [],
                 "sync_banner": None,
+                "language": lang,
             }
 
         return {
             "kind": "error",
             "mode": "custom",
-            "message": f"未能識別 `{custom_q}`，請輸入如 `Day 3`、`12-07` 或 `2027-01-05`。",
-            "synced_at_local": cal.get("synced_at_local", "未知"),
+            "message": tr(
+                lang,
+                f"未能識別 `{custom_q}`，請輸入如 `Day 3`、`週三`、`12-07` 或 `2027-01-05`。",
+                f"Could not parse `{custom_q}`. Try `Day 3`, `Mon`, `12-07`, or `2027-01-05`.",
+            ),
+            "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
+            "language": lang,
         }
 
     mode_key = (mode or "next_school").strip().lower()
@@ -1888,13 +1996,18 @@ def _build_payload_with_cal(
             "start_date": today.isoformat(),
             "end_date": (today + timedelta(days=6)).isoformat(),
             "days": [get_day_info(config, today + timedelta(days=i), cal=cal) for i in range(7)],
-            "synced_at_local": cal.get("synced_at_local", "未知"),
+            "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
             "sync_banner": sync_banner,
+            "language": lang,
         }
 
     if mode_key in ("today", "tomorrow", "day_after"):
         offset = {"today": 0, "tomorrow": 1, "day_after": 2}[mode_key]
-        prefix = {"today": "📅 今天", "tomorrow": "🌅 明天", "day_after": "🗓️ 後天"}[mode_key]
+        prefix = {
+            "today": tr(lang, "📅 今天", "📅 Today"),
+            "tomorrow": tr(lang, "🌅 明天", "🌅 Tomorrow"),
+            "day_after": tr(lang, "🗓️ 後天", "🗓️ In 2 Days"),
+        }[mode_key]
         info = get_day_info(config, today + timedelta(days=offset), cal=cal)
         live_status = compute_live_lesson_status(
             info.get("lessons") or [],
@@ -1902,16 +2015,18 @@ def _build_payload_with_cal(
             current,
             subjects_cfg=config.get("subjects"),
             homeroom=(config.get("student") or {}).get("homeroom", ""),
+            lang=lang,
         )
         return {
             "kind": "single",
             "mode": mode_key,
             "heading_prefix": prefix,
-            "relative_label": _relative_label(offset),
+            "relative_label": _relative_label(offset, lang),
             "info": info,
             "live_status": live_status,
             "intervening_events": [],
             "sync_banner": sync_banner,
+            "language": lang,
         }
 
     res = find_next_school_day(config, now_dt=current, cal=cal)
@@ -1921,18 +2036,24 @@ def _build_payload_with_cal(
         current,
         subjects_cfg=config.get("subjects"),
         homeroom=(config.get("student") or {}).get("homeroom", ""),
+        lang=lang,
     )
     return {
         "kind": "single",
         "mode": "refresh" if sync_banner is not None else "next_school",
-        "heading_prefix": "🎒 下一個上課天",
-        "relative_label": "今天（上課中）" if res["is_today_ongoing"] else _relative_label(res["delta_days"]),
+        "heading_prefix": tr(lang, "🎒 下一個上課天", "🎒 Next School Day"),
+        "relative_label": (
+            tr(lang, "今天（上課中）", "Today (In Session)")
+            if res["is_today_ongoing"]
+            else _relative_label(res["delta_days"], lang)
+        ),
         "delta_days": res["delta_days"],
         "info": res["info"],
         "live_status": live_status,
         "intervening_events": res["intervening_events"],
         "not_found": res["not_found"],
         "sync_banner": sync_banner,
+        "language": lang,
     }
 
 
@@ -1981,6 +2102,7 @@ def build_runtime_user_config(user: dict[str, Any], school: dict[str, Any] | Non
         "day_tips": user.get("day_tips") or {},
         "offline_config": (school or {}).get("offline_config") or {},
         "calibration": user.get("calibration"),
+        "language": normalize_lang(user.get("language")),
     }
 
 
@@ -1998,7 +2120,7 @@ def build_user_schedule_payload(
     """
     user = db.get_user(discord_user_id)
     if user is None or (not user.get("school_key") and not user.get("cycle_days")):
-        return {"kind": "unconfigured"}, None
+        return {"kind": "unconfigured", "language": normalize_lang((user or {}).get("language"))}, None
 
     school = db.get_school(user["school_key"]) if user.get("school_key") else None
     runtime_cfg = build_runtime_user_config(user, school)

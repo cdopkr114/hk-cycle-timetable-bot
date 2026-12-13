@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 ui_embeds.py
-Mobile-friendly Discord Embed builders for HK Cycle Timetable Bot:
-- Single-day, 7-day overview, cycle-day, error, and unconfigured timetable cards.
+Mobile-friendly trilingual Discord Embed builders for HK Primary & Secondary Timetable Bot
+(Traditional Chinese zh-Hant, Simplified Chinese zh-Hans, and English en):
+- Single-day, 7-day overview, cycle/weekly day, error, and unconfigured timetable cards.
 - /setup dashboard checklist embed.
 - Strict Discord Embed length bounds protection (title <= 256, description <= 3500,
   field name <= 256, field value <= 1024, total safely <= 6000).
@@ -15,6 +16,7 @@ from typing import Any
 import discord
 
 from hk_holidays import is_pe_subject, lookup_subject_meta
+from i18n import LANGUAGE_LABELS, normalize_lang, to_zh_hans, tr
 from schedule_engine import compact_lesson_chain
 
 
@@ -37,14 +39,15 @@ def _format_lesson_row(
     config: dict[str, Any],
     *,
     live_status: dict[str, Any] | None = None,
+    lang: str = "zh-Hant",
 ) -> str:
     subjects_cfg = config.get("subjects") or {}
     homeroom = (config.get("student") or {}).get("homeroom", "")
     subj = lesson["subject"]
-    meta = lookup_subject_meta(subj, subjects_cfg)
+    meta = lookup_subject_meta(subj, subjects_cfg, lang=lang)
     zh = meta.get("name", subj)
     emoji = meta.get("emoji", "📘")
-    zh_part = f" {zh}" if zh and zh != subj else ""
+    zh_part = f" {zh}" if zh and zh.upper() != subj.upper() else ""
     room = lesson.get("room", "")
     teacher = lesson.get("teacher", "")
     room_badge = f"**`📍{room}`**" if room and room != homeroom else (f"`{room}`" if room else "")
@@ -65,24 +68,44 @@ def _format_lesson_row(
     return f"{live_prefix}`{p_badge}` {emoji} **{subj}**{zh_part}{room_part}{teacher_part}"
 
 
+def _localize_bell_label(raw_label: str, fallback_zh: str, fallback_en: str, lang: str) -> str:
+    norm = normalize_lang(lang)
+    if norm == "en":
+        return fallback_en
+    txt = raw_label or fallback_zh
+    return to_zh_hans(txt) if norm == "zh-Hans" else txt
+
+
 def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None = None) -> discord.Embed:
-    """Render structured schedule payload into a clean, mobile-friendly Discord Embed card."""
+    """Render structured schedule payload into a clean, mobile-friendly trilingual Discord Embed card."""
+    cfg = config or {}
+    lang = normalize_lang(cfg.get("language") or payload.get("language") or "zh-Hant")
     kind = payload.get("kind", "single")
     if kind == "unconfigured":
         embed = discord.Embed(
-            title="📅 歡迎使用香港中學循環周課表機器人！",
-            description=(
+            title=tr(lang, "📅 歡迎使用香港中小學課表機器人！", "📅 Welcome to HK Primary & Secondary Timetable Bot!"),
+            description=tr(
+                lang,
                 "你還沒有設定個人課表哦！全程只需用手機 **20 秒**就能搞定：\n"
-                "1. 輸入 **`/setup`** 貼學校校曆網址（或選離線循環周免官網）\n"
+                "1. 輸入 **`/setup`** 綁定學校校曆（支援小學固定週、離線循環周、單雙周或官網 `.ics`）\n"
                 "2. 上傳課表 PDF、貼入同班 10 秒分享碼，或用免費 AI Prompt 轉 JSON 匯入\n"
-                "3. 隨時敲 **`/timetable`** 查看下一個上課天、壓縮時間表和跑班課室！"
+                "3. 隨時敲 **`/timetable`** 查看下一個上課天、壓縮時間表和跑班課室！",
+                "You haven't set up your timetable yet — it only takes **20 seconds** on mobile:\n"
+                "1. Run **`/setup`** to pick your calendar (Weekly Mon–Fri for Primary, Cycle Day, Odd/Even, or `.ics`)\n"
+                "2. Upload a timetable PDF, redeem a classmate share code, or paste AI-converted JSON\n"
+                "3. Run **`/timetable`** anytime for live period countdowns, compressed schedules & room alerts!",
             ),
             color=0x5865F2,
         )
-        embed.set_footer(text="💡 點下方按鈕可直接載入虛構示例體驗，或開啟設定精靈")
+        embed.set_footer(
+            text=tr(
+                lang,
+                "💡 點下方按鈕可直接載入虛構示例體驗，或開啟設定精靈",
+                "💡 Tap a button below to open Setup or try a sample timetable",
+            )
+        )
         return embed
 
-    cfg = config or {}
     school_cfg = cfg.get("school") or {}
     student_cfg = cfg.get("student") or {}
     subjects_cfg = cfg.get("subjects") or {}
@@ -92,28 +115,54 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     class_name = student_cfg.get("class_name", "")
     homeroom = student_cfg.get("homeroom", "")
     electives_str = student_cfg.get("electives_summary", "")
-    cls_part = f" {class_name} 班" if class_name else ""
-    room_part = f" · 班房 {homeroom}" if homeroom else ""
-    author_line = _clamp(f"📅 {short_school}{cls_part}即時校曆{room_part}", 256)
+    if lang == "en":
+        cls_part = f" {class_name}" if class_name else ""
+        room_part = f" · Room {homeroom}" if homeroom else ""
+        author_line = _clamp(f"📅 {short_school}{cls_part} Timetable{room_part}", 256)
+    else:
+        cls_part = f" {class_name} 班" if class_name else ""
+        room_part = f" · 班房 {homeroom}" if homeroom else ""
+        author_line = _clamp(tr(lang, f"📅 {short_school}{cls_part}即時校曆{room_part}", ""), 256)
 
     sync_banner = payload.get("sync_banner")
 
     if kind == "error":
         embed = discord.Embed(
-            title="📅 校曆查詢提示",
-            description=_clamp(payload.get("message", "未能識別該日期。"), 3500),
+            title=tr(lang, "📅 校曆查詢提示", "📅 Calendar Lookup Notice"),
+            description=_clamp(payload.get("message", tr(lang, "未能識別該日期。", "Date could not be recognized.")), 3500),
             color=0xF5A623,
         )
-        embed.set_footer(text=_clamp(f"🌐 同步於 {payload.get('synced_at_local', '未知')}", 512))
+        embed.set_footer(
+            text=_clamp(
+                tr(
+                    lang,
+                    f"🌐 同步於 {payload.get('synced_at_local', '未知')}",
+                    f"🌐 Synced {payload.get('synced_at_local', 'Unknown')}",
+                ),
+                512,
+            )
+        )
         return embed
 
     if kind == "week":
         days_list: list[dict[str, Any]] = payload.get("days") or []
         start_s = str(payload.get("start_date", ""))[5:]
         end_s = str(payload.get("end_date", ""))[5:]
-        desc = f"{class_name or '個人'}課表" + (f"（選修：`{electives_str}` · 班房 `{homeroom}`）" if electives_str else "")
+        if lang == "en":
+            desc = f"{class_name or 'Personal'} Timetable" + (
+                f" (Electives: `{electives_str}` · Room `{homeroom}`)" if electives_str else ""
+            )
+        else:
+            desc = tr(
+                lang,
+                f"{class_name or '個人'}課表" + (f"（選修：`{electives_str}` · 班房 `{homeroom}`）" if electives_str else ""),
+                "",
+            )
         embed = discord.Embed(
-            title=_clamp(f"📆 未來 7 天即時校曆速覽（{start_s} ~ {end_s}）", 256),
+            title=_clamp(
+                tr(lang, f"📆 未來 7 天即時校曆速覽（{start_s} ~ {end_s}）", f"📆 Next 7 Days Overview ({start_s} – {end_s})"),
+                256,
+            ),
             description=_clamp(desc, 1024),
             color=0x7C8CFF,
         )
@@ -122,7 +171,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         for idx, info in enumerate(days_list[:10]):
             short_d = info["date"][5:]
             wd = info["weekday"]
-            today_mark = " · 今天" if idx == 0 else ""
+            today_mark = tr(lang, " · 今天", " · Today") if idx == 0 else ""
 
             if info["cycle_day"]:
                 has_pe = any(is_pe_subject(x["subject"]) for x in info["lessons"])
@@ -130,37 +179,42 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
                 slot_label = info.get("cycle_label") or f"Day {info['cycle_day']}"
                 tags = [slot_label]
                 if info.get("calibration_applied"):
-                    tags.append("🌀校準")
+                    tags.append(tr(lang, "🌀校準", "🌀Calibrated"))
                 if info["is_compressed"]:
-                    tags.append("⏱️壓縮")
+                    tags.append(tr(lang, "⏱️壓縮", "⏱️Compressed"))
                 if has_pe:
-                    tags.append("體育課")
+                    tags.append(tr(lang, "體育課", "PE"))
                 tag_txt = " · ".join(tags)
             elif info["is_exam"]:
-                icon, tag_txt = "📝", "考試日"
+                icon, tag_txt = "📝", tr(lang, "考試日", "Exam")
             elif info["is_holiday"]:
-                icon, tag_txt = "🛏️", "假期"
+                icon, tag_txt = "🛏️", tr(lang, "假期", "Holiday")
             elif info["events"] and not info["is_weekend"]:
-                icon, tag_txt = "🎉", "校園活動"
+                icon, tag_txt = "🎉", tr(lang, "校園活動", "School Event")
             elif info["is_weekend"]:
-                icon, tag_txt = "🟢", ("週末活動" if info["events"] else "週末")
+                icon, tag_txt = "🟢", (tr(lang, "週末活動", "Weekend Event") if info["events"] else tr(lang, "週末", "Weekend"))
             else:
-                icon, tag_txt = "📌", "常規日"
+                icon, tag_txt = "📌", tr(lang, "常規日", "Regular")
 
             val_lines: list[str] = [f"📌 {_clamp(ev, 160)}" for ev in info["events"][:2]]
             if info["lessons"]:
                 val_lines.append(f"📚 {compact_lesson_chain(info['lessons'], subjects_cfg)}")
             if not val_lines:
-                val_lines.append("🛏️ 休息日")
+                val_lines.append(tr(lang, "🛏️ 休息日", "🛏️ Rest Day"))
 
-            _add_clamped_field(
-                embed,
-                name=f"{icon} {short_d}（{wd}{today_mark}）｜ {tag_txt}",
-                value="\n".join(val_lines),
-                inline=False,
+            hdr = f"{icon} {short_d} ({wd}{today_mark}) | {tag_txt}" if lang == "en" else f"{icon} {short_d}（{wd}{today_mark}）｜ {tag_txt}"
+            _add_clamped_field(embed, name=hdr, value="\n".join(val_lines), inline=False)
+
+        embed.set_footer(
+            text=_clamp(
+                tr(
+                    lang,
+                    f"🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換",
+                    f"🌐 {payload.get('synced_at_local', 'Unknown')} · Use menu below to switch",
+                ),
+                512,
             )
-
-        embed.set_footer(text=_clamp(f"🏷️ Day {day_num} · 🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
+        )
         return embed
 
     if kind == "cycle":
@@ -171,27 +225,57 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         reg = bell_cfg.get("regular") or {}
         split_p = int(reg.get("afternoon_start_period") or 6)
         embed = discord.Embed(
-            title=_clamp(f"📚 {slot_label} 完整課表{' 👕' if has_pe else ''}", 256),
-            description=_clamp(f"{class_name} 班選修組合：`{electives_str}`", 1024) if electives_str else None,
+            title=_clamp(
+                tr(lang, f"📚 {slot_label} 完整課表", f"📚 {slot_label} Full Timetable") + (" 👕" if has_pe else ""),
+                256,
+            ),
+            description=(
+                _clamp(
+                    tr(lang, f"{class_name} 班選修組合：`{electives_str}`", f"{class_name} Electives: `{electives_str}`"),
+                    1024,
+                )
+                if electives_str
+                else None
+            ),
             color=0xF5A623 if has_pe else 0x5865F2,
         )
         embed.set_author(name=author_line)
-        morning = [_format_lesson_row(x, cfg) for x in lessons if x["period"] < split_p]
-        afternoon = [_format_lesson_row(x, cfg) for x in lessons if x["period"] >= split_p]
+        morning = [_format_lesson_row(x, cfg, lang=lang) for x in lessons if x["period"] < split_p]
+        afternoon = [_format_lesson_row(x, cfg, lang=lang) for x in lessons if x["period"] >= split_p]
         if morning:
-            _add_clamped_field(embed, name=reg.get("morning_label", "☀️ 上午課表"), value="\n".join(morning), inline=False)
+            _add_clamped_field(
+                embed,
+                name=_localize_bell_label(reg.get("morning_label", ""), "☀️ 上午課表", "☀️ Morning Lessons", lang),
+                value="\n".join(morning),
+                inline=False,
+            )
         if afternoon:
-            _add_clamped_field(embed, name=reg.get("afternoon_label", "🌤️ 下午課表"), value="\n".join(afternoon), inline=False)
+            _add_clamped_field(
+                embed,
+                name=_localize_bell_label(reg.get("afternoon_label", ""), "🌤️ 下午課表", "🌤️ Afternoon Lessons", lang),
+                value="\n".join(afternoon),
+                inline=False,
+            )
         if payload.get("tip"):
-            _add_clamped_field(embed, name="💡 課表小提醒", value=str(payload["tip"]), inline=False)
-        embed.set_footer(text=_clamp(f"🏷️ Day {day_num} · 🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
+            tip_s = to_zh_hans(str(payload["tip"])) if lang == "zh-Hans" else str(payload["tip"])
+            _add_clamped_field(embed, name=tr(lang, "💡 課表小提醒", "💡 Reminders"), value=tip_s, inline=False)
+        embed.set_footer(
+            text=_clamp(
+                tr(
+                    lang,
+                    f"🏷️ Day {day_num} · 🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換",
+                    f"🏷️ Day {day_num} · 🌐 {payload.get('synced_at_local', 'Unknown')} · Use menu below to switch",
+                ),
+                512,
+            )
+        )
         return embed
 
     # Single-day card
     info = payload["info"]
     short_d = info["date"][5:]
     wd = info["weekday"]
-    prefix = payload.get("heading_prefix", "📅 校曆")
+    prefix = payload.get("heading_prefix", tr(lang, "📅 校曆", "📅 Calendar"))
     rel_label = payload.get("relative_label", "")
     lessons = info.get("lessons") or []
     has_pe = any(is_pe_subject(x["subject"]) for x in lessons)
@@ -200,15 +284,15 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     if info["cycle_day"]:
         status_pill = f"{slot_label}{' 👕' if has_pe else ''}"
     elif info["is_exam"]:
-        status_pill = "📝 考試日"
+        status_pill = tr(lang, "📝 考試日", "📝 Exam Day")
     elif info["is_holiday"]:
-        status_pill = "🛏️ 假期"
+        status_pill = tr(lang, "🛏️ 假期", "🛏️ Holiday")
     elif info["events"] and not info["is_weekend"]:
-        status_pill = "🎉 校園活動"
+        status_pill = tr(lang, "🎉 校園活動", "🎉 School Event")
     elif info["is_weekend"]:
-        status_pill = "🟢 週末"
+        status_pill = tr(lang, "🟢 週末", "🟢 Weekend")
     else:
-        status_pill = "常規日"
+        status_pill = tr(lang, "常規日", "Regular")
 
     if info["is_exam"]:
         color = 0x7C8CFF
@@ -222,18 +306,30 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     desc_parts: list[str] = []
     if sync_banner:
         b_mode = sync_banner.get("calendar_mode")
-        if b_mode == "offline":
-            desc_parts.append("📆 **當前使用離線循環周推算引擎**（無需依賴學校官網 `.ics`）")
+        if b_mode == "weekly":
+            desc_parts.append(tr(lang, "🗓️ **當前使用固定星期一至五課表（小學／固定週制）**", "🗓️ **Using Fixed Weekly Timetable (Mon–Fri)**"))
+        elif b_mode == "offline":
+            desc_parts.append(tr(lang, "📆 **當前使用離線循環周推算引擎**（無需依賴學校官網 `.ics`）", "📆 **Using Offline Cycle Engine** (no school `.ics` needed)"))
         elif b_mode == "odd_even":
-            desc_parts.append("🗓️ **當前使用固定單雙周引擎**（Week A / Week B · 假期不順延）")
+            desc_parts.append(tr(lang, "🗓️ **當前使用固定單雙周引擎**（Week A / Week B · 假期不順延）", "🗓️ **Using Odd/Even Week Engine** (Week A / B · fixed weekdays)"))
         elif b_mode == "snapshot":
-            desc_parts.append("🏫 **當前使用校級不可變校曆快照**（免重複解析官網）")
+            desc_parts.append(tr(lang, "🏫 **當前使用校級不可變校曆快照**（免重複解析官網）", "🏫 **Using Shared School Calendar Snapshot**"))
         elif sync_banner.get("live_ok"):
             desc_parts.append(
-                f"✅ **已即時同步官網校曆**（循環日 `{sync_banner['cycle_days_count']}` 天 · 活動 `{sync_banner['event_ranges_count']}` 條）"
+                tr(
+                    lang,
+                    f"✅ **已即時同步官網校曆**（循環日 `{sync_banner['cycle_days_count']}` 天 · 活動 `{sync_banner['event_ranges_count']}` 條）",
+                    f"✅ **Synced live `.ics` calendar** (`{sync_banner['cycle_days_count']}` cycle days · `{sync_banner['event_ranges_count']}` events)",
+                )
             )
         else:
-            desc_parts.append(f"⚠️ 同步提示：`{_clamp(sync_banner.get('last_error') or '使用本地快取', 200)}`")
+            desc_parts.append(
+                tr(
+                    lang,
+                    f"⚠️ 同步提示：`{_clamp(sync_banner.get('last_error') or '使用本地快取', 200)}`",
+                    f"⚠️ Sync notice: `{_clamp(sync_banner.get('last_error') or 'Using local cache', 200)}`",
+                )
+            )
 
     meta_badges: list[str] = []
     if rel_label and rel_label not in prefix:
@@ -241,22 +337,28 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     if info["cycle_day"]:
         meta_badges.append(f"🏷️ `{slot_label}`")
     if info.get("calibration_applied"):
-        meta_badges.append("🌀 **已套用颱風/手動校準**")
+        meta_badges.append(tr(lang, "🌀 **已套用颱風/手動校準**", "🌀 **Typhoon / Manual Calibration**"))
     if info["is_compressed"]:
-        meta_badges.append("⏱️ **壓縮時間表**")
+        meta_badges.append(tr(lang, "⏱️ **壓縮時間表**", "⏱️ **Compressed Timetable**"))
     if info["is_exam"]:
-        meta_badges.append("📝 **考試日程**")
+        meta_badges.append(tr(lang, "📝 **考試日程**", "📝 **Exam Schedule**"))
     if info["is_holiday"]:
-        meta_badges.append("🛏️ **假期**")
+        meta_badges.append(tr(lang, "🛏️ **假期**", "🛏️ **Holiday**"))
     if meta_badges:
-        desc_parts.append(" ｜ ".join(meta_badges))
+        desc_parts.append((" | " if lang == "en" else " ｜ ").join(meta_badges))
 
     live_status = payload.get("live_status")
     if isinstance(live_status, dict) and live_status.get("banner"):
         desc_parts.append(str(live_status["banner"]))
 
     if payload.get("not_found"):
-        desc_parts.append("🌴 未來 60 天內暫無常規循環上課日（或尚未設定學校校曆，可輸入 `/setup` 設定）。")
+        desc_parts.append(
+            tr(
+                lang,
+                "🌴 未來 60 天內暫無常規循環上課日（或尚未設定學校校曆，可輸入 `/setup` 設定）。",
+                "🌴 No regular school days found in the next 60 days (or calendar not set yet — run `/setup`).",
+            )
+        )
 
     if info["events"]:
         desc_parts.append("\n".join(f"> 📌 **{_clamp(ev, 200)}**" for ev in info["events"][:8]))
@@ -264,21 +366,37 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     if info["is_compressed"]:
         cmp_note = (bell_cfg.get("compressed") or {}).get("summary_note")
         if cmp_note:
-            desc_parts.append(f"⏱️ *{_clamp(cmp_note, 300)}*")
+            note_loc = to_zh_hans(cmp_note) if lang == "zh-Hans" else (cmp_note if lang == "zh-Hant" else "Compressed timetable active today.")
+            desc_parts.append(f"⏱️ *{_clamp(note_loc, 300)}*")
         else:
-            desc_parts.append("⏱️ *今日為壓縮時間表（下方暫按常規鐘點顯示；可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*")
+            desc_parts.append(
+                tr(
+                    lang,
+                    "⏱️ *今日為壓縮時間表（下方暫按常規鐘點顯示；可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*",
+                    "⏱️ *Compressed schedule today (showing regular bell times — set compressed times under `/setup` → Bell Schedule)*",
+                )
+            )
 
     intervening = payload.get("intervening_events") or []
     if intervening:
         iv_lines = [
-            f"> 🔔 `{item['short_date']}（{item['weekday']}）` {_clamp(' / '.join(item['events']), 200)}"
+            f"> 🔔 `{item['short_date']} ({item['weekday']})` {_clamp(' / '.join(item['events']), 200)}"
+            if lang == "en"
+            else f"> 🔔 `{item['short_date']}（{item['weekday']}）` {_clamp(' / '.join(item['events']), 200)}"
             for item in intervening[:8]
         ]
-        desc_parts.append("**期間特別校曆日程（非循環課表日）：**\n" + "\n".join(iv_lines))
+        desc_parts.append(
+            tr(lang, "**期間特別校曆日程（非循環課表日）：**\n", "**Upcoming Special Dates:**\n") + "\n".join(iv_lines)
+        )
 
     raw_desc = "\n".join(desc_parts) if desc_parts else None
+    title_str = (
+        f"{prefix} · {short_d} ({wd}) | {status_pill}"
+        if lang == "en"
+        else f"{prefix} · {short_d}（{wd}）｜ {status_pill}"
+    )
     embed = discord.Embed(
-        title=_clamp(f"{prefix} · {short_d}（{wd}）｜ {status_pill}", 256),
+        title=_clamp(title_str, 256),
         description=_clamp(raw_desc, 3500) if raw_desc else None,
         color=color,
     )
@@ -286,47 +404,78 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
 
     if lessons:
         if info["is_compressed"] and (bell_cfg.get("compressed") or {}).get("sections"):
-            for sec in bell_cfg["compressed"]["sections"]:
+            for idx_s, sec in enumerate(bell_cfg["compressed"]["sections"], start=1):
                 p_set = set(sec.get("periods") or [])
-                rows = [_format_lesson_row(x, cfg, live_status=live_status) for x in lessons if x["period"] in p_set]
+                rows = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] in p_set]
                 if rows:
-                    _add_clamped_field(embed, name=sec["label"], value="\n".join(rows), inline=False)
+                    sec_lbl = _localize_bell_label(sec.get("label", ""), sec.get("label", ""), f"⏱️ Session {idx_s}", lang)
+                    _add_clamped_field(embed, name=sec_lbl, value="\n".join(rows), inline=False)
         else:
             reg = bell_cfg.get("regular") or {}
             split_p = int(reg.get("afternoon_start_period") or 6)
-            morning = [_format_lesson_row(x, cfg, live_status=live_status) for x in lessons if x["period"] < split_p]
-            afternoon = [_format_lesson_row(x, cfg, live_status=live_status) for x in lessons if x["period"] >= split_p]
-            fallback_suffix = "（暫按常規鐘點）" if info["is_compressed"] else ""
+            morning = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] < split_p]
+            afternoon = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] >= split_p]
+            fallback_suffix = tr(lang, "（暫按常規鐘點）", " (Regular times)") if info["is_compressed"] else ""
             if morning:
-                m_lbl = f"{reg.get('morning_label', '☀️ 上午課表')}{fallback_suffix}"
-                _add_clamped_field(embed, name=m_lbl, value="\n".join(morning), inline=False)
+                m_base = _localize_bell_label(reg.get("morning_label", ""), "☀️ 上午課表", "☀️ Morning Lessons", lang)
+                _add_clamped_field(embed, name=f"{m_base}{fallback_suffix}", value="\n".join(morning), inline=False)
             if afternoon:
-                a_lbl = f"{reg.get('afternoon_label', '🌤️ 下午課表')}{fallback_suffix}"
-                _add_clamped_field(embed, name=a_lbl, value="\n".join(afternoon), inline=False)
+                a_base = _localize_bell_label(reg.get("afternoon_label", ""), "🌤️ 下午課表", "🌤️ Afternoon Lessons", lang)
+                _add_clamped_field(embed, name=f"{a_base}{fallback_suffix}", value="\n".join(afternoon), inline=False)
         if info.get("tip"):
-            _add_clamped_field(embed, name="💡 課表小提醒", value=str(info["tip"]), inline=False)
+            tip_s = to_zh_hans(str(info["tip"])) if lang == "zh-Hans" else str(info["tip"])
+            _add_clamped_field(embed, name=tr(lang, "💡 課表小提醒", "💡 Reminders"), value=tip_s, inline=False)
     else:
         if info["is_holiday"]:
-            rest_msg = "🛏️ 今天是假期，無需按循環課表上課。"
+            rest_msg = tr(lang, "🛏️ 今天是假期，無需按課表上課。", "🛏️ It's a holiday — no classes today!")
         elif info["is_exam"]:
-            rest_msg = "📝 今天是考試日程，請按考卷時間表應考。"
+            rest_msg = tr(lang, "📝 今天是考試日程，請按考卷時間表應考。", "📝 Exam schedule today — please follow your exam timetable.")
         elif info["is_weekend"] and info["events"]:
-            rest_msg = "🟢 今天是週末無常規課表（上方為公開校曆活動記錄，請依學校通告為準）。"
+            rest_msg = tr(
+                lang,
+                "🟢 今天是週末無常規課表（上方為公開校曆活動記錄，請依學校通告為準）。",
+                "🟢 Weekend — no regular classes (see school event notes above).",
+            )
         elif info["events"]:
-            rest_msg = "🎒 今天是校園特別活動日，無常規循環課表，請留意班主任通知。"
+            rest_msg = tr(
+                lang,
+                "🎒 今天是校園特別活動日，無常規課表，請留意班主任通知。",
+                "🎒 Special school event day — no regular classes. Check teacher notices.",
+            )
         elif info["is_weekend"]:
-            rest_msg = "🟢 今天是週末，好好休息！"
+            rest_msg = tr(lang, "🟢 今天是週末，好好休息！", "🟢 Happy weekend — enjoy your rest!")
         elif info["cycle_day"] and not (cfg.get("cycle_days")):
-            rest_msg = "📄 尚未匯入個人課表，請輸入 `/setup` 點「📄 上傳 PDF」或「📋 AI Prompt」匯入！"
+            rest_msg = tr(
+                lang,
+                "📄 尚未匯入個人課表，請輸入 `/setup` 點「📄 上傳 PDF」或「📋 AI Prompt」匯入！",
+                "📄 No timetable imported yet — run `/setup` to upload a PDF or paste AI JSON!",
+            )
         else:
             cal_mode = (cfg.get("school") or {}).get("calendar_mode", "offline")
             if cal_mode == "ics":
-                rest_msg = "暫無常規循環課表，可在下方拉表「🔄 刷新官網校曆」、輸入 `Day 1`，或用 `🌀 颱風/校準 Day` 設定基準日。"
+                rest_msg = tr(
+                    lang,
+                    "暫無常規課表，可在下方拉表「🔄 刷新官網校曆」、點 `🔎 查日期` 輸入 `Day 1`，或用 `🌀 校準` 設定基準日。",
+                    "No regular lessons listed. Refresh `.ics`, tap `🔎 Lookup`, or use `🌀 Calibrate`.",
+                )
             else:
-                rest_msg = "暫無常規循環課表，可輸入 `Day 1` 查固定課表，或用 `🌀 颱風/校準 Day` 設定基準日。"
-        _add_clamped_field(embed, name="🗓️ 今日安排", value=rest_msg, inline=False)
+                rest_msg = tr(
+                    lang,
+                    "暫無常規課表，可點 `🔎 查日期` 查固定課表，或用 `🌀 校準` 設定基準日。",
+                    "No regular lessons listed. Tap `🔎 Lookup` or `🌀 Calibrate` below.",
+                )
+        _add_clamped_field(embed, name=tr(lang, "🗓️ 今日安排", "🗓️ Today's Schedule"), value=rest_msg, inline=False)
 
-    embed.set_footer(text=_clamp(f"📅 {info['date']} · 🌐 {info.get('synced_at_local', '未知')} · 下方拉表可隨時切換", 512))
+    embed.set_footer(
+        text=_clamp(
+            tr(
+                lang,
+                f"📅 {info['date']} · 🌐 {info.get('synced_at_local', '未知')} · 下方拉表可隨時切換",
+                f"📅 {info['date']} · 🌐 {info.get('synced_at_local', 'Unknown')} · Use menu below to switch",
+            ),
+            512,
+        )
+    )
     return embed
 
 
@@ -334,7 +483,8 @@ def build_setup_dashboard_embed(
     user: dict[str, Any] | None,
     school: dict[str, Any] | None,
 ) -> discord.Embed:
-    """Build the private /setup dashboard checklist embed."""
+    """Build the private /setup dashboard checklist embed in zh-Hant / zh-Hans / en."""
+    lang = normalize_lang((user or {}).get("language"))
     has_school = school is not None
     has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
     has_electives = bool(
@@ -358,70 +508,116 @@ def build_setup_dashboard_embed(
         start_s = items[0][1].split("-", 1)[0].strip()
         end_s = items[-1][1].split("-", 1)[1].strip()
         cmp_p = (bell.get("compressed") or {}).get("periods") or {}
-        cmp_tag = " · 含壓縮表" if isinstance(cmp_p, dict) and cmp_p else ""
-        return f" · {len(items)} 節 `{start_s}–{end_s}`{cmp_tag}"
+        cmp_tag = tr(lang, " · 含壓縮表", " · +Compressed") if (isinstance(cmp_p, dict) and cmp_p) else ""
+        return tr(lang, f" · {len(items)} 節 `{start_s}–{end_s}`{cmp_tag}", f" · {len(items)}p `{start_s}–{end_s}`{cmp_tag}")
 
     def _school_mode_desc(sch: dict[str, Any]) -> str:
         mode = sch.get("calendar_mode")
+        if mode == "weekly":
+            return tr(lang, "固定星期一至五（小學／固定週）", "Fixed Weekly (Mon–Fri)")
         if mode == "odd_even":
-            return "單雙周 (Week A/B)"
+            return tr(lang, "單雙周 (Week A/B)", "Odd/Even (Week A/B)")
         if mode == "snapshot":
-            return f"校曆快照 · Day 1–{sch['cycle_length']}"
+            return tr(lang, f"校曆快照 · Day 1–{sch['cycle_length']}", f"Snapshot · Day 1–{sch['cycle_length']}")
         if mode == "offline":
-            return f"離線循環周 · Day 1–{sch['cycle_length']}"
-        return f"官網 .ics · Day 1–{sch['cycle_length']}"
+            return tr(lang, f"離線循環周 · Day 1–{sch['cycle_length']}", f"Offline Cycle · Day 1–{sch['cycle_length']}")
+        return tr(lang, f"官網 .ics · Day 1–{sch['cycle_length']}", f"Live .ics · Day 1–{sch['cycle_length']}")
 
     bell_part = _bell_summary_part(user) if has_timetable else ""
+    lang_label = LANGUAGE_LABELS.get(lang, "繁體中文")
     lines = [
-        f"{'✅' if has_school else '⬜'} **1. 學校校曆**："
+        f"{'✅' if has_school else '⬜'} **" + tr(lang, "1. 學校校曆", "1. School Calendar") + "**" + (": " if lang == "en" else "：")
         + (
-            f"{_clamp(school['name'] or school['short_name'], 60)}（{_school_mode_desc(school)}）"
+            (f"{_clamp(school['name'] or school['short_name'], 60)} ({_school_mode_desc(school)})" if lang == "en" else f"{_clamp(school['name'] or school['short_name'], 60)}（{_school_mode_desc(school)}）")
             if has_school
-            else "可選「官網/.ics」、「離線循環周」、「單雙周 (A/B)」或「搜同校校曆庫」"
+            else tr(
+                lang,
+                "支援小學「固定週(一至五)」、中學「離線循環」「單雙周」「官網/.ics」或「校曆庫」",
+                "Pick Weekly (Mon–Fri, Primary), Offline Cycle, Odd/Even, Live `.ics`, or Snapshot",
+            )
         ),
-        f"{'✅' if has_timetable else '⬜'} **2. 班別課表**："
+        f"{'✅' if has_timetable else '⬜'} **" + tr(lang, "2. 班別課表", "2. Class Timetable") + "**" + (": " if lang == "en" else "：")
         + (
-            f"{_clamp(user['class_name'] or '已匯入', 30)}（班房 `{_clamp(user['homeroom'] or '未指定', 20)}` · 共 {len(user.get('cycle_days') or {})} 天{bell_part}）"
+            tr(
+                lang,
+                f"{_clamp(user['class_name'] or '已匯入', 30)}（班房 `{_clamp(user['homeroom'] or '未指定', 20)}` · 共 {len(user.get('cycle_days') or {})} 天{bell_part}）",
+                f"{_clamp(user['class_name'] or 'Imported', 30)} (Room `{_clamp(user['homeroom'] or 'N/A', 20)}` · {len(user.get('cycle_days') or {})} days{bell_part})",
+            )
             if has_timetable
-            else "點下方「📄 課表匯入」即可上傳 PDF、AI 轉 JSON、輸分享碼或體驗示例"
+            else tr(
+                lang,
+                "點下方「📄 課表匯入」即可上傳 PDF、AI 轉 JSON、輸分享碼或體驗示例",
+                "Tap `📄 Timetable` below to upload PDF, paste AI JSON, or try a demo",
+            )
         ),
-        f"{'✅' if has_electives else '⬜'} **3. 個人選修**："
+        f"{'✅' if has_electives else '⬜'} **" + tr(lang, "3. 個人選修", "3. Electives") + "**" + (": " if lang == "en" else "：")
         + (
             f"`{_clamp(user['electives_summary'], 80)}`"
             if (user and user.get("electives_summary"))
-            else ("無須分組選修" if has_timetable else "匯入課表後點選下拉選單")
+            else (
+                tr(lang, "無須分組選修", "No elective splits needed")
+                if has_timetable
+                else tr(lang, "匯入課表後點選下拉選單", "Available after importing class timetable")
+            )
         ),
-        f"{'🔔' if has_dm else '🔕'} **4. 每晚私訊推送**："
+        f"{'🔔' if has_dm else '🔕'} **" + tr(lang, "4. 每晚私訊推送", "4. Nightly DM Reminder") + "**" + (": " if lang == "en" else "：")
         + (
-            f"已開啟（每晚 `{_clamp(user.get('dm_push_time', '21:00'), 10)}` HKT 自動推播次日課表）"
+            tr(
+                lang,
+                f"已開啟（每晚 `{_clamp(user.get('dm_push_time', '21:00'), 10)}` HKT 提醒，週末假期自動靜音）",
+                f"ON (`{_clamp(user.get('dm_push_time', '21:00'), 10)}` HKT · quiet on weekends/holidays)",
+            )
             if (user and has_dm)
-            else "未開啟（可一鍵啟用次日課表自動提醒）"
+            else tr(lang, "未開啟（可一鍵啟用次日課表自動提醒）", "OFF (auto-DM next school day's timetable)")
         ),
+        f"🌐 **" + tr(lang, "介面語言", "Language") + "**" + (": " if lang == "en" else "：") + f"`{lang_label}`",
     ]
 
     if user and user.get("calibration"):
         cal = user["calibration"]
         cal_val = f"Week {cal['anchor_week']}" if cal.get("anchor_week") else f"Day {cal.get('anchor_day')}"
         lines.append(
-            f"🌀 **颱風/黑雨校準中**：自 `{cal.get('anchor_date')}` 起為 `{cal_val}`"
+            tr(
+                lang,
+                f"🌀 **颱風/黑雨校準中**：自 `{cal.get('anchor_date')}` 起為 `{cal_val}`",
+                f"🌀 **Calibration active**: `{cal_val}` from `{cal.get('anchor_date')}`",
+            )
         )
 
     if user is None:
-        hint_line = "💡 點下方按鈕開始設定（有同班分享碼可直接點「🔗 輸分享碼」）！"
+        hint_line = tr(
+            lang,
+            "💡 點下方按鈕開始設定（有同班分享碼可直接點「🔗 輸分享碼」）！",
+            "💡 Tap a button below to start (or `🔗 Share Code` if you have a class code)!",
+        )
     elif not has_timetable:
-        hint_line = "💡 點下方按鈕繼續設定（有同班分享碼請點「🔗 分享更多 → 🔗 輸分享碼」）！"
+        hint_line = tr(
+            lang,
+            "💡 點下方按鈕繼續設定（有同班分享碼請點「🔗 分享更多 → 🔗 輸分享碼」）！",
+            "💡 Tap a button below to continue (class share codes are under `🔗 More`)!",
+        )
     else:
-        hint_line = "💡 點下方 4 顆分類按鈕即可隨時調整設定！"
+        hint_line = tr(
+            lang,
+            "💡 點下方分類按鈕即可隨時調整設定或切換繁／簡／英語言！",
+            "💡 Tap any category button below to update your setup or switch language!",
+        )
 
     embed = discord.Embed(
-        title="📱 香港中學課表機器人 — 20 秒手機設定精靈",
+        title=tr(lang, "📱 香港中小學課表機器人 — 20 秒手機設定精靈", "📱 HK School Timetable Bot — 20s Setup Wizard"),
         description=_clamp(
-            "所有設定均只對你自己可見（不會洗版群組）！\n\n"
+            tr(lang, "所有設定均只對你自己可見（不會洗版群組）！\n\n", "Private setup panel — only visible to you!\n\n")
             + "\n".join(lines)
             + f"\n\n{hint_line}",
             3500,
         ),
         color=0x22C55E if (has_school and has_timetable) else 0x5865F2,
     )
-    embed.set_footer(text="🔒 僅儲存必要課表設定，絕不讀取聊天訊息或真實姓名")
+    embed.set_footer(
+        text=tr(
+            lang,
+            "🔒 僅儲存必要課表設定 · 支援小學／中學 · 繁體／简体／English",
+            "🔒 Zero chat logging · HK Primary & Secondary · 繁體 / 简体 / English",
+        )
+    )
     return embed

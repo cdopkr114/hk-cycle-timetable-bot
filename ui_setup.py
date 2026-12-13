@@ -37,6 +37,7 @@ from hk_holidays import (
     lookup_subject_meta,
     merge_subject_metadata,
 )
+from i18n import LANGUAGE_LABELS, normalize_lang, to_zh_hans, tr
 from schedule_engine import (
     DEFAULT_CONFIG_PATH,
     build_user_schedule_payload,
@@ -57,6 +58,7 @@ from timetable_parser import (
     build_bell_schedule_from_periods,
     build_elective_option_entries,
     format_bell_periods_text,
+    get_ai_conversion_prompt,
     parse_ai_json_timetable,
     parse_bell_periods_text,
     parse_timetable_pdf,
@@ -186,6 +188,11 @@ def apply_template_to_user(
         clear_calibration=school_changed,
     )
     return user_rec, needs_picker
+
+
+def _user_lang(db: TimetableDB, user_id: str) -> str:
+    user = db.get_user(str(user_id))
+    return normalize_lang((user or {}).get("language"))
 
 
 def _dashboard_for_user(db: TimetableDB, user_id: str) -> tuple[discord.Embed, dict[str, Any] | None]:
@@ -620,6 +627,100 @@ class OddEvenCalendarModal(discord.ui.Modal, title="🗓️ 固定單雙周設�
             content=(
                 f"✅ **固定單雙周已設定完成！**（{s_name} · 基準 `{anchor_d} = Week {anchor_week}` · 假期不順延）\n"
                 "💡 匯入課表時請以 **Week A = `1–5`（週一至五）**、**Week B = `6–10`（週一至五）** 填寫節次即可。"
+            ),
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+
+class WeeklyCalendarModal(discord.ui.Modal):
+    """Fixed Monday-Friday calendar setup (ideal for HK primary schools & fixed-week secondary schools)."""
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        lang = _user_lang(db, user_id)
+        super().__init__(title=tr(lang, "🏫 固定星期一至五（小學／固定週）", "🏫 Fixed Weekly (Primary Mon–Fri)")[:45])
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.lang = lang
+
+        self.school_name = discord.ui.TextInput(
+            placeholder=tr(lang, "例如：示例小學 / Example Primary School", "e.g. Example Primary School / EPS"),
+            required=True,
+            max_length=50,
+        )
+        self.hk_holidays = discord.ui.TextInput(
+            default=tr(lang, "是", "Yes"),
+            placeholder=tr(lang, "填 是 或 否", "Yes or No"),
+            required=True,
+            max_length=5,
+        )
+        self.custom_holidays = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            placeholder=tr(
+                lang,
+                "例如：2026-12-21..2027-01-01 聖誕假期, 2027-02-02 學校旅行",
+                "e.g. 2026-12-21..2027-01-01 Christmas, 2027-02-02 School Picnic",
+            ),
+            required=False,
+            max_length=500,
+        )
+        self.add_item(discord.ui.Label(text=tr(lang, "學校名稱或簡稱", "School Name / Short Name"), component=self.school_name))
+        self.add_item(
+            discord.ui.Label(
+                text=tr(lang, "自動套用香港法定公眾假期？（是／否）", "Apply HK Public Holidays? (Yes / No)"),
+                component=self.hk_holidays,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=tr(lang, "額外學校假期／旅行日（選填，逗號分隔）", "Extra School Holidays (Optional)"),
+                component=self.custom_holidays,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        try:
+            holidays_list = parse_date_ranges_text(
+                self.custom_holidays.value,
+                default_label=tr(lang, "學校假期", "School Holiday"),
+                strict=True,
+            )
+        except ValueError as err:
+            await interaction.response.send_message(
+                tr(lang, f"⚠️ 輸入格式有誤：{err}", f"⚠️ Invalid date format: {err}"),
+                ephemeral=True,
+            )
+            return
+
+        use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
+        s_name = self.school_name.value.strip()
+        school_key = f"weekly-{make_school_key(f'{self.user_id}:{s_name}')}"
+
+        self.db.upsert_school(
+            school_key=school_key,
+            name=s_name,
+            short_name=s_name[:18],
+            calendar_mode="weekly",
+            cycle_length=5,
+            offline_config={
+                "calendar_mode": "weekly",
+                "cycle_length": 5,
+                "use_hk_holidays": use_hk,
+                "school_weekdays": [0, 1, 2, 3, 4],
+                "holidays": holidays_list,
+                "exams": [],
+                "compressed": [],
+            },
+        )
+        self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(
+                lang,
+                f"✅ **固定星期一至五校曆已設定完成！**（{s_name} · 週一至週五固定對應 `1–5` · 假期不順延）",
+                f"✅ **Fixed Weekly (Mon–Fri) calendar saved!** ({s_name} · Mon–Fri map to slots `1–5` · holidays never shift weekdays)",
             ),
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
@@ -1196,9 +1297,9 @@ class EditOfflineEventsModal(discord.ui.Modal, title="✏️ 編輯學校假期�
     async def on_submit(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)
         school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-        if school is None or school.get("calendar_mode") not in ("offline", "odd_even"):
+        if school is None or school.get("calendar_mode") not in ("offline", "odd_even", "weekly"):
             await interaction.response.send_message(
-                "⚠️ 僅離線循環或單雙周校曆支援直接編輯假期與考試日哦。",
+                "⚠️ 僅離線循環、單雙周或小學固定週校曆支援直接編輯假期與考試日哦。",
                 ephemeral=True,
             )
             return
@@ -1238,7 +1339,8 @@ def _editor_day_list_and_mode(db: TimetableDB, user: dict[str, Any] | None) -> t
     cal_mode = (school or {}).get("calendar_mode", "offline")
     cycle_days = (user or {}).get("cycle_days") or {}
     day_nums = {int(k) for k in cycle_days.keys() if str(k).isdigit() and 1 <= int(k) <= 14}
-    c_len = int((school or {}).get("cycle_length") or (10 if cal_mode == "odd_even" else max(day_nums, default=6)))
+    default_len = 5 if cal_mode == "weekly" else (10 if cal_mode == "odd_even" else max(day_nums, default=6))
+    c_len = int((school or {}).get("cycle_length") or default_len)
     day_nums.update(range(1, min(max(c_len, 1), 14) + 1))
     return sorted(day_nums), cal_mode
 
@@ -1250,11 +1352,12 @@ def _build_day_editor_embed(
 ) -> tuple[discord.Embed, list[int], str]:
     """Build live visual preview embed for a single Day inside EditTimetableView."""
     user = db.get_user(user_id)
+    lang = normalize_lang((user or {}).get("language"))
     days, cal_mode = _editor_day_list_and_mode(db, user)
     if day_num not in days and days:
         day_num = days[0]
 
-    slot_label = format_cycle_slot_label(day_num, cal_mode) or f"Day {day_num}"
+    slot_label = format_cycle_slot_label(day_num, cal_mode, lang=lang) or f"Day {day_num}"
     cycle_days = (user or {}).get("cycle_days") or {}
     lessons = sorted(
         (dict(it) for it in (cycle_days.get(str(day_num)) or [])),
@@ -1269,33 +1372,48 @@ def _build_day_editor_embed(
         p = int(item.get("period", 0))
         t_str = str(bell_reg.get(str(p)) or item.get("time") or "")
         subj = str(item.get("subject") or "")
-        meta = lookup_subject_meta(subj, subjects_cfg)
+        meta = lookup_subject_meta(subj, subjects_cfg, lang=lang)
         zh = str(meta.get("name") or "")
         emoji = str(meta.get("emoji") or "📘")
         room = str(item.get("room") or "")
         teacher = str(item.get("teacher") or "")
         p_badge = f"P{p} {t_str}" if t_str else f"P{p}"
-        zh_part = f" {zh}" if zh and zh != subj else ""
+        zh_part = f" {zh}" if zh and zh.upper() != subj.upper() else ""
         room_badge = f" · **`📍{room}`**" if (room and homeroom and room != homeroom) else (f" · `{room}`" if room else "")
         teacher_part = f" · {teacher}" if teacher else ""
         lines.append(f"`{p_badge}` {emoji} **{subj}**{zh_part}{room_badge}{teacher_part}")
 
     tip_txt = str(((user or {}).get("day_tips") or {}).get(str(day_num)) or "").strip()
-    auto_tip_txt = build_auto_day_reminders(lessons)
-    body = "\n".join(lines) if lines else "*(這一天目前尚未排課，可點下方「➕ 新增節次」加入課堂)*"
+    auto_tip_txt = build_auto_day_reminders(lessons, lang=lang)
+    body = "\n".join(lines) if lines else tr(
+        lang,
+        "*(這一天目前尚未排課，可點下方「➕ 新增節次」加入課堂)*",
+        "*(No lessons yet — tap `➕ Add` below to add a period)*",
+    )
     if tip_txt:
-        tip_block = f"\n\n💡 **本日自訂小提醒**：{tip_txt}"
+        tip_s = to_zh_hans(tip_txt) if lang == "zh-Hans" else tip_txt
+        tip_block = tr(lang, f"\n\n💡 **本日自訂小提醒**：{tip_s}", f"\n\n💡 **Custom Reminder**: {tip_s}")
     elif auto_tip_txt:
-        tip_block = f"\n\n💡 **系統自動提醒**：\n{auto_tip_txt}"
+        tip_block = tr(lang, f"\n\n💡 **系統自動提醒**：\n{auto_tip_txt}", f"\n\n💡 **Auto Reminders**:\n{auto_tip_txt}")
     else:
-        tip_block = "\n\n💡 **本日小提醒**：*（未設定，點下方「💡 本日提醒」新增）*"
+        tip_block = tr(
+            lang,
+            "\n\n💡 **本日小提醒**：*（未設定，點下方「💡 本日提醒」新增）*",
+            "\n\n💡 **Reminder**: *(Not set — tap `💡 Day Tip` below)*",
+        )
 
     embed = discord.Embed(
-        title=f"📝 課表微調 — {slot_label}（共 {len(lessons)} 節）",
+        title=tr(lang, f"📝 課表微調 — {slot_label}（共 {len(lessons)} 節）", f"📝 Edit Timetable — {slot_label} ({len(lessons)} periods)"),
         description=f"{body}{tip_block}"[:3500],
         color=0x5865F2,
     )
-    embed.set_footer(text="👆 第 1 排切 Day · 第 2 排點任一節即預填修改（連續改多節不跳離）")
+    embed.set_footer(
+        text=tr(
+            lang,
+            "👆 第 1 排切 Day · 第 2 排點任一節即預填修改（連續改多節不跳離）",
+            "👆 Row 1 switches Day · Row 2 taps any period to pre-fill & edit in place",
+        )
+    )
     return embed, days, cal_mode
 
 
@@ -2154,6 +2272,51 @@ def _format_bound_school_banner(school: dict[str, Any]) -> str:
     )
 
 
+class LanguagePickerView(_OwnerScopedSubMenu):
+    """1-tap trilingual switcher (Traditional Chinese / Simplified Chinese / English)."""
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str) -> None:
+        super().__init__(db, cooldowns, user_id)
+        cur_lang = _user_lang(db, user_id)
+        for code, lbl in (
+            ("zh-Hant", "繁體中文"),
+            ("zh-Hans", "简体中文"),
+            ("en", "English"),
+        ):
+            btn = discord.ui.Button(
+                label=f"✅ {lbl}" if cur_lang == code else lbl,
+                style=discord.ButtonStyle.success if cur_lang == code else discord.ButtonStyle.primary,
+                row=0,
+            )
+
+            async def _make_cb(interaction: discord.Interaction, target_code: str = code) -> None:
+                self.db.update_user_language(self.user_id, target_code)
+                embed, _ = _dashboard_for_user(self.db, self.user_id)
+                await interaction.response.edit_message(
+                    content=tr(
+                        target_code,
+                        f"✅ **介面語言已切換為 `{LANGUAGE_LABELS[target_code]}`！**",
+                        f"✅ **Interface language switched to `{LANGUAGE_LABELS[target_code]}`!**",
+                    ),
+                    embed=embed,
+                    view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+                )
+
+            btn.callback = _make_cb  # type: ignore[method-assign]
+            self.add_item(btn)
+
+        back_btn = discord.ui.Button(
+            label=tr(cur_lang, "⬅️ 返回主頁", "⬅️ Back"),
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        back_btn.callback = self._on_back  # type: ignore[method-assign]
+        self.add_item(back_btn)
+
+    async def _on_back(self, interaction: discord.Interaction) -> None:
+        await self._go_home(interaction)
+
+
 class CalendarMenuView(_OwnerScopedSubMenu):
     """Context-aware mobile calendar hub: shows bind options when unbound, or clean manage actions once bound."""
 
@@ -2167,6 +2330,8 @@ class CalendarMenuView(_OwnerScopedSubMenu):
     ) -> None:
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
+        lang = normalize_lang((user or {}).get("language"))
+        self.lang = lang
         school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
         self.bound_school = school
         self.is_manage_mode = bool(school is not None and not force_bind)
@@ -2174,56 +2339,60 @@ class CalendarMenuView(_OwnerScopedSubMenu):
         if self.is_manage_mode:
             assert school is not None
             if school.get("calendar_mode") == "ics":
-                refresh_btn = discord.ui.Button(label="🔄 刷新校曆", style=discord.ButtonStyle.primary, row=0)
+                refresh_btn = discord.ui.Button(label=tr(lang, "🔄 刷新校曆", "🔄 Refresh"), style=discord.ButtonStyle.primary, row=0)
                 refresh_btn.callback = self._on_refresh  # type: ignore[method-assign]
                 self.add_item(refresh_btn)
 
-                cal_btn = discord.ui.Button(label="🌀 颱風校準", style=discord.ButtonStyle.primary, row=0)
+                cal_btn = discord.ui.Button(label=tr(lang, "🌀 颱風校準", "🌀 Calibrate"), style=discord.ButtonStyle.primary, row=0)
                 cal_btn.callback = self._on_calibrate  # type: ignore[method-assign]
                 self.add_item(cal_btn)
 
-                switch_btn = discord.ui.Button(label="🔀 更換校曆", style=discord.ButtonStyle.secondary, row=1)
+                switch_btn = discord.ui.Button(label=tr(lang, "🔀 更換校曆", "🔀 Switch"), style=discord.ButtonStyle.secondary, row=1)
                 switch_btn.callback = self._on_switch_calendar  # type: ignore[method-assign]
                 self.add_item(switch_btn)
 
-                back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+                back_btn = discord.ui.Button(label=tr(lang, "⬅️ 返回主頁", "⬅️ Back"), style=discord.ButtonStyle.secondary, row=1)
                 back_btn.callback = self._on_back  # type: ignore[method-assign]
                 self.add_item(back_btn)
             else:
-                cal_btn = discord.ui.Button(label="🌀 颱風校準", style=discord.ButtonStyle.primary, row=0)
+                cal_btn = discord.ui.Button(label=tr(lang, "🌀 颱風校準", "🌀 Calibrate"), style=discord.ButtonStyle.primary, row=0)
                 cal_btn.callback = self._on_calibrate  # type: ignore[method-assign]
                 self.add_item(cal_btn)
 
-                if school.get("calendar_mode") in ("offline", "odd_even"):
-                    edit_ev_btn = discord.ui.Button(label="✏️ 假期與考試", style=discord.ButtonStyle.primary, row=0)
+                if school.get("calendar_mode") in ("offline", "odd_even", "weekly"):
+                    edit_ev_btn = discord.ui.Button(label=tr(lang, "✏️ 假期與考試", "✏️ Holidays"), style=discord.ButtonStyle.primary, row=0)
                     edit_ev_btn.callback = self._on_edit_offline_events  # type: ignore[method-assign]
                     self.add_item(edit_ev_btn)
 
-                switch_btn = discord.ui.Button(label="🔀 更換校曆", style=discord.ButtonStyle.secondary, row=1)
+                switch_btn = discord.ui.Button(label=tr(lang, "🔀 更換校曆", "🔀 Switch"), style=discord.ButtonStyle.secondary, row=1)
                 switch_btn.callback = self._on_switch_calendar  # type: ignore[method-assign]
                 self.add_item(switch_btn)
 
-                back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+                back_btn = discord.ui.Button(label=tr(lang, "⬅️ 返回主頁", "⬅️ Back"), style=discord.ButtonStyle.secondary, row=1)
                 back_btn.callback = self._on_back  # type: ignore[method-assign]
                 self.add_item(back_btn)
         else:
-            web_btn = discord.ui.Button(label="🌐 官網/.ics", style=discord.ButtonStyle.primary, row=0)
+            web_btn = discord.ui.Button(label=tr(lang, "🌐 官網/.ics", "🌐 Live .ics"), style=discord.ButtonStyle.primary, row=0)
             web_btn.callback = self._on_web_ics  # type: ignore[method-assign]
             self.add_item(web_btn)
 
-            off_btn = discord.ui.Button(label="📆 離線循環", style=discord.ButtonStyle.primary, row=0)
+            off_btn = discord.ui.Button(label=tr(lang, "📆 離線循環", "📆 Cycle Day"), style=discord.ButtonStyle.primary, row=0)
             off_btn.callback = self._on_offline  # type: ignore[method-assign]
             self.add_item(off_btn)
 
-            oe_btn = discord.ui.Button(label="🗓️ 單雙周", style=discord.ButtonStyle.primary, row=1)
+            wk_btn = discord.ui.Button(label=tr(lang, "🏫 小學固定週", "🏫 Weekly"), style=discord.ButtonStyle.primary, row=0)
+            wk_btn.callback = self._on_weekly  # type: ignore[method-assign]
+            self.add_item(wk_btn)
+
+            oe_btn = discord.ui.Button(label=tr(lang, "🗓️ 單雙周", "🗓️ Odd/Even"), style=discord.ButtonStyle.primary, row=1)
             oe_btn.callback = self._on_odd_even  # type: ignore[method-assign]
             self.add_item(oe_btn)
 
-            lib_btn = discord.ui.Button(label="🏫 校曆庫", style=discord.ButtonStyle.success, row=1)
+            lib_btn = discord.ui.Button(label=tr(lang, "🏫 校曆庫", "🏫 Cal Lib"), style=discord.ButtonStyle.success, row=1)
             lib_btn.callback = self._on_cal_library  # type: ignore[method-assign]
             self.add_item(lib_btn)
 
-            back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=2)
+            back_btn = discord.ui.Button(label=tr(lang, "⬅️ 返回主頁", "⬅️ Back"), style=discord.ButtonStyle.secondary, row=2)
             back_btn.callback = self._on_back  # type: ignore[method-assign]
             self.add_item(back_btn)
 
@@ -2232,6 +2401,9 @@ class CalendarMenuView(_OwnerScopedSubMenu):
 
     async def _on_offline(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(OfflineCalendarModal(self.db, self.cooldowns, self.user_id))
+
+    async def _on_weekly(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(WeeklyCalendarModal(self.db, self.cooldowns, self.user_id))
 
     async def _on_odd_even(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(OddEvenCalendarModal(self.db, self.cooldowns, self.user_id))
@@ -2453,10 +2625,12 @@ class TimetableMenuView(_OwnerScopedSubMenu):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str) -> None:
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
+        lang = normalize_lang((user or {}).get("language"))
+        self.lang = lang
         has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
         has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
 
-        pdf_btn = discord.ui.Button(label="📄 上傳 PDF", style=discord.ButtonStyle.primary, row=0)
+        pdf_btn = discord.ui.Button(label=tr(lang, "📄 上傳 PDF", "📄 Upload PDF"), style=discord.ButtonStyle.primary, row=0)
         pdf_btn.callback = self._on_upload_pdf  # type: ignore[method-assign]
         self.add_item(pdf_btn)
 
@@ -2464,24 +2638,24 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         ai_btn.callback = self._on_ai_json  # type: ignore[method-assign]
         self.add_item(ai_btn)
 
-        paste_btn = discord.ui.Button(label="📥 貼課表 JSON", style=discord.ButtonStyle.success, row=0)
+        paste_btn = discord.ui.Button(label=tr(lang, "📥 貼課表 JSON", "📥 Paste JSON"), style=discord.ButtonStyle.success, row=0)
         paste_btn.callback = self._on_paste_json  # type: ignore[method-assign]
         self.add_item(paste_btn)
 
         if has_timetable:
-            bell_btn = discord.ui.Button(label="⏱️ 編輯鐘點", style=discord.ButtonStyle.secondary, row=1)
+            bell_btn = discord.ui.Button(label=tr(lang, "⏱️ 編輯鐘點", "⏱️ Bells"), style=discord.ButtonStyle.secondary, row=1)
             bell_btn.callback = self._on_edit_bell  # type: ignore[method-assign]
             self.add_item(bell_btn)
 
-            edit_one_btn = discord.ui.Button(label="📝 微調單節", style=discord.ButtonStyle.secondary, row=1)
+            edit_one_btn = discord.ui.Button(label=tr(lang, "📝 微調單節", "📝 Edit Day"), style=discord.ButtonStyle.secondary, row=1)
             edit_one_btn.callback = self._on_edit_single_lesson  # type: ignore[method-assign]
             self.add_item(edit_one_btn)
         elif not has_school:
-            demo_btn = discord.ui.Button(label="✨ 體驗示例", style=discord.ButtonStyle.secondary, row=1)
+            demo_btn = discord.ui.Button(label=tr(lang, "✨ 體驗示例", "✨ Try Demo"), style=discord.ButtonStyle.secondary, row=1)
             demo_btn.callback = self._on_demo  # type: ignore[method-assign]
             self.add_item(demo_btn)
 
-        back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+        back_btn = discord.ui.Button(label=tr(lang, "⬅️ 返回主頁", "⬅️ Back"), style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._on_back  # type: ignore[method-assign]
         self.add_item(back_btn)
 
@@ -2489,18 +2663,28 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         await interaction.response.send_modal(UploadTimetablePdfModal(self.db, self.cooldowns, self.user_id))
 
     async def _on_ai_json(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
         embed = discord.Embed(
-            title="🤖 Track B — 萬能零 AI 成本匯入步驟",
-            description=(
+            title=tr(lang, "🤖 Track B — 萬能零 AI 成本匯入步驟", "🤖 Track B — Zero-Cost AI JSON Import"),
+            description=tr(
+                lang,
                 "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt（不會夾帶這張說明卡），連同課表截圖或 PDF 丟給任意免費 AI\n"
                 "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕貼回匯入（若 JSON 超過 4000 字，也可存成 `.json` 檔點「📄 上傳 PDF」上傳）！\n"
-                "💡 切 App 問 AI 回來若群組內的臨時訊息消失，重敲 `/setup` → `📄 課表匯入` → `📥 貼課表 JSON` 就能直接貼（在機器人私訊 DM 用 `/setup` 則永不消失）！"
+                "💡 切 App 問 AI 回來若群組內的臨時訊息消失，重敲 `/setup` → `📄 課表匯入` → `📥 貼課表 JSON` 就能直接貼（在機器人私訊 DM 用 `/setup` 則永不消失）！",
+                "1️⃣ **Long-press this message → Copy Text** (copies ONLY the pure prompt above), then send it with your timetable PDF/photo to any free AI\n"
+                "2️⃣ Copy the single-line JSON output and tap the green button below to import (or save as `.json` and upload via `📄 Upload PDF`)!",
             ),
             color=0x5865F2,
         )
-        embed.set_footer(text="💡 支援 eClass / aSc / WebSAMS / 手機拍照截圖")
+        embed.set_footer(
+            text=tr(
+                lang,
+                "💡 支援香港小學／中學 eClass / aSc / WebSAMS / 手機拍照截圖",
+                "💡 Supports HK Primary & Secondary eClass / aSc / WebSAMS / Photos",
+            )
+        )
         await interaction.response.edit_message(
-            content=AI_CONVERSION_PROMPT,
+            content=get_ai_conversion_prompt(lang),
             embed=embed,
             view=AiTrackBView(self.db, self.cooldowns, self.user_id),
         )
@@ -2541,20 +2725,21 @@ class PersonalMenuView(_OwnerScopedSubMenu):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str) -> None:
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
+        lang = normalize_lang((user or {}).get("language"))
         has_timetable = bool(user and user.get("cycle_days"))
         has_electives = bool(has_timetable and ((user or {}).get("raw_class_template") or {}).get("elective_groups"))
 
         if has_electives:
-            electives_btn = discord.ui.Button(label="🎯 選修科", style=discord.ButtonStyle.primary, row=0)
+            electives_btn = discord.ui.Button(label=tr(lang, "🎯 選修科", "🎯 Electives"), style=discord.ButtonStyle.primary, row=0)
             electives_btn.callback = self._on_electives  # type: ignore[method-assign]
             self.add_item(electives_btn)
 
         if has_timetable:
-            dm_push_btn = discord.ui.Button(label="🔔 每晚私訊", style=discord.ButtonStyle.primary, row=0)
+            dm_push_btn = discord.ui.Button(label=tr(lang, "🔔 每晚私訊", "🔔 Nightly DM"), style=discord.ButtonStyle.primary, row=0)
             dm_push_btn.callback = self._on_dm_push  # type: ignore[method-assign]
             self.add_item(dm_push_btn)
 
-        back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+        back_btn = discord.ui.Button(label=tr(lang, "⬅️ 返回主頁", "⬅️ Back"), style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._on_back  # type: ignore[method-assign]
         self.add_item(back_btn)
 
@@ -2596,27 +2781,28 @@ class MoreMenuView(_OwnerScopedSubMenu):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str) -> None:
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
+        lang = normalize_lang((user or {}).get("language"))
         has_timetable = bool(user and user.get("cycle_days"))
 
-        redeem_btn = discord.ui.Button(label="🔗 輸分享碼", style=discord.ButtonStyle.success, row=0)
+        redeem_btn = discord.ui.Button(label=tr(lang, "🔗 輸分享碼", "🔗 Redeem"), style=discord.ButtonStyle.success, row=0)
         redeem_btn.callback = self._on_redeem  # type: ignore[method-assign]
         self.add_item(redeem_btn)
 
         if has_timetable:
-            create_share_btn = discord.ui.Button(label="📤 生分享碼", style=discord.ButtonStyle.success, row=0)
+            create_share_btn = discord.ui.Button(label=tr(lang, "📤 生分享碼", "📤 Share Code"), style=discord.ButtonStyle.success, row=0)
             create_share_btn.callback = self._on_create_share  # type: ignore[method-assign]
             self.add_item(create_share_btn)
 
-            export_btn = discord.ui.Button(label="💾 匯出備份", style=discord.ButtonStyle.secondary, row=1)
+            export_btn = discord.ui.Button(label=tr(lang, "💾 匯出備份", "💾 Export"), style=discord.ButtonStyle.secondary, row=1)
             export_btn.callback = self._on_export_backup  # type: ignore[method-assign]
             self.add_item(export_btn)
 
         if user is not None:
-            delete_btn = discord.ui.Button(label="🗑️ 刪除資料", style=discord.ButtonStyle.danger, row=1)
+            delete_btn = discord.ui.Button(label=tr(lang, "🗑️ 刪除資料", "🗑️ Delete"), style=discord.ButtonStyle.danger, row=1)
             delete_btn.callback = self._on_delete  # type: ignore[method-assign]
             self.add_item(delete_btn)
 
-        back_btn = discord.ui.Button(label="⬅️ 返回主頁", style=discord.ButtonStyle.secondary, row=1)
+        back_btn = discord.ui.Button(label=tr(lang, "⬅️ 返回主頁", "⬅️ Back"), style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._on_back  # type: ignore[method-assign]
         self.add_item(back_btn)
 
@@ -2706,12 +2892,14 @@ class SetupDashboardView(discord.ui.View):
         self.user_id = str(user_id)
         self.cooldowns = cooldowns or CooldownManager()
         user = db.get_user(self.user_id)
+        lang = normalize_lang((user or {}).get("language"))
+        self.lang = lang
         has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
         has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
         has_electives = bool(has_timetable and ((user or {}).get("raw_class_template") or {}).get("elective_groups"))
 
         self.open_calendar_hub = discord.ui.Button(
-            label="📅 管理校曆" if has_school else "📅 校曆設定",
+            label=tr(lang, "📅 管理校曆", "📅 Manage Cal") if has_school else tr(lang, "📅 校曆設定", "📅 Calendar"),
             style=discord.ButtonStyle.secondary if has_school else discord.ButtonStyle.primary,
             row=0,
         )
@@ -2719,7 +2907,7 @@ class SetupDashboardView(discord.ui.View):
         self.add_item(self.open_calendar_hub)
 
         self.open_timetable_hub = discord.ui.Button(
-            label="📄 更新課表" if has_timetable else "📄 課表匯入",
+            label=tr(lang, "📄 更新課表", "📄 Update TT") if has_timetable else tr(lang, "📄 課表匯入", "📄 Timetable"),
             style=discord.ButtonStyle.secondary if has_timetable else discord.ButtonStyle.primary,
             row=0,
         )
@@ -2729,14 +2917,14 @@ class SetupDashboardView(discord.ui.View):
         if has_timetable:
             if has_electives:
                 self.open_personal_hub = discord.ui.Button(
-                    label="⚙️ 個人提醒",
+                    label=tr(lang, "⚙️ 個人提醒", "⚙️ Personal"),
                     style=discord.ButtonStyle.secondary,
                     row=1,
                 )
                 self.open_personal_hub.callback = self._on_open_personal_hub  # type: ignore[method-assign]
             else:
                 self.open_personal_hub = discord.ui.Button(
-                    label="🔔 每晚私訊",
+                    label=tr(lang, "🔔 每晚私訊", "🔔 Nightly DM"),
                     style=discord.ButtonStyle.secondary,
                     row=1,
                 )
@@ -2745,7 +2933,7 @@ class SetupDashboardView(discord.ui.View):
 
         if user is None:
             redeem_btn = discord.ui.Button(
-                label="🔗 輸分享碼",
+                label=tr(lang, "🔗 輸分享碼", "🔗 Share Code"),
                 style=discord.ButtonStyle.success,
                 row=1,
             )
@@ -2753,12 +2941,20 @@ class SetupDashboardView(discord.ui.View):
             self.add_item(redeem_btn)
         else:
             more_btn = discord.ui.Button(
-                label="🔗 分享更多",
+                label=tr(lang, "🔗 分享更多", "🔗 More"),
                 style=discord.ButtonStyle.secondary,
                 row=1,
             )
             more_btn.callback = self._on_open_more_hub  # type: ignore[method-assign]
             self.add_item(more_btn)
+
+        lang_btn = discord.ui.Button(
+            label=tr(lang, "🌐 語言", "🌐 Language"),
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        lang_btn.callback = self._on_open_language  # type: ignore[method-assign]
+        self.add_item(lang_btn)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:
@@ -2837,14 +3033,35 @@ class SetupDashboardView(discord.ui.View):
 
     async def _on_open_more_hub(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)
+        lang = normalize_lang((user or {}).get("language"))
         has_timetable = bool(user and user.get("cycle_days"))
         content = (
-            "🔗 **同班分享與資料管理**：10 秒輸入／生成同班分享碼，或隨時清除你的個人資料："
+            tr(
+                lang,
+                "🔗 **同班分享與資料管理**：10 秒輸入／生成同班分享碼、匯出 JSON 備份，或隨時清除你的個人資料：",
+                "🔗 **Share & Data Management**: Redeem/create class share codes, export JSON backup, or delete your data:",
+            )
             if has_timetable
-            else "🔗 **同班分享與資料管理**：輸入同班 10 秒分享碼，或清除你已綁定的資料："
+            else tr(
+                lang,
+                "🔗 **同班分享與資料管理**：輸入同班 10 秒分享碼，或清除你已綁定的資料：",
+                "🔗 **Share & Data Management**: Redeem a class share code or delete your data:",
+            )
         )
         await interaction.response.edit_message(
             content=content,
             embed=None,
             view=MoreMenuView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def _on_open_language(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(
+                lang,
+                "🌐 **切換介面語言 / Switch Interface Language**：\n請選擇你偏好的顯示語言（繁體中文／简体中文／English）：",
+                "🌐 **Switch Interface Language / 切換介面語言**:\nChoose your preferred language (繁體中文 / 简体中文 / English):",
+            ),
+            embed=None,
+            view=LanguagePickerView(self.db, self.cooldowns, self.user_id),
         )
