@@ -1118,6 +1118,49 @@ class TestV21Features(unittest.TestCase):
             for stray in ("曆", "湊", "備", "將", "狀", "驟"):
                 self.assertNotIn(stray, sc_cal_prompt)
 
+            # 7. Pre-scanned live .ics schools directory search (bilingual) & 1-tap binding via CalendarLibraryView
+            self.db.upsert_school(
+                school_key="example-ics-school",
+                name="Example Government Secondary School",
+                short_name="EGSS",
+                calendar_mode="ics",
+                calendar_page_url="https://www.example.edu.hk/calendar",
+                cycle_ics_url="https://calendar.google.com/calendar/ical/example/public/basic.ics",
+                cycle_length=6,
+            )
+            self.db.update_school_cache(
+                "example-ics-school",
+                cycle_days={"2026-12-07": 1, "2026-12-08": 2},
+                event_ranges=[],
+                synced_at_ts=1796000000.0,
+                synced_at_local="2026-12-07 10:00 HKT",
+            )
+            self.db.upsert_school(
+                school_key="example-bilingual-school",
+                name="示例官立中學 (Example Bilingual School)",
+                short_name="示例官立中學",
+                calendar_mode="ics",
+                calendar_page_url="https://www.bilingual.edu.hk/calendar",
+                cycle_ics_url="https://calendar.google.com/calendar/ical/bilingual/public/basic.ics",
+                cycle_length=6,
+            )
+            self.assertEqual(self.db.count_ics_schools(), 2)
+            self.assertEqual(len(self.db.search_ics_schools("示例官立")), 1)
+            found_ics = self.db.search_ics_schools("Example Government")
+            self.assertEqual(len(found_ics), 1)
+            self.assertEqual(found_ics[0]["school_key"], "example-ics-school")
+
+            self.db.update_user_language(uid, "en")
+            lib_view = CalendarLibraryView(self.db, self.cooldowns, uid)
+            self.assertTrue(any(isinstance(c, discord.ui.Button) and "Search" in (c.label or "") for c in lib_view.children))
+            picker_ics = CalendarSnapshotPickerView(self.db, self.cooldowns, uid, [], ics_schools=found_ics)
+            _inspect_view_en(picker_ics, "CalendarSnapshotPickerView(ics)")
+            inter_pick = _Inter(uid)
+            inter_pick.data = {"values": ["ics:example-ics-school"]}
+            await picker_ics._on_select(inter_pick)
+            _assert_no_cjk(inter_pick.response.edits[-1].get("content"), "bind_ics_from_library")
+            self.assertEqual(self.db.get_user(uid)["school_key"], "example-ics-school")
+
         asyncio.run(_run())
 
 

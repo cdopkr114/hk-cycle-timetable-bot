@@ -392,6 +392,47 @@ class TimetableDB:
             ).fetchall()
             return [self._row_to_school(r) for r in rows if r is not None]  # type: ignore[misc]
 
+    def count_ics_schools(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) FROM schools
+                WHERE calendar_mode IN ('ics', 'hybrid')
+                  AND cycle_ics_url != ''
+                """
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def search_ics_schools(self, query: str = "", *, limit: int = 20) -> list[dict[str, Any]]:
+        q = (query or "").strip()
+        clauses = ["calendar_mode IN ('ics', 'hybrid')", "cycle_ics_url != ''"]
+        params: list[Any] = []
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(LOWER(name) LIKE LOWER(?) OR LOWER(short_name) LIKE LOWER(?) "
+                "OR LOWER(calendar_page_url) LIKE LOWER(?) OR LOWER(school_key) LIKE LOWER(?))"
+            )
+            params.extend([like, like, like, like])
+        sql = (
+            "SELECT * FROM schools WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY name COLLATE NOCASE ASC LIMIT ?"
+        )
+        params.append(max(1, min(limit, 50)))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_school(r) for r in rows if r is not None]  # type: ignore[misc]
+
+    def bind_existing_school(self, discord_user_id: str | int, school_key: str) -> dict[str, Any] | None:
+        uid = str(discord_user_id)
+        with self._lock:
+            school = self.get_school(school_key)
+            if school is None:
+                return None
+            self.upsert_user(uid, school_key=school["school_key"], clear_calibration=True)
+            return school
+
     # ---------- User operations ----------
 
     def get_user(self, discord_user_id: str | int) -> dict[str, Any] | None:

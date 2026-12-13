@@ -962,16 +962,18 @@ class CalendarSearchModal(discord.ui.Modal):
         lang = _user_lang(self.db, self.user_id)
         q = self.query_input.value.strip()
         yr = (self.year_input.value or "").strip()
-        snaps = self.db.search_calendar_snapshots(q, academic_year=yr, limit=25)
+        ics_matches = self.db.search_ics_schools(q, limit=15)
+        snaps = self.db.search_calendar_snapshots(q, academic_year=yr, limit=15)
         if not snaps and yr:
-            snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=25)
-        if not snaps:
+            snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=15)
+        total_found = len(ics_matches) + len(snaps)
+        if total_found == 0:
             await interaction.response.edit_message(
                 content=tr(
                     lang,
-                    f"🔍 資料庫暫未收錄符合「`{q}`」的校曆快照。\n"
+                    f"🔍 資料庫暫未收錄符合「`{q}`」的學校校曆。\n"
                     "👇 可直接點下方 **「📥 貼校曆 JSON」** 或 **「📋 校曆 Prompt」**，成為本校第一位建檔同學！",
-                    f"🔍 No calendar snapshots found matching `{q}`.\n"
+                    f"🔍 No saved school calendars found matching `{q}`.\n"
                     "👇 Tap **`📥 Paste Cal JSON`** or **`📋 Cal Prompt`** below to be the first to contribute your school!",
                 ),
                 embed=None,
@@ -981,11 +983,17 @@ class CalendarSearchModal(discord.ui.Modal):
         await interaction.response.edit_message(
             content=tr(
                 lang,
-                f"🏫 找到 `{len(snaps)}` 份相關校曆快照，請從下方下拉選單點選一秒套用：",
-                f"🏫 Found `{len(snaps)}` matching calendar snapshot(s) — pick one below to apply instantly:",
+                f"🏫 找到 `{total_found}` 份相關學校校曆（官網 `.ics` `{len(ics_matches)}` 間 · 校曆快照 `{len(snaps)}` 份），請從下方下拉選單點選一秒綁定：",
+                f"🏫 Found `{total_found}` matching calendar(s) (`{len(ics_matches)}` live `.ics` · `{len(snaps)}` snapshot(s)) — pick one below to bind instantly:",
             ),
             embed=None,
-            view=CalendarSnapshotPickerView(self.db, self.cooldowns, self.user_id, snaps),
+            view=CalendarSnapshotPickerView(
+                self.db,
+                self.cooldowns,
+                self.user_id,
+                snaps,
+                ics_schools=ics_matches,
+            ),
         )
 
 
@@ -2405,6 +2413,8 @@ class CalendarSnapshotPickerView(discord.ui.View):
         cooldowns: CooldownManager,
         user_id: str,
         snapshots: list[dict[str, Any]],
+        *,
+        ics_schools: list[dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.db = db
@@ -2414,20 +2424,37 @@ class CalendarSnapshotPickerView(discord.ui.View):
         self.lang = lang
         self.back_lib_btn.label = tr(lang, "⬅️ 返回校曆庫", "⬅️ Cal Library")
         self.home_btn.label = tr(lang, "🏠 返回設定主頁", "🏠 Home")
-        options = [
-            discord.SelectOption(
-                label=f"{s['school_name']} ({s['academic_year']})"[:100],
-                value=s["snapshot_id"],
-                description=tr(
-                    lang,
-                    f"編號 {s['snapshot_id']} · 已被 {s['adopt_count']} 位同校同學採用",
-                    f"ID {s['snapshot_id']} · Adopted by {s['adopt_count']} student(s)",
-                )[:100],
+        options: list[discord.SelectOption] = []
+        for sch in (ics_schools or [])[:15]:
+            s_name = sch.get("name") or sch.get("short_name") or sch["school_key"]
+            c_len = int(sch.get("cycle_length") or 6)
+            days_cnt = len(sch.get("cache_cycle_days") or {})
+            options.append(
+                discord.SelectOption(
+                    label=f"🌐 {s_name}"[:100],
+                    value=f"ics:{sch['school_key']}",
+                    description=tr(
+                        lang,
+                        f"官網即時 .ics · Day 1–{c_len}（已快取 {days_cnt} 天循環日）",
+                        f"Live .ics · Day 1–{c_len} ({days_cnt} cached cycle days)",
+                    )[:100],
+                )
             )
-            for s in snapshots[:25]
-        ]
+        remaining = max(0, 25 - len(options))
+        for s in snapshots[:remaining]:
+            options.append(
+                discord.SelectOption(
+                    label=f"🏫 {s['school_name']} ({s['academic_year']})"[:100],
+                    value=s["snapshot_id"],
+                    description=tr(
+                        lang,
+                        f"編號 {s['snapshot_id']} · 已被 {s['adopt_count']} 位同校同學採用",
+                        f"ID {s['snapshot_id']} · Adopted by {s['adopt_count']} student(s)",
+                    )[:100],
+                )
+            )
         sel = discord.ui.Select(
-            placeholder=tr(lang, "選擇貴校已建檔的校曆快照...", "Choose a saved school calendar snapshot..."),
+            placeholder=tr(lang, "選擇貴校已收錄的校曆一秒綁定...", "Choose a school calendar to bind instantly..."),
             options=options,
             row=0,
         )
@@ -2439,8 +2466,29 @@ class CalendarSnapshotPickerView(discord.ui.View):
         if str(interaction.user.id) != self.user_id:
             await interaction.response.send_message(tr(lang, "只有本人可以操作哦。", "Only the owner can use this."), ephemeral=True)
             return
-        sid = interaction.data["values"][0]  # type: ignore[index]
-        adopted = self.db.adopt_calendar_snapshot(self.user_id, sid)
+        picked = str(interaction.data["values"][0])  # type: ignore[index]
+        if picked.startswith("ics:"):
+            s_key = picked[4:]
+            bound = self.db.bind_existing_school(self.user_id, s_key)
+            if bound is None:
+                await interaction.response.send_message(
+                    tr(lang, "⚠️ 找不到該學校校曆。", "⚠️ School calendar not found."),
+                    ephemeral=True,
+                )
+                return
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            days_cnt = len(bound.get("cache_cycle_days") or {})
+            await interaction.response.edit_message(
+                content=tr(
+                    lang,
+                    f"✅ **已一鍵綁定官網即時校曆！**（**{bound['name']}** · Day 1–{bound['cycle_length']} · 已快取 `{days_cnt}` 天循環日）",
+                    f"✅ **Bound live `.ics` school calendar!** (**{bound['name']}** · Day 1–{bound['cycle_length']} · `{days_cnt}` cached cycle days)",
+                ),
+                embed=embed,
+                view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+            )
+            return
+        adopted = self.db.adopt_calendar_snapshot(self.user_id, picked)
         if adopted is None:
             await interaction.response.send_message(
                 tr(lang, "⚠️ 找不到該校曆快照。", "⚠️ Calendar snapshot not found."),
@@ -2635,8 +2683,9 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
         lang = _user_lang(db, self.user_id)
         self.lang = lang
         snap_count = db.count_calendar_snapshots()
+        ics_count = db.count_ics_schools()
 
-        if snap_count > 0:
+        if snap_count + ics_count > 0:
             search_btn = discord.ui.Button(label=tr(lang, "🔎 搜尋校曆庫", "🔎 Search"), style=discord.ButtonStyle.primary, row=0)
             search_btn.callback = self._on_search  # type: ignore[method-assign]
             self.add_item(search_btn)
@@ -3103,17 +3152,18 @@ class CalendarMenuView(_OwnerScopedSubMenu):
     async def _on_cal_library(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         snap_count = self.db.count_calendar_snapshots()
-        if snap_count == 0:
+        ics_count = self.db.count_ics_schools()
+        if snap_count + ics_count == 0:
             lib_content = tr(
                 lang,
-                "🏫 **校級校曆快照庫**：目前尚未收錄校曆，請點「📋 校曆 Prompt」用免費 AI 轉 JSON，成為本校第一位建檔同學！",
-                "🏫 **School Calendar Library**: No snapshots yet — tap **`📋 Cal Prompt`** to convert your school calendar with any free AI!",
+                "🏫 **校級校曆庫**：目前尚未收錄校曆，請點「📋 校曆 Prompt」用免費 AI 轉 JSON，成為本校第一位建檔同學！",
+                "🏫 **School Calendar Library**: No calendars saved yet — tap **`📋 Cal Prompt`** to convert your school calendar with any free AI!",
             )
         else:
             lib_content = tr(
                 lang,
-                f"🏫 **校級校曆快照庫**（已收錄 `{snap_count}` 份校曆，一人建檔、全校秒共用，絕不覆寫防投毒）：",
-                f"🏫 **School Calendar Library** (`{snap_count}` snapshot(s) — built once, shared safely by the whole school):",
+                f"🏫 **校級校曆庫**（已收錄 `{ics_count}` 間官網 `.ics` 學校 · `{snap_count}` 份校曆快照，點「🔎 搜尋校曆庫」輸入校名或網址即可 1 秒綁定）：",
+                f"🏫 **School Calendar Library** (`{ics_count}` live `.ics` schools · `{snap_count}` snapshot(s) — tap **`🔎 Search`** to find and bind your school in 1 second):",
             )
         await interaction.response.edit_message(
             content=lib_content,
