@@ -14,6 +14,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from db import infer_academic_year
+from i18n import normalize_lang, to_zh_hans
 from schedule_engine import (
     WEEKDAY_ZH,
     _classify_event_tags,
@@ -79,13 +80,14 @@ WEEKDAY_TOKEN_MAP: dict[str, int] = {
     "天": 6,
 }
 
-CALENDAR_AI_CONVERSION_PROMPT = """請幫我把這份香港中學校曆（PDF / 圖片 / 網頁截圖）轉換成嚴格的純 JSON 格式，只輸出單行緊湊 JSON（不要任何解釋文字、註解、縮進空格或換行，以避開字數上限）。
+CALENDAR_AI_CONVERSION_PROMPT = """請幫我把這份香港中小學校曆（PDF / 圖片 / 網頁截圖）轉換成嚴格的純 JSON 格式，只輸出單行緊湊 JSON（不要任何解釋文字、註解、縮進空格或換行，以避開字數上限）。
 
 重要規則（防看錯欄位）：
 1. 請填寫學校英文或中文名稱 `school_name`，以及學年 `academic_year`（例如 "2026-27"）。
 2. `calendar_mode` 請視乎貴校制度選填：
    - 循環周（Day 1–6 / Day 1–7 / 1-I~VI）：填 "cycle" 並寫清楚 `cycle_length`（例如 6 或 7）
    - 固定單雙周（Week A / Week B，假期不順延）：填 "odd_even"，並填 `"cycle_length": 10`
+   - 固定星期一至五（香港小學／固定週，假期不順延）：填 "weekly"，並填 `"cycle_length": 5`
 3. 如校曆明確標示了循環日或某基準日，請填入 `cycle_days`（例如 `{"2026-09-02":{"day":1,"weekday":"Wed"}}`）或填 `anchor_date` + `anchor_day`（單雙周則填 `"anchor_week":"A"` 或 `"B"`）。
 4. 請務必從不同月份挑出 3 至 6 個日期填入 `weekday_checks`，同時寫下你在月曆格上看到的真實星期幾（Mon/Tue/Wed/Thu/Fri/Sat/Sun），供系統進行防串列交叉校驗！
 
@@ -93,6 +95,31 @@ CALENDAR_AI_CONVERSION_PROMPT = """請幫我把這份香港中學校曆（PDF / 
 ```json
 {"school_name":"Example Secondary School","academic_year":"2026-27","calendar_mode":"cycle","cycle_length":6,"anchor_date":"2026-09-02","anchor_day":1,"weekday_checks":[{"date":"2026-09-02","weekday":"Wed"},{"date":"2026-10-15","weekday":"Thu"},{"date":"2027-01-04","weekday":"Mon"}],"holidays":[{"start":"2026-12-21","end":"2027-01-01","label":"Christmas & New Year Holiday","weekday":"Mon"}],"exams":[{"start":"2027-01-05","end":"2027-01-15","label":"First Term Examination"}],"compressed":[{"start":"2026-11-12","end":"2026-11-12","label":"Compressed Timetable"}],"special_events":[{"start":"2026-10-22","end":"2026-10-23","label":"Sports Day"}]}
 ```"""
+
+CALENDAR_AI_CONVERSION_PROMPT_EN = """Please convert this Hong Kong primary/secondary school calendar (PDF / image / screenshot) into strict minified single-line JSON (output ONLY compact JSON with no explanations, comments, indentation, or extra line breaks).
+
+Important rules:
+1. Fill in `school_name` and `academic_year` (e.g. "2026-27").
+2. Choose `calendar_mode` according to the school's schedule system:
+   - Cycle days (Day 1–6 / Day 1–7 / I–VI): `"cycle"` with `cycle_length` (e.g. 6 or 7)
+   - Fixed Odd/Even weeks (Week A / Week B, holidays do not shift): `"odd_even"` with `"cycle_length": 10`
+   - Fixed Mon–Fri (Primary schools / weekly): `"weekly"` with `"cycle_length": 5`
+3. Fill in `cycle_days` (e.g. `{"2026-09-02":{"day":1,"weekday":"Wed"}}`) OR `anchor_date` + `anchor_day` (`"anchor_week":"A"` or `"B"` for odd/even).
+4. Pick 3 to 6 dates across different months for `weekday_checks` using the actual weekday visible on the calendar grid (Mon/Tue/Wed/Thu/Fri/Sat/Sun) for anti-column-shift verification.
+
+Strictly follow this minified JSON structure:
+```json
+{"school_name":"Example Secondary School","academic_year":"2026-27","calendar_mode":"cycle","cycle_length":6,"anchor_date":"2026-09-02","anchor_day":1,"weekday_checks":[{"date":"2026-09-02","weekday":"Wed"},{"date":"2026-10-15","weekday":"Thu"},{"date":"2027-01-04","weekday":"Mon"}],"holidays":[{"start":"2026-12-21","end":"2027-01-01","label":"Christmas & New Year Holiday","weekday":"Mon"}],"exams":[{"start":"2027-01-05","end":"2027-01-15","label":"First Term Examination"}],"compressed":[{"start":"2026-11-12","end":"2026-11-12","label":"Compressed Timetable"}],"special_events":[{"start":"2026-10-22","end":"2026-10-23","label":"Sports Day"}]}
+```"""
+
+
+def get_calendar_ai_conversion_prompt(lang: str = "zh-Hant") -> str:
+    norm = normalize_lang(lang)
+    if norm == "en":
+        return CALENDAR_AI_CONVERSION_PROMPT_EN
+    if norm == "zh-Hans":
+        return to_zh_hans(CALENDAR_AI_CONVERSION_PROMPT)
+    return CALENDAR_AI_CONVERSION_PROMPT
 
 
 def parse_weekday_token(raw: str) -> int | None:

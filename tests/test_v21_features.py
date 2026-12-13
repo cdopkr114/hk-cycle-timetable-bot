@@ -825,6 +825,301 @@ class TestV21Features(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_trilingual_zero_leak_across_all_views_modals_and_hubs(self) -> None:
+        import re
+        from bot import PersistentTimetableView, QuickLookupModal
+        from calendar_parser import get_calendar_ai_conversion_prompt
+        from ui_setup import (
+            AddLessonModal,
+            AiTrackBView,
+            CalendarLibraryView,
+            CalendarSearchModal,
+            CalendarSnapshotPickerView,
+            CalibrationModal,
+            CalibrationView,
+            ConfirmDeleteView,
+            CustomBellModal,
+            DmPushSettingsView,
+            EditDayTipModal,
+            EditLessonDetailModal,
+            EditOfflineEventsModal,
+            EditTimetableView,
+            ElectivePickerView,
+            OddEvenCalendarModal,
+            OfflineCalendarModal,
+            PasteAiJsonModal,
+            PasteCalendarJsonModal,
+            PersonalMenuView,
+            ShareCodeRedeemModal,
+            SnapshotPreviewConfirmView,
+            UploadTimetablePdfModal,
+            WebsiteIcsModal,
+            build_snapshot_preview_text,
+        )
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+        def _assert_no_cjk(text: str | None, ctx: str) -> None:
+            s = str(text or "")
+            self.assertIsNone(cjk_re.search(s), f"CJK leak in English mode ({ctx}): {s!r}")
+
+        def _inspect_view_en(view: discord.ui.View, name: str) -> None:
+            for item in view.children:
+                if isinstance(item, discord.ui.Button):
+                    _assert_no_cjk(item.label, f"{name}.Button")
+                elif isinstance(item, discord.ui.Select):
+                    _assert_no_cjk(item.placeholder, f"{name}.Select.placeholder")
+                    for opt in item.options:
+                        _assert_no_cjk(opt.label, f"{name}.SelectOption.label")
+                        _assert_no_cjk(opt.description, f"{name}.SelectOption.desc")
+
+        def _inspect_modal_en(modal: discord.ui.Modal, name: str) -> None:
+            _assert_no_cjk(modal.title, f"{name}.title")
+            self.assertLessEqual(len(modal.title), 45, f"{name}.title exceeds 45 chars")
+            for item in modal.children:
+                if isinstance(item, discord.ui.Label):
+                    _assert_no_cjk(item.text, f"{name}.Label.text")
+                    self.assertLessEqual(len(item.text), 45, f"{name}.Label.text exceeds 45 chars")
+                    _assert_no_cjk(item.description, f"{name}.Label.desc")
+                    comp = item.component
+                    if isinstance(comp, discord.ui.TextInput):
+                        _assert_no_cjk(comp.placeholder, f"{name}.TextInput.placeholder")
+                        _assert_no_cjk(comp.default, f"{name}.TextInput.default")
+                elif isinstance(item, discord.ui.TextInput):
+                    _assert_no_cjk(item.label, f"{name}.TextInput.label")
+                    _assert_no_cjk(item.placeholder, f"{name}.TextInput.placeholder")
+
+        def _inspect_embed_en(embed: discord.Embed | None, name: str) -> None:
+            if embed is None:
+                return
+            _assert_no_cjk(embed.title, f"{name}.title")
+            _assert_no_cjk(embed.description, f"{name}.description")
+            if embed.author and embed.author.name:
+                _assert_no_cjk(embed.author.name, f"{name}.author")
+            if embed.footer and embed.footer.text:
+                _assert_no_cjk(embed.footer.text, f"{name}.footer")
+            for f in embed.fields:
+                _assert_no_cjk(f.name, f"{name}.field.name")
+                _assert_no_cjk(f.value, f"{name}.field.value")
+
+        class _CaptureResp:
+            def __init__(self) -> None:
+                self.edits: list[dict] = []
+                self.sent: list[dict] = []
+
+            async def edit_message(self, **kwargs) -> None:
+                self.edits.append(kwargs)
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.sent.append({"content": content, **kwargs})
+
+        class _Inter:
+            def __init__(self, uid: str) -> None:
+                self.user = type("U", (), {"id": uid})()
+                self.guild = None
+                self.response = _CaptureResp()
+
+        async def _run() -> None:
+            uid = "u_en_audit"
+            tpl = {
+                "class_name": "4A",
+                "homeroom": "R301",
+                "elective_groups": {
+                    "X1": [
+                        {"subject": "CHEM", "teacher": "T05", "room": "C.LAB"},
+                        {"subject": "PHY", "teacher": "T08", "room": "P.LAB"},
+                    ]
+                },
+                "grid": {
+                    "1": [
+                        {"period": 1, "time": "08:30-09:15", "subject": "ENG", "room": "R301"},
+                        {"period": 2, "time": "09:15-10:00", "subject": "PE", "room": "GYM"},
+                    ]
+                },
+            }
+            self.db.upsert_school(
+                school_key="weekly-audit-en",
+                name="Example Primary School",
+                short_name="EPS",
+                calendar_mode="weekly",
+                cycle_length=5,
+                offline_config={"calendar_mode": "weekly", "cycle_length": 5, "use_hk_holidays": True},
+            )
+            self.db.upsert_user(
+                uid,
+                school_key="weekly-audit-en",
+                class_name="4A",
+                homeroom="R301",
+                electives_summary="CHEM",
+                cycle_days=tpl["grid"],
+                raw_class_template=tpl,
+                language="en",
+            )
+            self.db.update_user_dm_push(uid, enabled=True, push_time="21:00")
+
+            # 1. Sub-hub banners & views in English mode (the exact bug reported by user!)
+            dash = SetupDashboardView(self.db, uid, self.cooldowns)
+            _inspect_view_en(dash, "SetupDashboardView")
+            for cb_name in (
+                "_on_open_calendar_hub",
+                "_on_open_timetable_hub",
+                "_on_open_personal_hub",
+                "_on_open_dm_direct",
+                "_on_open_more_hub",
+            ):
+                inter = _Inter(uid)
+                await getattr(dash, cb_name)(inter)
+                self.assertTrue(inter.response.edits, cb_name)
+                last = inter.response.edits[-1]
+                _assert_no_cjk(last.get("content"), f"SetupDashboardView.{cb_name}.content")
+                if last.get("view") is not None:
+                    _inspect_view_en(last["view"], f"SetupDashboardView.{cb_name}.view")
+
+            # Unbound calendar hub banner
+            self.db.upsert_user("u_en_new", language="en")
+            dash_new = SetupDashboardView(self.db, "u_en_new", self.cooldowns)
+            inter_new_cal = _Inter("u_en_new")
+            await dash_new._on_open_calendar_hub(inter_new_cal)
+            _assert_no_cjk(inter_new_cal.response.edits[-1].get("content"), "unbound_calendar_hub")
+            inter_new_tt = _Inter("u_en_new")
+            await dash_new._on_open_timetable_hub(inter_new_tt)
+            _assert_no_cjk(inter_new_tt.response.edits[-1].get("content"), "unbound_timetable_hub")
+
+            # 2. CalendarMenuView, CalendarLibraryView, TimetableMenuView, EditTimetableView, MoreMenuView callbacks
+            cal_menu = CalendarMenuView(self.db, self.cooldowns, uid)
+            for cb_name in ("_on_cal_library", "_on_calibrate", "_on_switch_calendar"):
+                inter = _Inter(uid)
+                await getattr(cal_menu, cb_name)(inter)
+                last = inter.response.edits[-1]
+                _assert_no_cjk(last.get("content"), f"CalendarMenuView.{cb_name}")
+                if last.get("view"):
+                    _inspect_view_en(last["view"], f"CalendarMenuView.{cb_name}.view")
+
+            cal_lib = CalendarLibraryView(self.db, self.cooldowns, uid)
+            _inspect_view_en(cal_lib, "CalendarLibraryView")
+            inter_cp = _Inter(uid)
+            await cal_lib._on_prompt(inter_cp)
+            _assert_no_cjk(inter_cp.response.edits[-1].get("content"), "cal_prompt_content")
+            _inspect_embed_en(inter_cp.response.edits[-1].get("embed"), "cal_prompt_embed")
+            _assert_no_cjk(get_calendar_ai_conversion_prompt("en"), "get_calendar_ai_conversion_prompt(en)")
+
+            tt_menu = TimetableMenuView(self.db, self.cooldowns, uid)
+            inter_ai = _Inter(uid)
+            await tt_menu._on_ai_json(inter_ai)
+            _assert_no_cjk(inter_ai.response.edits[-1].get("content"), "tt_ai_prompt")
+            _inspect_embed_en(inter_ai.response.edits[-1].get("embed"), "tt_ai_embed")
+            _inspect_view_en(inter_ai.response.edits[-1].get("view"), "AiTrackBView")
+
+            inter_ed = _Inter(uid)
+            await tt_menu._on_edit_single_lesson(inter_ed)
+            _inspect_embed_en(inter_ed.response.edits[-1].get("embed"), "EditTimetableView.embed")
+            ed_view = inter_ed.response.edits[-1].get("view")
+            _inspect_view_en(ed_view, "EditTimetableView")
+            inter_back_tt = _Inter(uid)
+            await ed_view._on_back_timetable(inter_back_tt)
+            _assert_no_cjk(inter_back_tt.response.edits[-1].get("content"), "EditTimetableView._on_back_timetable")
+
+            # 3. Remaining secondary views & preview text
+            for v_name, v_obj in (
+                ("DmPushSettingsView", DmPushSettingsView(self.db, self.cooldowns, uid)),
+                ("PersonalMenuView", PersonalMenuView(self.db, self.cooldowns, uid)),
+                ("MoreMenuView", MoreMenuView(self.db, self.cooldowns, uid)),
+                ("ConfirmDeleteView", ConfirmDeleteView(self.db, self.cooldowns, uid)),
+                ("CalibrationView", CalibrationView(self.db, uid, self.cooldowns, from_setup=True)),
+                ("AiTrackBView", AiTrackBView(self.db, self.cooldowns, uid)),
+                ("ElectivePickerView", ElectivePickerView(self.db, uid, tpl, self.cooldowns)),
+                (
+                    "CalendarSnapshotPickerView",
+                    CalendarSnapshotPickerView(
+                        self.db,
+                        self.cooldowns,
+                        uid,
+                        [{"snapshot_id": "CAL-TEST01", "school_name": "Example School", "academic_year": "2026-27", "adopt_count": 3}],
+                    ),
+                ),
+                (
+                    "SnapshotPreviewConfirmView",
+                    SnapshotPreviewConfirmView(
+                        self.db,
+                        self.cooldowns,
+                        uid,
+                        {"school_name": "Example", "academic_year": "2026-27", "calendar_mode": "weekly", "cycle_length": 5, "calendar_payload": {}},
+                    ),
+                ),
+                (
+                    "PersistentTimetableView",
+                    PersistentTimetableView(db=self.db, cooldowns=self.cooldowns, owner_id=uid, lang="en"),
+                ),
+            ):
+                _inspect_view_en(v_obj, v_name)
+
+            snap_prev = build_snapshot_preview_text(
+                {
+                    "school_name": "Example Primary School",
+                    "academic_year": "2026-27",
+                    "calendar_mode": "weekly",
+                    "cycle_length": 5,
+                    "source_url": "",
+                    "summary": {"cycle_days": 5, "holidays": 1, "exams": 0, "compressed": 0, "events": 0},
+                },
+                checked_weekdays=3,
+                lang="en",
+            )
+            _assert_no_cjk(snap_prev, "build_snapshot_preview_text(en)")
+
+            # 4. ALL 16 Modals in English mode
+            for m_name, m_obj in (
+                ("WebsiteIcsModal", WebsiteIcsModal(self.db, self.cooldowns, uid)),
+                ("OfflineCalendarModal", OfflineCalendarModal(self.db, self.cooldowns, uid)),
+                ("OddEvenCalendarModal", OddEvenCalendarModal(self.db, self.cooldowns, uid)),
+                ("WeeklyCalendarModal", WeeklyCalendarModal(self.db, self.cooldowns, uid)),
+                ("CalendarSearchModal", CalendarSearchModal(self.db, self.cooldowns, uid)),
+                ("PasteCalendarJsonModal", PasteCalendarJsonModal(self.db, self.cooldowns, uid)),
+                ("ShareCodeRedeemModal", ShareCodeRedeemModal(self.db, self.cooldowns, uid)),
+                ("PasteAiJsonModal", PasteAiJsonModal(self.db, self.cooldowns, uid)),
+                ("UploadTimetablePdfModal", UploadTimetablePdfModal(self.db, self.cooldowns, uid)),
+                ("CalibrationModal", CalibrationModal(self.db, uid, cooldowns=self.cooldowns, from_setup=True)),
+                ("EditOfflineEventsModal", EditOfflineEventsModal(self.db, self.cooldowns, uid)),
+                ("EditLessonDetailModal", EditLessonDetailModal(self.db, self.cooldowns, uid, day_num=1, period_num=1)),
+                ("AddLessonModal", AddLessonModal(self.db, self.cooldowns, uid, day_num=1)),
+                ("EditDayTipModal", EditDayTipModal(self.db, self.cooldowns, uid, day_num=1)),
+                ("CustomBellModal", CustomBellModal(self.db, self.cooldowns, uid)),
+                ("QuickLookupModal", QuickLookupModal(self.db, self.cooldowns, uid)),
+            ):
+                _inspect_modal_en(m_obj, m_name)
+
+            # 5. Timetable Embeds in English mode (single + week + cycle + unconfigured)
+            hkt = timezone(timedelta(hours=8))
+            for q_mode, q_custom in (("next_school", ""), ("week", ""), ("next_school", "Mon")):
+                payload, rcfg = build_user_schedule_payload(
+                    self.db,
+                    uid,
+                    mode=q_mode,
+                    custom=q_custom,
+                    now_dt=datetime(2026, 12, 7, 10, 0, tzinfo=hkt),
+                )
+                _inspect_embed_en(build_timetable_embed(payload, rcfg), f"timetable_embed({q_mode},{q_custom})")
+
+            unconf_emb = build_timetable_embed({"kind": "unconfigured", "language": "en"}, None)
+            _inspect_embed_en(unconf_emb, "unconfigured_embed(en)")
+
+            # 6. Simplified Chinese (zh-Hans) cleanliness check (zero stray Traditional chars!)
+            self.db.update_user_language(uid, "zh-Hans")
+            dash_sc = SetupDashboardView(self.db, uid, self.cooldowns)
+            inter_sc_tt = _Inter(uid)
+            await dash_sc._on_open_timetable_hub(inter_sc_tt)
+            sc_tt_txt = inter_sc_tt.response.edits[-1].get("content") or ""
+            self.assertIn("课表导入", sc_tt_txt)
+            self.assertIn("编辑钟点", sc_tt_txt)
+            for stray in ("課", "曆", "設", "訊", "檔", "匯", "庫", "備", "將", "狀", "驟", "薦", "銷", "湊"):
+                self.assertNotIn(stray, sc_tt_txt)
+            sc_cal_prompt = get_calendar_ai_conversion_prompt("zh-Hans")
+            self.assertIn("单行紧凑", sc_cal_prompt)
+            for stray in ("曆", "湊", "備", "將", "狀", "驟"):
+                self.assertNotIn(stray, sc_cal_prompt)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

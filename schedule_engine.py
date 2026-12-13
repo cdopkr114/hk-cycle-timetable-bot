@@ -888,25 +888,31 @@ def format_cycle_slot_label(
     return f"Day {d_int}"
 
 
-def sync_school_calendar(db: TimetableDB, school_key: str, *, force: bool = False) -> dict[str, Any]:
+def sync_school_calendar(
+    db: TimetableDB,
+    school_key: str,
+    *,
+    force: bool = False,
+    lang: str = "zh-Hant",
+) -> dict[str, Any]:
     """Sync a school's public .ics feeds into SQLite cache (respecting TTL, graceful fallback)."""
     school = db.get_school(school_key)
     if school is None:
         return {
             "synced_at_ts": 0,
-            "synced_at_local": "尚未設定學校",
+            "synced_at_local": tr(lang, "尚未設定學校", "School Not Set"),
             "cycle_days_count": 0,
             "event_ranges_count": 0,
             "cycle_days": {},
             "event_ranges": [],
             "live_ok": False,
-            "last_error": "找不到學校資料",
+            "last_error": tr(lang, "找不到學校資料", "School record not found"),
         }
 
     if school["calendar_mode"] == "offline":
         return {
             "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": "離線循環推算引擎（免官網）",
+            "synced_at_local": tr(lang, "離線循環推算引擎（免官網）", "Offline Cycle Engine"),
             "cycle_days_count": 0,
             "event_ranges_count": 0,
             "cycle_days": {},
@@ -918,7 +924,19 @@ def sync_school_calendar(db: TimetableDB, school_key: str, *, force: bool = Fals
     if school["calendar_mode"] == "odd_even":
         return {
             "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": "固定單雙周推算引擎（Week A / B）",
+            "synced_at_local": tr(lang, "固定單雙周推算引擎（Week A / B）", "Fixed Odd/Even Engine (Week A / B)"),
+            "cycle_days_count": 0,
+            "event_ranges_count": 0,
+            "cycle_days": {},
+            "event_ranges": [],
+            "live_ok": True,
+            "last_error": "",
+        }
+
+    if school["calendar_mode"] == "weekly":
+        return {
+            "synced_at_ts": school["synced_at_ts"],
+            "synced_at_local": tr(lang, "固定星期一至五（小學／固定週）", "Fixed Weekly Engine (Mon–Fri)"),
             "cycle_days_count": 0,
             "event_ranges_count": 0,
             "cycle_days": {},
@@ -933,7 +951,7 @@ def sync_school_calendar(db: TimetableDB, school_key: str, *, force: bool = Fals
     if school["calendar_mode"] == "snapshot":
         return {
             "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": school.get("synced_at_local") or "校曆版本快照",
+            "synced_at_local": school.get("synced_at_local") or tr(lang, "校曆版本快照", "Calendar Snapshot"),
             "cycle_days_count": len(cached_days),
             "event_ranges_count": len(cached_events),
             "cycle_days": cached_days,
@@ -953,7 +971,7 @@ def sync_school_calendar(db: TimetableDB, school_key: str, *, force: bool = Fals
     ):
         return {
             "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": school.get("synced_at_local") or "快取中",
+            "synced_at_local": school.get("synced_at_local") or tr(lang, "快取中", "Cached"),
             "cycle_days_count": len(cached_days),
             "event_ranges_count": len(cached_events),
             "cycle_days": cached_days,
@@ -2081,13 +2099,14 @@ def build_schedule_payload(
 
 def build_runtime_user_config(user: dict[str, Any], school: dict[str, Any] | None) -> dict[str, Any]:
     """Combine SQLite user and school records into a unified schedule config dictionary."""
+    lang = normalize_lang(user.get("language"))
     bell = user.get("bell_schedule") or get_default_bell_schedule("hk_7p")
     subjects = merge_subject_metadata(user.get("subjects"))
     return {
         "school": {
             "school_key": (school or {}).get("school_key", ""),
-            "name": (school or {}).get("name") or "未設定學校",
-            "short_name": (school or {}).get("short_name") or (school or {}).get("name") or "學校",
+            "name": (school or {}).get("name") or tr(lang, "未設定學校", "School Not Set"),
+            "short_name": (school or {}).get("short_name") or (school or {}).get("name") or tr(lang, "學校", "School"),
             "calendar_mode": (school or {}).get("calendar_mode", "offline"),
             "cycle_length": (school or {}).get("cycle_length", 6),
         },
@@ -2102,7 +2121,7 @@ def build_runtime_user_config(user: dict[str, Any], school: dict[str, Any] | Non
         "day_tips": user.get("day_tips") or {},
         "offline_config": (school or {}).get("offline_config") or {},
         "calibration": user.get("calibration"),
-        "language": normalize_lang(user.get("language")),
+        "language": lang,
     }
 
 
@@ -2124,6 +2143,7 @@ def build_user_schedule_payload(
 
     school = db.get_school(user["school_key"]) if user.get("school_key") else None
     runtime_cfg = build_runtime_user_config(user, school)
+    lang = runtime_cfg["language"]
     mode_key = (mode or "next_school").strip().lower()
     custom_q = (custom or "").strip()
 
@@ -2131,7 +2151,7 @@ def build_user_schedule_payload(
     if school is None:
         cal = {
             "synced_at_ts": 0,
-            "synced_at_local": "尚未設定校曆",
+            "synced_at_local": tr(lang, "尚未設定校曆", "Calendar Not Set"),
             "cycle_days_count": 0,
             "event_ranges_count": 0,
             "cycle_days": {},
@@ -2139,17 +2159,17 @@ def build_user_schedule_payload(
             "live_ok": False,
         }
     elif mode_key == "refresh" and not custom_q:
-        cal = sync_school_calendar(db, school["school_key"], force=True)
+        cal = sync_school_calendar(db, school["school_key"], force=True, lang=lang)
         sync_banner = {
             "live_ok": bool(cal.get("live_ok")),
-            "synced_at_local": cal.get("synced_at_local", "未知"),
+            "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
             "cycle_days_count": cal.get("cycle_days_count", 0),
             "event_ranges_count": cal.get("event_ranges_count", 0),
             "last_error": cal.get("last_error", ""),
             "calendar_mode": school.get("calendar_mode", "ics"),
         }
     else:
-        cal = sync_school_calendar(db, school["school_key"], force=False)
+        cal = sync_school_calendar(db, school["school_key"], force=False, lang=lang)
 
     payload = _build_payload_with_cal(
         runtime_cfg,

@@ -91,6 +91,11 @@ def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str |
     return False
 
 
+def _user_lang(db: TimetableDB, user_id: str | int) -> str:
+    user = db.get_user(str(user_id))
+    return normalize_lang((user or {}).get("language"))
+
+
 def _get_timetable_menu_options(lang: str = "zh-Hant") -> list[tuple[str, str, str, str]]:
     return [
         ("next_school", tr(lang, "下一個上課天（預設）", "Next School Day (Default)"), "🎒", tr(lang, "自動定位最近一個上課日（放學後自動切換下一天）", "Auto-focus next active school day")),
@@ -151,20 +156,26 @@ class PersistentTimetableSelect(discord.ui.Select):
         )
 
     async def callback(self, select_interaction: discord.Interaction) -> None:
+        uid = str(select_interaction.user.id)
         if not _check_card_owner(select_interaction, self.owner_id):
+            lang = _user_lang(self.db, uid)
             await select_interaction.response.send_message(
-                "這是另一位同學的課表卡片，自己敲 `/timetable` 就能查你的課表哦！",
+                tr(
+                    lang,
+                    "這是另一位同學的課表卡片，自己敲 `/timetable` 就能查你的課表哦！",
+                    "This timetable card belongs to another user. Run `/timetable` to view yours!",
+                ),
                 ephemeral=True,
             )
             return
 
-        uid = str(select_interaction.user.id)
         chosen = self.values[0]
         if chosen == "refresh":
             wait_s = self.cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
             if wait_s > 0:
+                lang = _user_lang(self.db, uid)
                 await select_interaction.response.send_message(
-                    f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！",
+                    tr(lang, f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", f"⏳ Recently refreshed — please wait `{wait_s}`s!"),
                     ephemeral=True,
                 )
                 return
@@ -216,20 +227,26 @@ def _extract_card_cursor(message: Any) -> tuple[str, Any]:
     return "none", None
 
 
-class QuickLookupModal(discord.ui.Modal, title="🔎 查詢指定日期或循環日"):
+class QuickLookupModal(discord.ui.Modal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
-        super().__init__()
+        lang = _user_lang(db, user_id)
+        super().__init__(title=tr(lang, "🔎 查詢指定日期或循環日", "🔎 Lookup Date or Cycle Day")[:45])
         self.db = db
         self.cooldowns = cooldowns
         self.user_id = str(user_id)
+        self.lang = lang
         self.query_input = discord.ui.TextInput(
-            placeholder="例如：Day 3、12-25、2027-01-05 或 Week A Mon",
+            placeholder=tr(
+                lang,
+                "例如：Day 3、12-25、2027-01-05 或 Week A Mon",
+                "e.g. Day 3, 12-25, 2027-01-05, or Week A Mon",
+            ),
             required=True,
             max_length=32,
         )
         self.add_item(
             discord.ui.Label(
-                text="輸入想查的日期或循環日",
+                text=tr(lang, "輸入想查的日期或循環日", "Enter a date or cycle day")[:45],
                 component=self.query_input,
             )
         )
@@ -307,13 +324,18 @@ class PersistentTimetableView(discord.ui.View):
             self.remove_item(self.publish_card_btn)
 
     async def _step_day(self, interaction: discord.Interaction, delta: int) -> None:
+        uid = str(interaction.user.id)
         if not _check_card_owner(interaction, self.owner_id):
+            lang = _user_lang(self.db, uid)
             await interaction.response.send_message(
-                "這是另一位同學的課表卡片，自己敲 `/timetable` 就能查你的課表哦！",
+                tr(
+                    lang,
+                    "這是另一位同學的課表卡片，自己敲 `/timetable` 就能查你的課表哦！",
+                    "This timetable card belongs to another user. Run `/timetable` to view yours!",
+                ),
                 ephemeral=True,
             )
             return
-        uid = str(interaction.user.id)
         kind, cur = _extract_card_cursor(interaction.message)
         if kind == "date" and isinstance(cur, date):
             query = (cur + timedelta(days=delta)).isoformat()
@@ -378,10 +400,15 @@ class PersistentTimetableView(discord.ui.View):
         row=1,
     )
     async def quick_lookup_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        uid = str(interaction.user.id)
         if not _check_card_owner(interaction, self.owner_id):
-            await interaction.response.send_message("請自行敲 `/timetable` 查詢你自己的課表哦！", ephemeral=True)
+            lang = _user_lang(self.db, uid)
+            await interaction.response.send_message(
+                tr(lang, "請自行敲 `/timetable` 查詢你自己的課表哦！", "Run `/timetable` to look up your own schedule!"),
+                ephemeral=True,
+            )
             return
-        await interaction.response.send_modal(QuickLookupModal(self.db, self.cooldowns, str(interaction.user.id)))
+        await interaction.response.send_modal(QuickLookupModal(self.db, self.cooldowns, uid))
 
     @discord.ui.button(
         label="🌀 校準",
@@ -390,14 +417,21 @@ class PersistentTimetableView(discord.ui.View):
         row=1,
     )
     async def quick_calibrate_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if not _check_card_owner(interaction, self.owner_id):
-            await interaction.response.send_message("請自行敲 `/calibrate` 校準你自己的課表哦！", ephemeral=True)
-            return
         uid = str(interaction.user.id)
+        lang = _user_lang(self.db, uid)
+        if not _check_card_owner(interaction, self.owner_id):
+            await interaction.response.send_message(
+                tr(lang, "請自行敲 `/calibrate` 校準你自己的課表哦！", "Run `/calibrate` to calibrate your own schedule!"),
+                ephemeral=True,
+            )
+            return
         user = self.db.get_user(uid)
         school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
         if school is None:
-            await interaction.response.send_message("請先輸入 `/setup` 綁定學校校曆後再校準哦！", ephemeral=True)
+            await interaction.response.send_message(
+                tr(lang, "請先輸入 `/setup` 綁定學校校曆後再校準哦！", "Please run `/setup` to bind a school calendar first!"),
+                ephemeral=True,
+            )
             return
         await interaction.response.send_modal(CalibrationModal(self.db, uid))
 
@@ -408,13 +442,21 @@ class PersistentTimetableView(discord.ui.View):
         row=1,
     )
     async def publish_card_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        uid = str(interaction.user.id)
+        lang = _user_lang(self.db, uid)
         if not _check_card_owner(interaction, self.owner_id):
-            await interaction.response.send_message("只有卡片本人可以公開分享哦！", ephemeral=True)
+            await interaction.response.send_message(
+                tr(lang, "只有卡片本人可以公開分享哦！", "Only the card owner can publish it!"),
+                ephemeral=True,
+            )
             return
         msg = getattr(interaction, "message", None)
         embeds = getattr(msg, "embeds", None) or []
         if not embeds:
-            await interaction.response.send_message("這張訊息沒有可分享的課表卡片哦。", ephemeral=True)
+            await interaction.response.send_message(
+                tr(lang, "這張訊息沒有可分享的課表卡片哦。", "No timetable card found on this message."),
+                ephemeral=True,
+            )
             return
         await interaction.response.send_message(embed=embeds[0], ephemeral=False)
 
@@ -461,9 +503,17 @@ class TimetableBotClient(discord.Client):
         print(f"[{err_id}] AppCommand error in /{cmd_name}: {type(orig).__name__}", file=sys.stderr)
         traceback.print_exception(type(orig), orig, orig.__traceback__, file=sys.stderr)
 
-        user_msg = (
+        try:
+            uid_err = str(getattr(getattr(interaction, "user", None), "id", "") or "")
+            lang = _user_lang(self.db, uid_err) if uid_err else "zh-Hant"
+        except Exception:
+            lang = "zh-Hant"
+        user_msg = tr(
+            lang,
             f"⚠️ 處理指令時遇到未預期錯誤（追蹤碼：`{err_id}`）。\n"
-            "請稍後重試；若持續發生，可把這組追蹤碼回報給開發者排查（系統不會記錄你的課表或聊天內容）。"
+            "請稍後重試；若持續發生，可把這組追蹤碼回報給開發者排查（系統不會記錄你的課表或聊天內容）。",
+            f"⚠️ An unexpected error occurred (Tracking ID: `{err_id}`).\n"
+            "Please try again later. If it persists, share this tracking ID with the developer (no timetable or chat content is logged).",
         )
         try:
             if interaction.response.is_done():
@@ -479,14 +529,21 @@ class TimetableBotClient(discord.Client):
         cooldowns = self.cooldowns
 
         class UnconfiguredView(discord.ui.View):
-            def __init__(self, owner_id: str) -> None:
+            def __init__(self, owner_id: str, lang: str = "zh-Hant") -> None:
                 super().__init__(timeout=300)
-                self.owner_id = owner_id
+                self.owner_id = str(owner_id)
+                self.lang = normalize_lang(lang)
+                self.open_setup_btn.label = tr(self.lang, "🛠️ 開啟 20 秒設定精靈", "🛠️ Open 20s Setup")
+                self.load_demo_btn.label = tr(self.lang, "✨ 一鍵載入虛構示例體驗", "✨ Try Sample Timetable")
 
             @discord.ui.button(label="🛠️ 開啟 20 秒設定精靈", style=discord.ButtonStyle.primary)
             async def open_setup_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
                 if str(interaction.user.id) != self.owner_id:
-                    await interaction.response.send_message("請自行敲 `/setup` 開啟設定精靈哦！", ephemeral=True)
+                    lang = _user_lang(db, interaction.user.id)
+                    await interaction.response.send_message(
+                        tr(lang, "請自行敲 `/setup` 開啟設定精靈哦！", "Run `/setup` to open your own setup wizard!"),
+                        ephemeral=True,
+                    )
                     return
                 user = db.get_user(self.owner_id)
                 school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
@@ -499,7 +556,11 @@ class TimetableBotClient(discord.Client):
             @discord.ui.button(label="✨ 一鍵載入虛構示例體驗", style=discord.ButtonStyle.success)
             async def load_demo_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
                 if str(interaction.user.id) != self.owner_id:
-                    await interaction.response.send_message("請自行點擊體驗哦！", ephemeral=True)
+                    lang = _user_lang(db, interaction.user.id)
+                    await interaction.response.send_message(
+                        tr(lang, "請自行點擊體驗哦！", "Run `/timetable` to try it yourself!"),
+                        ephemeral=True,
+                    )
                     return
                 apply_demo_profile(db, self.owner_id)
                 payload, runtime_cfg = await asyncio.to_thread(
@@ -510,8 +571,13 @@ class TimetableBotClient(discord.Client):
                     now_dt=get_local_now(),
                 )
                 is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+                user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
                 await interaction.response.edit_message(
-                    content="✨ **已載入示例課表！** 隨時可敲 `/setup` 換成你自己的學校與課表。",
+                    content=tr(
+                        user_lang,
+                        "✨ **已載入示例課表！** 隨時可敲 `/setup` 換成你自己的學校與課表。",
+                        "✨ **Loaded sample timetable!** Run `/setup` anytime to switch to your own school & timetable.",
+                    ),
                     embed=build_timetable_embed(payload, runtime_cfg),
                     view=PersistentTimetableView(
                         db=db,
@@ -521,6 +587,7 @@ class TimetableBotClient(discord.Client):
                         calendar_mode="offline",
                         show_publish=bool(interaction.guild is not None and is_ephemeral),
                         show_calibrate=True,
+                        lang=user_lang,
                     ),
                 )
 
@@ -531,11 +598,15 @@ class TimetableBotClient(discord.Client):
         @app_commands.allowed_installs(guilds=True, users=True)
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
         async def slash_setup(interaction: discord.Interaction) -> None:
+            uid = str(interaction.user.id)
             if not self._is_channel_allowed(interaction):
-                await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
+                lang = _user_lang(db, uid)
+                await interaction.response.send_message(
+                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
+                    ephemeral=True,
+                )
                 return
 
-            uid = str(interaction.user.id)
             # In private DMs, keep setup messages persistent so switching apps to ask AI never loses context
             is_ephemeral = interaction.guild is not None
             user = db.get_user(uid)
@@ -574,18 +645,26 @@ class TimetableBotClient(discord.Client):
             custom: str | None = None,
             private: bool | None = None,
         ) -> None:
+            uid = str(interaction.user.id)
             if not self._is_channel_allowed(interaction):
-                await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
+                lang = _user_lang(db, uid)
+                await interaction.response.send_message(
+                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
+                    ephemeral=True,
+                )
                 return
 
-            uid = str(interaction.user.id)
             mode_val = option.value if option is not None else "next_school"
             is_ephemeral = (interaction.guild is not None) if private is None else private
 
             if mode_val == "refresh":
                 wait_s = cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
                 if wait_s > 0:
-                    await interaction.response.send_message(f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", ephemeral=True)
+                    lang = _user_lang(db, uid)
+                    await interaction.response.send_message(
+                        tr(lang, f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", f"⏳ Recently refreshed — please wait `{wait_s}`s!"),
+                        ephemeral=True,
+                    )
                     return
 
             await interaction.response.defer(thinking=True, ephemeral=is_ephemeral)
@@ -598,13 +677,13 @@ class TimetableBotClient(discord.Client):
                 now_dt=get_local_now(),
             )
             embed = build_timetable_embed(payload, runtime_cfg)
+            user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
             if payload.get("kind") == "unconfigured":
-                await interaction.followup.send(embed=embed, view=UnconfiguredView(uid), ephemeral=True)
+                await interaction.followup.send(embed=embed, view=UnconfiguredView(uid, lang=user_lang), ephemeral=True)
                 return
 
             active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
             cal_mode = payload.get("calendar_mode")
-            user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
             await interaction.followup.send(
                 embed=embed,
                 view=PersistentTimetableView(
@@ -627,20 +706,28 @@ class TimetableBotClient(discord.Client):
         @app_commands.allowed_installs(guilds=True, users=True)
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
         async def slash_calibrate(interaction: discord.Interaction) -> None:
-            if not self._is_channel_allowed(interaction):
-                await interaction.response.send_message("此頻道未啟用課表指令。", ephemeral=True)
-                return
             uid = str(interaction.user.id)
+            lang = _user_lang(db, uid)
+            if not self._is_channel_allowed(interaction):
+                await interaction.response.send_message(
+                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
+                    ephemeral=True,
+                )
+                return
             user = db.get_user(uid)
             school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
             if school is None:
                 await interaction.response.send_message(
-                    "你還沒有綁定學校校曆哦！請先輸入 `/setup` 綁定校曆後再校準。",
+                    tr(
+                        lang,
+                        "你還沒有綁定學校校曆哦！請先輸入 `/setup` 綁定校曆後再校準。",
+                        "You haven't bound a school calendar yet! Run `/setup` first.",
+                    ),
                     ephemeral=True,
                 )
                 return
             await interaction.response.send_message(
-                "🌀 **颱風／黑雨後循環日校準面板**：",
+                tr(lang, "🌀 **颱風／黑雨後循環日校準面板**：", "🌀 **Typhoon / Rainstorm Day Calibration Panel**:"),
                 view=CalibrationView(db, uid),
                 ephemeral=True,
             )
