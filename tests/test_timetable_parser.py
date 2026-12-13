@@ -302,6 +302,45 @@ class TestTimetableParser(unittest.TestCase):
         self.assertIn("08:10–09:35", pdf_res["template"]["bell_schedule"]["regular"]["morning_label"])
         self.assertEqual(pdf_res["template"]["bell_schedule"]["compressed"], {})
 
+    def test_chinese_roman_alpha_headers_and_transposed_landscape_pdf(self) -> None:
+        # 1. Chinese cycle headers (第一日 / 第二日 / 第三日)
+        zh_tbl = [
+            ["節次", "第一日", "第二日", "第三日"],
+            ["1\n08:30-09:15", "CHIN\nT01\nR301", "ENG\nT02\nR301", "MATH\nT03\nR301"],
+            ["2\n09:15-10:00", "MATH\nT03\nR301", "CHIN\nT01\nR301", "ENG\nT02\nR301"],
+        ]
+        zh_res = parse_timetable_tables([zh_tbl], full_text="班別: 4A\n班房: R301")
+        self.assertTrue(zh_res["ok"])
+        self.assertEqual(zh_res["template"]["cycle_length"], 3)
+        self.assertEqual(zh_res["template"]["grid"]["1"][0]["subject"], "CHIN")
+        self.assertEqual(zh_res["template"]["grid"]["3"][1]["subject"], "ENG")
+
+        # 2. Roman numeral headers (Day I..IV)
+        rom_tbl = [
+            ["Period", "Day I", "Day II", "Day III", "Day IV"],
+            ["P1 08:20-09:00", "ENG", "MATH", "CHIN", "CS"],
+            ["P2 09:00-09:40", "MATH", "CHIN", "CS", "ENG"],
+        ]
+        rom_res = parse_timetable_tables([rom_tbl])
+        self.assertTrue(rom_res["ok"])
+        self.assertEqual(rom_res["template"]["cycle_length"], 4)
+        self.assertEqual(rom_res["template"]["grid"]["4"][0]["subject"], "CS")
+
+        # 3. Transposed landscape table (Days down left column, Periods across top row)
+        landscape_tbl = [
+            ["Day / Period", "P1\n08:30-09:15", "P2\n09:15-10:00", "P3\n10:20-11:05"],
+            ["Day A", "ENG\nT02\nR301", "MATH\nT03\nR301", "PE\nT10\nGYM"],
+            ["Day B", "CHIN\nT01\nR301", "ENG\nT02\nR301", "CHEM\nT05\nC.LAB"],
+            ["Day C", "MATH\nT03\nR301", "CS\nT04\nR301", "ICT\nT06\nCOMP"],
+        ]
+        land_res = parse_timetable_tables([landscape_tbl], full_text="Class: 5A\nHomeroom: R301")
+        self.assertTrue(land_res["ok"])
+        self.assertEqual(land_res["template"]["cycle_length"], 3)
+        self.assertEqual(land_res["template"]["grid"]["1"][2]["subject"], "PE")
+        self.assertEqual(land_res["template"]["grid"]["2"][2]["room"], "C.LAB")
+        self.assertEqual(land_res["template"]["grid"]["3"][2]["subject"], "ICT")
+        self.assertEqual(land_res["template"]["bell_schedule"]["regular"]["dismissal_hm"], [11, 5])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Online SQLite Backup for HK Cycle Timetable Bot
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

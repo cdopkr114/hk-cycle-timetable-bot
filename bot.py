@@ -26,7 +26,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 
 from db import CooldownManager, TimetableDB
-from i18n import normalize_lang, tr
+from i18n import normalize_lang, to_zh_hans, tr
 from schedule_engine import (
     build_user_schedule_payload,
     get_local_now,
@@ -48,6 +48,49 @@ TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
     ("week", "本周（未來 7 天）", "📆", "按天分欄速覽未來 7 天活動與課表"),
     ("refresh", "刷新官網校曆", "🔄", "立即直連學校公開日曆源重新抓取最新數據"),
 ]
+
+SLASH_EN_TRANSLATIONS: dict[str, str] = {
+    # Command descriptions (<= 100 chars)
+    "setup_desc": "Open 20s mobile setup wizard: school calendar, PDF/JSON timetable, electives & share codes",
+    "timetable_desc": "Live school calendar & timetable card (next school day by default; private in servers)",
+    "calibrate_desc": "🌀 Calibrate Cycle Day / Week A-B after typhoon, rainstorm, or special suspension",
+    # /timetable parameter names (must be lowercase, <= 32 chars, no spaces)
+    "param_option_name": "option",
+    "param_custom_name": "date",
+    "param_private_name": "private",
+    # /timetable parameter descriptions (<= 100 chars)
+    "param_option_desc": "Select view (leave empty for Next School Day)",
+    "param_custom_desc": "Optional: type Day 3, Mon, 12-07, or 2027-01-05",
+    "param_private_desc": "Private in servers by default; set False to post publicly",
+    # /timetable choice labels (<= 100 chars)
+    "choice_next_school": "🎒 Next School Day (Default)",
+    "choice_today": "📅 Today",
+    "choice_tomorrow": "🌅 Tomorrow",
+    "choice_day_after": "🗓️ Day After Tomorrow",
+    "choice_week": "📆 This Week (Next 7 Days)",
+    "choice_refresh": "🔄 Refresh Official Calendar",
+}
+
+
+class TimetableTranslator(app_commands.Translator):
+    """Native Discord slash-command localizer for zh-TW, zh-CN, and English clients."""
+
+    async def translate(
+        self,
+        string: app_commands.locale_str,
+        locale: discord.Locale,
+        context: app_commands.TranslationContextTypes,
+    ) -> str | None:
+        key = string.extras.get("key") if isinstance(string.extras, dict) else None
+        if locale in (discord.Locale.american_english, discord.Locale.british_english):
+            if key and key in SLASH_EN_TRANSLATIONS:
+                return SLASH_EN_TRANSLATIONS[key]
+            return None
+        if locale == discord.Locale.chinese:
+            return to_zh_hans(string.message)
+        if locale == discord.Locale.taiwan_chinese:
+            return string.message
+        return None
 
 
 LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MB cap (rotates in-place safely for systemd O_APPEND)
@@ -593,7 +636,10 @@ class TimetableBotClient(discord.Client):
 
         @self.tree.command(
             name="setup",
-            description="開啟 20 秒手機設定精靈：綁定校曆、上傳課表 PDF／JSON、選修與分享碼全在選單內搞定",
+            description=app_commands.locale_str(
+                "開啟 20 秒手機設定精靈：綁定校曆、上傳課表 PDF／JSON、選修與分享碼全在選單內搞定",
+                key="setup_desc",
+            ),
         )
         @app_commands.allowed_installs(guilds=True, users=True)
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -619,24 +665,31 @@ class TimetableBotClient(discord.Client):
 
         @self.tree.command(
             name="timetable",
-            description="即時校曆與循環課表卡片（預設下一個上課天；群組內預設僅自己可見，支援個人直裝）",
+            description=app_commands.locale_str(
+                "即時校曆與循環課表卡片（預設下一個上課天；群組內預設僅自己可見，支援個人直裝）",
+                key="timetable_desc",
+            ),
         )
         @app_commands.allowed_installs(guilds=True, users=True)
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-        @app_commands.rename(option="選項", custom="指定日期", private="僅自己可見")
+        @app_commands.rename(
+            option=app_commands.locale_str("選項", key="param_option_name"),
+            custom=app_commands.locale_str("指定日期", key="param_custom_name"),
+            private=app_commands.locale_str("僅自己可見", key="param_private_name"),
+        )
         @app_commands.describe(
-            option="下拉選擇視角（留空預設顯示「下一個上課天」）",
-            custom="可選：手動輸入 Day 3、12-07 或 2027-01-05",
-            private="留空時於群組預設僅自己可見（社恐友善）；設為 False 則公開發送",
+            option=app_commands.locale_str("下拉選擇視角（留空預設顯示「下一個上課天」）", key="param_option_desc"),
+            custom=app_commands.locale_str("可選：手動輸入 Day 3、週一、12-07 或 2027-01-05", key="param_custom_desc"),
+            private=app_commands.locale_str("留空時於群組預設僅自己可見（社恐友善）；設為 False 則公開發送", key="param_private_desc"),
         )
         @app_commands.choices(
             option=[
-                app_commands.Choice(name="🎒 下一個上課天（預設）", value="next_school"),
-                app_commands.Choice(name="📅 今天", value="today"),
-                app_commands.Choice(name="🌅 明天", value="tomorrow"),
-                app_commands.Choice(name="🗓️ 後天", value="day_after"),
-                app_commands.Choice(name="📆 本周（未來 7 天）", value="week"),
-                app_commands.Choice(name="🔄 刷新官網校曆", value="refresh"),
+                app_commands.Choice(name=app_commands.locale_str("🎒 下一個上課天（預設）", key="choice_next_school"), value="next_school"),
+                app_commands.Choice(name=app_commands.locale_str("📅 今天", key="choice_today"), value="today"),
+                app_commands.Choice(name=app_commands.locale_str("🌅 明天", key="choice_tomorrow"), value="tomorrow"),
+                app_commands.Choice(name=app_commands.locale_str("🗓️ 後天", key="choice_day_after"), value="day_after"),
+                app_commands.Choice(name=app_commands.locale_str("📆 本周（未來 7 天）", key="choice_week"), value="week"),
+                app_commands.Choice(name=app_commands.locale_str("🔄 刷新官網校曆", key="choice_refresh"), value="refresh"),
             ]
         )
         async def slash_timetable(
@@ -701,7 +754,10 @@ class TimetableBotClient(discord.Client):
 
         @self.tree.command(
             name="calibrate",
-            description="🌀 颱風／黑雨／特別停課後一鍵手動校準今天是 Day X（或恢復跟隨官網）",
+            description=app_commands.locale_str(
+                "🌀 颱風／黑雨／特別停課後一鍵手動校準今天是 Day X（或恢復跟隨官網）",
+                key="calibrate_desc",
+            ),
         )
         @app_commands.allowed_installs(guilds=True, users=True)
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -817,6 +873,8 @@ class TimetableBotClient(discord.Client):
             await asyncio.sleep(60)
 
     async def setup_hook(self) -> None:
+        if self.tree.translator is None:
+            await self.tree.set_translator(TimetableTranslator())
         if not self._views_registered:
             self.add_view(PersistentTimetableView(db=self.db, cooldowns=self.cooldowns))
             self._views_registered = True

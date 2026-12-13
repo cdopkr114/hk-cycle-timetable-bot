@@ -146,6 +146,51 @@ class TestDBAndShare(unittest.TestCase):
         self.assertEqual(self.db.prune_expired_share_codes(), 1)
         self.assertEqual(self.db.prune_expired_share_codes(), 0)
 
+    def test_delete_user_preserves_preindexed_directory_schools_and_drops_empty_legacy_table(self) -> None:
+        # Pre-indexed directory schools (all 3 tiers) must NEVER be wiped when a user deletes their data
+        self.db.upsert_school(
+            school_key="dir-ics-cycle",
+            name="Directory Cycle School",
+            short_name="DCS",
+            calendar_mode="ics",
+            cycle_ics_url="https://calendar.google.com/calendar/ical/dir/public/basic.ics",
+            offline_config={"directory_source": "ics_cycle"},
+        )
+        self.db.upsert_school(
+            school_key="dir-web-cal",
+            name="Directory Web School",
+            short_name="DWS",
+            calendar_mode="offline",
+            calendar_page_url="https://www.dws.edu.hk/cal",
+            offline_config={"directory_source": "web_calendar"},
+        )
+        self.db.upsert_school(
+            school_key="adhoc-user-school",
+            name="Adhoc Custom School",
+            short_name="ACS",
+            calendar_mode="offline",
+        )
+        self.db.upsert_user("7001", school_key="adhoc-user-school", class_name="4A")
+
+        stats = self.db.delete_user_data("7001")
+        self.assertEqual(stats["cleaned_orphan_schools"], 1)
+        self.assertIsNone(self.db.get_school("adhoc-user-school"))
+        self.assertIsNotNone(self.db.get_school("dir-ics-cycle"))
+        self.assertIsNotNone(self.db.get_school("dir-web-cal"))
+
+        # Legacy empty ai_usage_log table is cleaned automatically on re-init
+        with self.db._lock:
+            self.db._conn.execute("CREATE TABLE ai_usage_log (id INTEGER PRIMARY KEY, discord_user_id TEXT)")
+            self.db._conn.commit()
+        reopened = TimetableDB(self.db_path)
+        try:
+            row = reopened._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'"
+            ).fetchone()
+            self.assertIsNone(row)
+        finally:
+            reopened.close()
+
 
 if __name__ == "__main__":
     unittest.main()

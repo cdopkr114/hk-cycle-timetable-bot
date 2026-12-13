@@ -35,6 +35,11 @@ NON_LESSON_RE = re.compile(
     re.I,
 )
 DAY_HEADER_RE = re.compile(r"\b(?:Day|Cycle\s*Day|D)\s*([1-9]\d?)\b", re.I)
+DAY_ZH_HEADER_RE = re.compile(r"(?:第\s*([1-9]\d?|[一二三四五六七八九十])\s*[日天]|循環[日周週]\s*([1-9]\d?|[一二三四五六七八九十]))")
+DAY_ROMAN_HEADER_RE = re.compile(r"\b(?:Day|Cycle\s*Day)\s*(VIII|VII|VI|IV|V|III|II|I)\b", re.I)
+DAY_ALPHA_HEADER_RE = re.compile(r"\b(?:Day|Cycle\s*Day)\s*([A-H])\b", re.I)
+_ZH_DAY_NUM_MAP = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_ROMAN_DAY_NUM_MAP = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8}
 WEEKDAY_HEADER_PATTERNS: list[tuple[re.Pattern[str], int]] = [
     (re.compile(r"(?:\bMon(?:day)?\b|[週周]一|星期一)", re.I), 1),
     (re.compile(r"(?:\bTue(?:s|sday)?\b|[週周]二|星期二)", re.I), 2),
@@ -42,6 +47,84 @@ WEEKDAY_HEADER_PATTERNS: list[tuple[re.Pattern[str], int]] = [
     (re.compile(r"(?:\bThu(?:r|rs|rsday)?\b|[週周]四|星期四)", re.I), 4),
     (re.compile(r"(?:\bFri(?:day)?\b|[週周]五|星期五)", re.I), 5),
 ]
+
+
+def _extract_header_day_num(cell_text: str) -> int | None:
+    """Parse cycle day number from 'Day 1', 'D1', '第1日', '第一日', '循環日3', 'Day IV', or 'Day A..H'."""
+    s = (cell_text or "").strip()
+    if not s:
+        return None
+    m_d = DAY_HEADER_RE.search(s)
+    if m_d:
+        d_num = int(m_d.group(1))
+        if 1 <= d_num <= 14:
+            return d_num
+    m_zh = DAY_ZH_HEADER_RE.search(s)
+    if m_zh:
+        tok = m_zh.group(1) or m_zh.group(2) or ""
+        if tok.isdigit():
+            d_num = int(tok)
+            if 1 <= d_num <= 14:
+                return d_num
+        elif tok in _ZH_DAY_NUM_MAP:
+            return _ZH_DAY_NUM_MAP[tok]
+    m_rom = DAY_ROMAN_HEADER_RE.search(s)
+    if m_rom:
+        return _ROMAN_DAY_NUM_MAP.get(m_rom.group(1).upper())
+    m_alp = DAY_ALPHA_HEADER_RE.search(s)
+    if m_alp:
+        return ord(m_alp.group(1).upper()) - ord("A") + 1
+    return None
+
+
+def _extract_header_weekday_num(cell_text: str) -> int | None:
+    s = (cell_text or "").strip()
+    if not s:
+        return None
+    for pat, wd_num in WEEKDAY_HEADER_PATTERNS:
+        if pat.search(s):
+            return wd_num
+    return None
+
+
+def _detect_row_day_map(row: list[str | None]) -> dict[int, int]:
+    """Return {col_idx: day_num} if a header row contains >= 3 cycle days or weekdays."""
+    row_days: dict[int, int] = {}
+    for col_idx, cell in enumerate(row):
+        if not cell:
+            continue
+        d_num = _extract_header_day_num(str(cell))
+        if d_num is not None:
+            row_days[col_idx] = d_num
+    if len(row_days) >= 3:
+        return row_days
+    row_wd: dict[int, int] = {}
+    for col_idx, cell in enumerate(row):
+        if not cell:
+            continue
+        wd_num = _extract_header_weekday_num(str(cell))
+        if wd_num is not None:
+            row_wd[col_idx] = wd_num
+    return row_wd if len(row_wd) >= 3 else {}
+
+
+def _maybe_transpose_day_rows_table(tbl: list[list[str | None]]) -> list[list[str | None]] | None:
+    """
+    Detect landscape/transposed HK timetables where Days (Day 1..N or Mon..Fri) run down
+    the left column and Periods run across the top row; return a transposed copy if detected.
+    """
+    if not tbl or len(tbl) < 4:
+        return None
+    max_cols = max((len(r) for r in tbl if r), default=0)
+    if max_cols < 4:
+        return None
+    for probe_col in (0, 1):
+        col_vals = [r[probe_col] if probe_col < len(r) else None for r in tbl]
+        day_rows = _detect_row_day_map(col_vals)
+        if len(day_rows) >= 3:
+            padded = [list(r) + [None] * (max_cols - len(r)) for r in tbl]
+            return [[padded[r_idx][c_idx] for r_idx in range(len(padded))] for c_idx in range(max_cols)]
+    return None
 
 KNOWN_TEACHER_SKIP = frozenset({"ROOM", "TEACHER", "DAY", "PERIOD", "TIME", "ELECTIVE", "CLASS", "BREAK", "LUNCH"})
 COMMON_ROOM_RE = re.compile(
@@ -663,37 +746,28 @@ def parse_timetable_tables(
     for tbl in tables:
         if not tbl or len(tbl) < 2:
             continue
+        candidate_tbl = tbl
         found_days: dict[int, int] = {}
-        # Scan top 4 rows for Day 1..N headers, or Primary Mon..Fri weekday headers
-        for row in tbl[:4]:
-            row_days: dict[int, int] = {}
-            for col_idx, cell in enumerate(row):
-                if not cell:
-                    continue
-                cell_s = str(cell)
-                m_d = DAY_HEADER_RE.search(cell_s)
-                if m_d:
-                    d_num = int(m_d.group(1))
-                    if 1 <= d_num <= 14:
-                        row_days[col_idx] = d_num
-            if len(row_days) < 3:
-                row_wd: dict[int, int] = {}
-                for col_idx, cell in enumerate(row):
-                    if not cell:
-                        continue
-                    cell_s = str(cell)
-                    for pat, wd_num in WEEKDAY_HEADER_PATTERNS:
-                        if pat.search(cell_s):
-                            row_wd[col_idx] = wd_num
-                            break
-                if len(row_wd) >= 3:
-                    row_days = row_wd
+        # Scan top 4 rows for Day 1..N / 第1日 / Day I..VIII / Day A..H, or Mon..Fri headers
+        for row in candidate_tbl[:4]:
+            row_days = _detect_row_day_map(row)
             if len(row_days) >= 3:
                 found_days = row_days
                 break
 
+        # Support landscape/transposed tables where Days are in the left column and Periods on top
+        if len(found_days) < 3:
+            transposed = _maybe_transpose_day_rows_table(tbl)
+            if transposed is not None:
+                for row in transposed[:4]:
+                    row_days = _detect_row_day_map(row)
+                    if len(row_days) >= 3:
+                        candidate_tbl = transposed
+                        found_days = row_days
+                        break
+
         if len(found_days) >= 3 and len(found_days) > len(day_col_map):
-            main_grid_table = tbl
+            main_grid_table = candidate_tbl
             day_col_map = found_days
         else:
             parsed_legend = _parse_elective_legend_table(tbl)
@@ -709,7 +783,7 @@ def parse_timetable_tables(
             "confidence": "low",
             "warnings": warnings,
             "error": (
-                "未能從 PDF 表格辨識出標準的 `Day 1–N` 課表欄（可能是掃描圖片 PDF、eClass 特殊排版或自製格式）。\n"
+                "未能從 PDF 表格辨識出標準的 `Day 1–N` 或 `週一至週五` 課表欄（可能是掃描圖片 PDF、eClass 特殊排版或自製格式）。\n"
                 "💡 建議改點 **「📋 AI Prompt」**（免費 AI 轉 JSON）：複製提示詞丟給任意免費 AI，10 秒轉成 JSON 後點 **「📥 貼課表 JSON」** 就能 100% 匯入！"
             ),
             "template": {},
@@ -718,8 +792,7 @@ def parse_timetable_tables(
     # 2. Stitch vertically split sub-rows belonging to the same period
     header_row_idx = 0
     for idx, row in enumerate(main_grid_table[:4]):
-        row_txt = " ".join(str(c or "") for c in row)
-        if len(DAY_HEADER_RE.findall(row_txt)) >= 3 or sum(1 for pat, _ in WEEKDAY_HEADER_PATTERNS if pat.search(row_txt)) >= 3:
+        if len(_detect_row_day_map(row)) >= 3:
             header_row_idx = idx
             break
 
@@ -888,6 +961,11 @@ def parse_timetable_pdf(
                 if txt:
                     text_parts.append(txt)
                 tables = page.extract_tables() or []
+                if not tables:
+                    # Fallback for borderless / shaded HK school timetable PDFs
+                    tables = page.extract_tables(
+                        {"vertical_strategy": "text", "horizontal_strategy": "text"}
+                    ) or []
                 for tbl in tables:
                     if tbl:
                         all_tables.append(tbl)

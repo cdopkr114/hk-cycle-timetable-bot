@@ -7,11 +7,12 @@
 *A zero-PC, trilingual (繁體 / 简体 / English), multi-school Discord timetable bot for Hong Kong Primary & Secondary schools (Fixed Mon–Fri Weekly, Cycle Day 1–N, Odd/Even Week A/B, compressed timetables, typhoon calibration, and elective splits).*
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![discord.py](https://img.shields.io/badge/discord.py-2.x-5865F2?logo=discord&logoColor=white)](https://github.com/Rapptz/discord.py)
+[![discord.py](https://img.shields.io/badge/discord.py-2.7%2B-5865F2?logo=discord&logoColor=white)](https://github.com/Rapptz/discord.py)
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![Tests](https://img.shields.io/badge/Tests-66%20Passing-22C55E)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
-[**📱 20 秒手機上手**](#-普通同學-3-步上手免電腦免寫程式) · [**🧩 系統架構**](#-系統架構概覽) · [**🛠️ 開發者自部署**](#️-開發者自部署指南) · [**🔒 隱私與安全**](#-隱私保護與公益免責說明)
+[**📱 20 秒手機上手**](#-普通同學-3-步上手免電腦免寫程式) · [**🧩 系統架構**](#-系統架構概覽) · [**🛠️ 開發者自部署**](#️-開發者自部署指南) · [**🔒 隱私與條款**](PRIVACY.md)
 
 </div>
 
@@ -21,7 +22,7 @@
 
 香港大部分中學都採用 **循環周（Cycle Day，如 Day 1–6 / Day 1–7 / Day 1–8）**，而不是歐美固定的星期一至五課表。每次遇到公眾假期、颱風或黑雨停課、校慶活動、考試周或**壓縮時間表（Compressed Timetable）**，同學都要自己翻校曆對日期、算明天到底是什麼 Day、幾點放學、哪一節要跑班、要不要帶體育服。
 
-市面上現有的課表 Discord Bot 幾乎全部只支援固定星期制，因此我開發了這個**專為香港中學而設、全程用手機就能完成設定、零外部付費 AI 依賴的開源課表機器人**。
+市面上現有的課表 Discord Bot 幾乎全部只支援固定星期制，因此我開發了這個**專為香港中小學而設、全程用手機就能完成設定、零外部付費 AI 依賴的開源課表機器人**。
 
 ---
 
@@ -29,15 +30,15 @@
 
 - **🌐 多學制校曆引擎（小學固定週 / 離線循環周 / 固定單雙周 / 官網 `.ics` / 校級校曆庫）＋ 繁／簡／英三語**：
   - **🏫 香港小學固定週（星期一至五）**：專為小學及固定星期制學校設計，免設基準日、遇到公眾假期絕不順延後續星期，內建小學常識（`GS`）、小學人文（`PH`）、小學科學（`PS`）、導修（`HW`）、早讀（`MR`）等 120+ 科目代碼與圖標，PDF 上傳亦原生支援 `Mon–Fri` / `週一至週五` 表頭；
-  - **🌐 繁體中文 / 简体中文 / English 三語切換**：在 `/setup` 點擊 **「🌐 語言 / Language」** 一鍵切換全介面語言（涵蓋設定精靈、課表卡片、即時上課倒數、科目名稱、帶物小提醒與 AI Prompt）；
-  - **官網 `.ics` 自動探測（含嚴格防 SSRF 護盾＋12 秒限時預算）**：貼上學校官網網址或公開 `.ics`，自動跳過無關前端庫並掃描子頁，辨識數字 `Day 1–14`、羅馬數字 `1-I~VI` 與字母 `Day A–H` 並每 6 小時靜默快取；若貴校官網僅提供 PDF 校曆或網頁動態校曆，亦會自動回傳校曆直鏈並引導一鍵切換離線循環／校曆庫；
+  - **🌐 繁體中文 / 简体中文 / English 全鏈路三語切換**：除 `/setup` 一鍵切換介面語言（設定精靈、課表卡片、即時上課倒數、120+ 科目名稱、帶物小提醒與 AI Prompt）外，更內建 Discord 原生 `app_commands.Translator`，斜槓指令描述、參數名與下拉選項會隨用戶 Discord 客戶端語言自動顯示繁／簡／英；
+  - **🏫 全港 170+ 校官方校曆目錄 ＋ 官網 `.ics` 自動探測（含嚴格防 SSRF 護盾＋12 秒限時預算）**：附帶教育局公開資料掃描器（`scan_hk_schools.py`），原生收錄全港三類官方校曆來源（完整循環日 `.ics`、活動／假期 `.ics`、官網動態網頁校曆），同學在「🏫 校曆庫」搜尋校名即可一鍵綁定；亦可直接貼上官網網址或 `.ics` 自動辨識 `Day 1–14`、`1-I~VI`、`Day A–H` 並每 6 小時靜默快取；
   - **離線循環周主引擎**：搭配內建 2025–2028 香港法定公眾假期離線精準推算全年，並可在「✏️ 假期與考試」隨時編輯學校假期、考試周與壓縮時間表日；
   - **固定單雙周（Week A / Week B）**：原生支援固定星期一至五配單雙周切換，遇到期中公眾假期不會誤把後續星期日錯位；
   - **校級不可變校曆快照庫（防投毒＋星期交叉校驗）**：按 `學校名稱 / 網域 + 學年` 一鍵搜尋套用同校同學建好的校曆（`CAL-XXXXXX`）；一鍵複製純文字校曆 Prompt 交給任意免費 AI 轉成單行 JSON 貼回建檔，系統自動執行「日期＋星期交叉指紋校驗」擋掉讀表串列幻覺，真正做到全站 **零外部付費 AI API 成本**。
 - **🔔 每晚智能私訊推送次日課表**：可在 `/setup` 一鍵開關並調整每晚 HKT 推播時間（`20:00–22:30`），僅在明天有課時提醒（週末與假期前一晚自動靜音），支援重啟去重、45 分鐘彈性時間窗與即時試發測試！
 - **🌀 颱風／黑雨後一鍵手動校準 Day**：八號風球或黑雨停課後，點一下 **`/calibrate`** 設定「自某日起實際為 Day X（或單雙周 Week A/B）」，亦支援一鍵恢復跟隨官網。
 - **📄 課表匯入雙軌制 ＋ 自訂鐘點時間表（零 AI 伺服器成本，相容全港任何格式）**：
-  - **軌道 A（彈窗直傳 PDF／本地 `pdfplumber` 解析）**：敲 `/setup` → `📄 課表匯入` → `📄 上傳 PDF` 直接在 Discord 彈窗選取班別課表 PDF（亦支援 `.json`），自動清洗粘連時間、抓出學校真實每節時間、過濾小息午膳、保留雙老師／雙課室分班，並識別選修組別與**單節特例課室覆蓋**（如某節實驗課改在普通課室）；
+  - **軌道 A（彈窗直傳 PDF／本地 `pdfplumber` 解析）**：敲 `/setup` → `📄 課表匯入` → `📄 上傳 PDF` 直接在 Discord 彈窗選取班別課表 PDF（亦支援 `.json`），自動清洗粘連時間、支援 `Day 1–14`／`第一日`／`Day I–VIII`／`Day A–H`／`週一至週五`、橫向轉置課表（Day 在左欄）與無框線文字表回退，抓出學校真實每節時間、過濾小息午膳、保留雙老師／雙課室分班與**單節特例課室覆蓋**；
   - **軌道 B（一鍵複製純 Prompt → 免費 AI 轉單行 JSON）**：面對 eClass、aSc、WebSAMS、自製 Excel 或手機拍的課表照片，一鍵複製純文字 Prompt 丟給任何免費 AI 轉成單行緊湊 JSON 再貼回匯入（在機器人私訊 DM 使用 `/setup` 切 App 也不會消失），伺服器 **零 AI 費用**卻能 100% 吃下任何排版；
   - **貴校專屬鐘點、單節微調與 JSON 備份**：匯入課表後可隨時點 `⏱️ 編輯鐘點` 自訂本校常規與壓縮時間、點 `📝 微調單節` 速改單節課表或撰寫 Day 小提醒，亦可在「分享更多」點 `💾 匯出備份` 下載個人 `.json` 備份檔。
 - **🔗 同班 10 秒分享碼**：全班只需一位同學設定好校曆與班別課表並產生分享碼（如 `HK-7F3K9A`），其他同學輸入後在手機下拉選單點選自己的選修科，10 秒完工。
@@ -79,8 +80,8 @@ flowchart LR
 
 ## 🔒 隱私保護與公益免責說明
 
-- **最小化數據收集**：僅儲存必要的 `Discord User ID`、所綁定的校曆設定與個人課表，**絕不讀取、不記錄任何頻道聊天訊息、真實姓名或學號**。
-- **一鍵徹底刪檔**：隨時可在 `/setup` 點擊 **「🗑️ 刪除我的所有資料」**，經二次確認後立即從 SQLite 徹底清除個人課表、校準與建立的分享碼，並自動回收孤立學校快取。
+- **最小化數據收集**：僅儲存必要的 `Discord User ID`、所綁定的校曆設定與個人課表，**絕不讀取、不記錄任何頻道聊天訊息、真實姓名或學號**（詳見 [**隱私權保護政策 (PRIVACY.md)**](PRIVACY.md) 與 [**使用條款 (TERMS.md)**](TERMS.md)）。
+- **一鍵徹底刪檔（保護共享校曆目錄）**：隨時可在 `/setup` 點擊 **「🗑️ 刪除我的所有資料」**，經二次確認後立即從 SQLite 徹底清除個人課表、校準與建立的分享碼，自動回收個人孤立學校快取，同時嚴格保留全港官方校曆目錄與其他同學使用中的校曆快照。
 - **縱深網路與檔案防護**：自動探測學校官網時強制校驗公開 `https://` 443 埠、DNS 解析逐跳封鎖所有私有／回環／內網／雲中繼資料 IP 防止 SSRF 攻擊，限制重新導向次數與下載體積，並對上傳 PDF 設有體積上限（`≤ 2 MB`、最多 3 頁）及操作冷卻限流。
 - **公益與開源說明**：本專案為純 Python + SQLite 單進程開源工具，可輕鬆部署在入門 VPS 或閒置主機上 24/7 穩定運行。
 
@@ -102,8 +103,10 @@ pip install -r requirements.txt
 cp .env.example .env
 # 編輯 .env 填入 DISCORD_BOT_TOKEN=...
 
-# 4. 啟動機器人（或參考 deploy/hk-timetable-bot.service.example 與 ./bot_ctl.sh 用 systemd 常駐）
-python bot.py
+# 4. 啟動機器人（或使用 ./bot_ctl.sh 安裝 systemd 常駐服務與每日自動冷備／每週校曆目錄刷新計時器）
+./bot_ctl.sh start
+./bot_ctl.sh install-timers
+./bot_ctl.sh timers-status
 ```
 
 *(虛構示例配置位於 [examples/timetable.example.json](examples/timetable.example.json)，內含 `elective_groups` 與 `room_override` 範例，可一鍵體驗。)*
@@ -116,7 +119,7 @@ python bot.py
 python -m unittest discover -s tests -v
 ```
 
-測試套件（共 62 項）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與分享碼/刪檔清理、`.ics` 解析與 12 秒探測／小學固定週／離線循環周／颱風校準／實時上課高亮、中／小學 PDF 表格解析與 120+ 三語科目與智能帶物提醒、視覺化單節微調／備份還原、繁／簡／英三語切換，以及全倉庫零敏感詞脫敏掃描。
+測試套件（共 66 項，已接入 [GitHub Actions CI](.github/workflows/ci.yml)）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與刪檔不誤刪全港目錄保護、`.ics` 解析與 12 秒探測／小學固定週／離線循環周／颱風校準／實時上課高亮、中／小學 PDF 表格解析（含中文／羅馬／字母表頭與橫向轉置課表）與 120+ 三語科目及智能帶物提醒、視覺化單節微調／備份還原、繁／簡／英全介面與原生斜槓指令三語本地化，以及全倉庫零敏感詞脫敏掃描。
 
 ---
 

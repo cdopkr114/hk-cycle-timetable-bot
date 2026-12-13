@@ -939,6 +939,49 @@ class TestUIAndBot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_slash_command_trilingual_translator_payloads(self) -> None:
+        import re
+        from bot import TimetableTranslator
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+        async def _run() -> None:
+            client = TimetableBotClient(db=self.db, cooldowns=self.cooldowns, dev_guild_id=None)
+            translator = TimetableTranslator()
+            await client.tree.set_translator(translator)
+
+            cmds = {c.name: c for c in client.tree.get_commands()}
+            for name in ("setup", "timetable", "calibrate"):
+                payload = await cmds[name].get_translated_payload(client.tree, translator)
+                desc_locs = payload.get("description_localizations") or {}
+                self.assertIn("en-US", desc_locs, f"{name} missing en-US description")
+                self.assertIn("en-GB", desc_locs, f"{name} missing en-GB description")
+                self.assertIn("zh-CN", desc_locs, f"{name} missing zh-CN description")
+                self.assertIn("zh-TW", desc_locs, f"{name} missing zh-TW description")
+                self.assertIsNone(cjk_re.search(desc_locs["en-US"]), f"{name} en-US description leaked CJK")
+                self.assertLessEqual(len(desc_locs["en-US"]), 100)
+                self.assertLessEqual(len(desc_locs["zh-CN"]), 100)
+
+            tt_payload = await cmds["timetable"].get_translated_payload(client.tree, translator)
+            opts = tt_payload.get("options") or []
+            self.assertEqual(len(opts), 3)
+            en_param_names = [o["name_localizations"]["en-US"] for o in opts]
+            zh_cn_param_names = [o["name_localizations"]["zh-CN"] for o in opts]
+            self.assertEqual(en_param_names, ["option", "date", "private"])
+            self.assertEqual(zh_cn_param_names, ["选项", "指定日期", "仅自己可见"])
+            for o in opts:
+                self.assertIsNone(cjk_re.search(o["description_localizations"]["en-US"]))
+                for ch in o.get("choices") or []:
+                    ch_locs = ch.get("name_localizations") or {}
+                    self.assertIn("en-US", ch_locs)
+                    self.assertIn("zh-CN", ch_locs)
+                    self.assertIsNone(cjk_re.search(ch_locs["en-US"]), f"choice leaked CJK: {ch_locs['en-US']}")
+                    self.assertNotIn("曆", ch_locs["zh-CN"])
+                    self.assertNotIn("課", ch_locs["zh-CN"])
+            await client.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

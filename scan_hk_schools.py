@@ -150,6 +150,10 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
     now_local = get_local_now()
 
     if status == "ics_cycle_ok":
+        merged_off = dict((existing or {}).get("offline_config") or {})
+        merged_off["directory_source"] = "ics_cycle"
+        if entry.get("level"):
+            merged_off["school_level"] = entry.get("level", "")
         db.upsert_school(
             school_key=s_key,
             name=keep_name,
@@ -159,6 +163,7 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             cycle_ics_url=info["cycle_ics_url"],
             events_ics_url=info["events_ics_url"],
             cycle_length=info["cycle_length"],
+            offline_config=merged_off,
         )
         db.update_school_cache(
             s_key,

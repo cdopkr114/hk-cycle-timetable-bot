@@ -7,7 +7,8 @@ VENV_PY="$APP_DIR/.venv/bin/python"
 ENV_FILE="$APP_DIR/.env"
 LOG_FILE="$APP_DIR/bot.log"
 SERVICE_NAME="hk-timetable-bot.service"
-SERVICE_DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME"
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+SERVICE_DEST="$SYSTEMD_USER_DIR/$SERVICE_NAME"
 
 cd "$APP_DIR"
 
@@ -46,11 +47,27 @@ PY
 }
 
 install_service() {
-  mkdir -p "$(dirname "$SERVICE_DEST")"
+  mkdir -p "$SYSTEMD_USER_DIR"
   sed "s|/path/to/hk-cycle-timetable-bot|$APP_DIR|g" \
     "$APP_DIR/deploy/hk-timetable-bot.service.example" > "$SERVICE_DEST"
   systemctl --user daemon-reload
   echo "Installed $SERVICE_DEST"
+}
+
+install_timers() {
+  mkdir -p "$SYSTEMD_USER_DIR"
+  for unit in \
+    hk-timetable-backup.service \
+    hk-timetable-backup.timer \
+    hk-timetable-rescan.service \
+    hk-timetable-rescan.timer
+  do
+    sed "s|/path/to/hk-cycle-timetable-bot|$APP_DIR|g" \
+      "$APP_DIR/deploy/${unit}.example" > "$SYSTEMD_USER_DIR/$unit"
+  done
+  systemctl --user daemon-reload
+  systemctl --user enable --now hk-timetable-backup.timer hk-timetable-rescan.timer
+  echo "Installed & enabled hk-timetable-backup.timer and hk-timetable-rescan.timer"
 }
 
 ACTION="${1:-status}"
@@ -60,6 +77,15 @@ case "$ACTION" in
     ;;
   install-service)
     install_service
+    ;;
+  install-timers)
+    install_timers
+    ;;
+  timers-status)
+    systemctl --user list-timers 'hk-timetable-*' --all --no-pager || true
+    ;;
+  refresh-directory)
+    "$VENV_PY" "$APP_DIR/scan_hk_schools.py" --workers 16
     ;;
   start)
     run_check
@@ -93,7 +119,7 @@ case "$ACTION" in
     "$VENV_PY" -c "from db import TimetableDB; db = TimetableDB(); p = db.backup_to(); db.close(); print('Backup created:', p)"
     ;;
   *)
-    echo "Usage: ./bot_ctl.sh {check|install-service|start|stop|restart|status|logs|backup}"
+    echo "Usage: ./bot_ctl.sh {check|install-service|install-timers|timers-status|start|stop|restart|status|logs|backup|refresh-directory}"
     exit 1
     ;;
 esac

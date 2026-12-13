@@ -190,6 +190,11 @@ class TimetableDB:
                 cur.execute("ALTER TABLE users ADD COLUMN dm_last_pushed_date TEXT NOT NULL DEFAULT ''")
             if "language" not in cols:
                 cur.execute("ALTER TABLE users ADD COLUMN language TEXT NOT NULL DEFAULT 'zh-Hant'")
+            # Clean up retired empty legacy table from pre-v2.2 paid AI API era
+            if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'").fetchone():
+                legacy_cnt = int(cur.execute("SELECT COUNT(*) FROM ai_usage_log").fetchone()[0])
+                if legacy_cnt == 0:
+                    cur.execute("DROP TABLE ai_usage_log")
             self._conn.commit()
 
     def close(self) -> None:
@@ -1067,18 +1072,31 @@ class TimetableDB:
                 if is_exp:
                     cur.execute("DELETE FROM share_codes WHERE code = ?", (sr["code"],))
 
-            # Clean up orphaned schools not referenced by any remaining user or active share code
-            cur.execute(
+            # Clean up orphaned user-created schools not referenced by any remaining user or active share code.
+            # IMPORTANT: Never delete pre-indexed HK directory schools (tagged with `directory_source`).
+            orphan_rows = cur.execute(
                 """
-                DELETE FROM schools
+                SELECT school_key, offline_config_json FROM schools
                 WHERE school_key NOT IN (
                     SELECT DISTINCT school_key FROM users WHERE school_key IS NOT NULL
                     UNION
                     SELECT DISTINCT school_key FROM share_codes WHERE school_key != ''
                 )
                 """
-            )
-            cleaned_schools = cur.rowcount
+            ).fetchall()
+            removable_keys: list[str] = []
+            for row in orphan_rows:
+                off_cfg = _json_loads(row["offline_config_json"], {})
+                if isinstance(off_cfg, dict) and off_cfg.get("directory_source"):
+                    continue
+                removable_keys.append(row["school_key"])
+            cleaned_schools = 0
+            if removable_keys:
+                cur.executemany(
+                    "DELETE FROM schools WHERE school_key = ?",
+                    [(k,) for k in removable_keys],
+                )
+                cleaned_schools = cur.rowcount
             self._conn.commit()
             return {
                 "deleted_users": deleted_users,

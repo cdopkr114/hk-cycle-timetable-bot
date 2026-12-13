@@ -1,0 +1,10 @@
+[Unit]
+Description=HK Cycle Timetable Bot — Daily Online SQLite WAL Backup
+
+[Service]
+Type=oneshot
+Nice=10
+WorkingDirectory=/path/to/hk-cycle-timetable-bot
+ExecStart=/path/to/hk-cycle-timetable-bot/bot_ctl.sh backup
+MemoryHigh=64M
+MemoryMax=96M
