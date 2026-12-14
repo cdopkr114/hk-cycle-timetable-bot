@@ -307,6 +307,46 @@ def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | 
     return None
 
 
+def _decode_response_bytes(raw_bytes: bytes, content_type: str = "") -> str:
+    """Decode HTTP response bytes using declared charset (supporting HK Big5/GBK sites) with safe UTF-8 fallback."""
+    charset = ""
+    m_hdr = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", content_type or "", re.I)
+    if m_hdr:
+        charset = m_hdr.group(1).strip().lower()
+    else:
+        head = raw_bytes[:2048].decode("ascii", errors="ignore")
+        m_meta = re.search(r"<meta[^>]+charset\s*=\s*['\"]?\s*([A-Za-z0-9._-]+)", head, re.I)
+        if m_meta:
+            charset = m_meta.group(1).strip().lower()
+
+    alias_map = {
+        "utf8": "utf-8",
+        "utf-8": "utf-8",
+        "big5": "big5hkscs",
+        "big-5": "big5hkscs",
+        "big5-hkscs": "big5hkscs",
+        "gb2312": "gb18030",
+        "gbk": "gb18030",
+        "gb18030": "gb18030",
+    }
+    norm_cs = alias_map.get(charset, charset)
+    if norm_cs and norm_cs != "utf-8":
+        try:
+            return raw_bytes.decode(norm_cs, errors="replace")
+        except LookupError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        for fb_enc in ("big5hkscs", "gb18030"):
+            try:
+                return raw_bytes.decode(fb_enc)
+            except UnicodeDecodeError:
+                continue
+        return raw_bytes.decode("utf-8", errors="replace")
+
+
 def safe_fetch_text(
     url: str,
     *,
@@ -319,6 +359,7 @@ def safe_fetch_text(
     """
     validated_url = validate_public_https_url(url, resolve_dns=True)
     opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
         _PinnedHTTPSHandler(),
         _SafeRedirectHandler(max_redirects=MAX_REDIRECTS),
     )
@@ -350,7 +391,8 @@ def safe_fetch_text(
                 chunks.append(chunk)
 
             raw_bytes = b"".join(chunks)
-            body = raw_bytes.decode("utf-8", errors="replace")
+            content_type = str(resp.headers.get("Content-Type", ""))
+            body = _decode_response_bytes(raw_bytes, content_type)
             hdr_dict = dict(resp.headers.items())
             blocked = detect_blocked_page(body, status=getattr(resp, "status", 200), headers=hdr_dict)
             if blocked == "cloudflare":
@@ -367,7 +409,7 @@ def safe_fetch_text(
             return SafeFetchResult(
                 final_url=final_url,
                 status=int(getattr(resp, "status", 200)),
-                content_type=str(resp.headers.get("Content-Type", "")),
+                content_type=content_type,
                 body=body,
             )
     except (SSRFBlockedError, FetchBlockedError):
@@ -393,8 +435,10 @@ def safe_fetch_text(
     except urllib.error.URLError as err:
         if isinstance(err.reason, SSRFBlockedError):
             raise err.reason from err
+        if isinstance(err.reason, TimeoutError):
+            raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。") from err
         raise FetchBlockedError("network_error", f"無法連線至目標網站：{err.reason}") from err
-    except (http.client.HTTPException, UnicodeEncodeError, OSError) as err:
-        raise FetchBlockedError("network_error", f"目標網站連線中斷或回應異常：{err}") from err
     except TimeoutError as err:
         raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。") from err
+    except (http.client.HTTPException, UnicodeEncodeError, OSError) as err:
+        raise FetchBlockedError("network_error", f"目標網站連線中斷或回應異常：{err}") from err

@@ -14,9 +14,20 @@ cd "$APP_DIR"
 
 lock_perms() {
   [[ -f "$ENV_FILE" ]] && chmod 600 "$ENV_FILE" || true
-  for dbf in "$APP_DIR/data/timetable.db" "$APP_DIR/data/timetable.db-wal" "$APP_DIR/data/timetable.db-shm"; do
+  local db_rel="data/timetable.db"
+  if [[ -f "$ENV_FILE" ]]; then
+    local env_db
+    env_db="$(grep -E '^DB_PATH=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '"\r' | xargs || true)"
+    [[ -n "$env_db" ]] && db_rel="$env_db"
+  fi
+  local db_abs="$db_rel"
+  [[ "$db_abs" != /* ]] && db_abs="$APP_DIR/$db_abs"
+  for dbf in "$db_abs" "${db_abs}-wal" "${db_abs}-shm"; do
     [[ -f "$dbf" ]] && chmod 600 "$dbf" || true
   done
+  local bk_dir
+  bk_dir="$(dirname "$db_abs")/backups"
+  [[ -d "$bk_dir" ]] && chmod 700 "$bk_dir" || true
 }
 
 rotate_logs() {

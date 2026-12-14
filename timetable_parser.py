@@ -605,13 +605,31 @@ def _extract_inline_room_overrides(
     overrides: dict[str, str] = {}
     cleaned_lines: list[str] = []
 
-    # First check parenthetical/bracketed overrides
+    # First check parenthetical/bracketed overrides:
+    # Only allow space-separated pairs (e.g. 'CHEM R302') inside elective slots
+    # so normal cells like 'MATH (LKW R405)' or 'PE (BOYS GYM)' keep teacher/room intact.
     def _paren_sub(m: re.Match[str]) -> str:
         inner = m.group(1)
-        pairs = re.findall(r"\b([A-Z]{2,6})\s*[:=@\s]\s*([A-Z0-9./-]{2,14})\b", inner)
-        if pairs:
-            for subj, rm in pairs:
-                overrides[subj.upper()] = rm.upper()
+        valid_pairs: list[tuple[str, str]] = []
+        if allow_space_override:
+            for subj, sep, rm in re.findall(
+                r"\b([A-Z]{2,6})\s*([:=@]|\s)\s*([A-Z0-9./-]{2,14})\b", inner
+            ):
+                s_up, r_up = subj.upper(), rm.upper()
+                if sep.strip():
+                    valid_pairs.append((s_up, r_up))
+                elif s_up not in KNOWN_TEACHER_SKIP and (
+                    COMMON_ROOM_RE.match(r_up) or any(ch.isdigit() for ch in r_up)
+                ):
+                    valid_pairs.append((s_up, r_up))
+        else:
+            for subj, rm in re.findall(
+                r"\b([A-Z]{2,6})\s*[:=@]\s*([A-Z0-9./-]{2,14})\b", inner
+            ):
+                valid_pairs.append((subj.upper(), rm.upper()))
+        if valid_pairs:
+            for subj, rm in valid_pairs:
+                overrides[subj] = rm
             return ""
         return m.group(0)
 
@@ -887,13 +905,45 @@ def _parse_elective_legend_table(table: list[list[str | None]]) -> dict[str, lis
             rem = non_empty
 
         if current_group and rem:
-            subj = rem[0].split()[0].upper()
-            teacher = rem[1].upper() if len(rem) > 1 else ""
-            room = rem[2].upper() if len(rem) > 2 else ""
-            # Handle merged "T05 / C.LAB" in rem[1]
-            if "/" in teacher and not room and len(rem) == 2:
-                parts = [p.strip() for p in teacher.split("/", 1)]
-                teacher, room = parts[0], parts[1]
+            subj_raw, extra_rem = _extract_subject_and_remainder(rem[0])
+            subj = subj_raw if subj_raw.isascii() else rem[0].strip()
+            teacher = ""
+            room = ""
+
+            def _fmt_teacher(val: str) -> str:
+                v = val.strip()
+                if not v:
+                    return ""
+                return v.upper() if v.isascii() and not ENG_TITLED_TEACHER_RE.match(v) else v
+
+            def _fmt_room(val: str) -> str:
+                v = val.strip()
+                if not v:
+                    return ""
+                if not v.isascii() or ENG_MULTIWORD_ROOM_RE.search(v) or (
+                    " " in v and any(ch.islower() for ch in v)
+                ):
+                    return v
+                return v.upper()
+
+            if extra_rem and len(rem) == 1:
+                teacher, room, _ = _extract_teacher_room_from_segment(
+                    extra_rem,
+                    teacher="",
+                    room="",
+                    collect_notes=False,
+                )
+            else:
+                if len(rem) > 1:
+                    raw_t = rem[1].strip()
+                    # Handle merged "T05 / C.LAB" in rem[1]
+                    if "/" in raw_t and len(rem) == 2:
+                        parts = [p.strip() for p in raw_t.split("/", 1)]
+                        teacher, room = _fmt_teacher(parts[0]), _fmt_room(parts[1])
+                    else:
+                        teacher = _fmt_teacher(raw_t)
+                if len(rem) > 2:
+                    room = _fmt_room(rem[2])
             groups.setdefault(current_group, [])
             cand_opt = {"subject": subj, "teacher": teacher, "room": room}
             if cand_opt not in groups[current_group]:
@@ -906,10 +956,10 @@ def _extract_metadata_from_text(full_text: str) -> tuple[str, str]:
     """Extract optional class_name and homeroom from PDF header text."""
     class_name = ""
     homeroom = ""
-    m_cls = re.search(r"(?:Class|班別|班級)\s*[:：]\s*([A-Z0-9]{1,6})", full_text, re.I)
+    m_cls = re.search(r"(?:Class|班別|班别|班級|班级)\s*[:：]\s*([A-Z0-9]{1,6})", full_text, re.I)
     if m_cls:
         class_name = m_cls.group(1).upper()
-    m_rm = re.search(r"(?:Homeroom|Home\s*Room|Room|班房)\s*[:：]\s*([A-Z0-9.-]{2,12})", full_text, re.I)
+    m_rm = re.search(r"(?:Homeroom|Home\s*Room|Room|班房|課室|课室)\s*[:：]\s*([A-Z0-9.-]{2,12})", full_text, re.I)
     if m_rm:
         homeroom = m_rm.group(1).upper()
     if not class_name or not homeroom:
@@ -1279,7 +1329,7 @@ def resolve_template_with_electives(
         day_lessons: list[dict[str, Any]] = []
         special_notes: list[str] = []
 
-        for item in items:
+        for item in sorted(items, key=lambda x: int(x["period"])):
             p = int(item["period"])
             raw_subj = str(item["subject"]).strip()
             norm_subj_key = _normalize_group_key(raw_subj)
@@ -1354,7 +1404,7 @@ def resolve_template_with_electives(
 
 
 def _strip_code_fences(raw_text: str) -> str:
-    s = (raw_text or "").strip()
+    s = (raw_text or "").strip().lstrip("\ufeff").strip()
     if s.startswith("```"):
         s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.I | re.S).strip()
         return s

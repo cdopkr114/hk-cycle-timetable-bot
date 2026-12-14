@@ -90,7 +90,9 @@ DEFAULT_SUBJECTS: dict[str, dict[str, str]] = {
     "CS": {"name": "公社", "emoji": "🌏"},
     "CSD": {"name": "公社", "emoji": "🌏"},
     "LS": {"name": "通識/公社", "emoji": "🌏"},
+    "CIV": {"name": "公民教育", "emoji": "🌏"},
     "CES": {"name": "公民經濟與社會", "emoji": "🏛️"},
+    "IH": {"name": "綜合人文", "emoji": "🌐"},
     "L&S": {"name": "生活與社會", "emoji": "🏛️"},
     "LNS": {"name": "生活與社會", "emoji": "🏛️"},
     "PSHE": {"name": "個人社會及人文", "emoji": "🌐"},
@@ -137,6 +139,7 @@ DEFAULT_SUBJECTS: dict[str, dict[str, str]] = {
     "D&T": {"name": "設計與科技", "emoji": "🛠️"},
     "TE": {"name": "科技教育", "emoji": "🛠️"},
     "TL": {"name": "科技與生活", "emoji": "🧵"},
+    "T&L": {"name": "科技與生活", "emoji": "🧵"},
     # Arts, Home Economics & Sports
     "VA": {"name": "視藝", "emoji": "🎨"},
     "ART": {"name": "視藝", "emoji": "🎨"},
@@ -215,8 +218,8 @@ SUBJECT_EN_NAMES: dict[str, str] = {
     "PTH": "Putonghua", "PUT": "Putonghua",
     "FREN": "French", "FRE": "French", "JAP": "Japanese", "JPN": "Japanese", "SPAN": "Spanish", "SPA": "Spanish", "KOR": "Korean",
     "MATH": "Maths", "MAT": "Maths", "MATHS": "Maths", "M1": "Maths (M1)", "M2": "Maths (M2)",
-    "CS": "Citizenship", "CSD": "Citizenship", "LS": "Liberal Studies",
-    "CES": "Citizenship & Econ", "L&S": "Life & Society", "LNS": "Life & Society", "PSHE": "PSHE",
+    "CS": "Citizenship", "CSD": "Citizenship", "LS": "Liberal Studies", "CIV": "Civic Ed.",
+    "CES": "Citizenship & Econ", "IH": "Int. Humanities", "L&S": "Life & Society", "LNS": "Life & Society", "PSHE": "PSHE",
     "CHIS": "Chinese History", "CHIST": "Chinese History", "HIST": "History", "WHIST": "World History",
     "GEOG": "Geography", "GEO": "Geography", "ECON": "Economics", "ECO": "Economics",
     "BAFS": "BAFS", "BAF": "BAFS", "ACC": "Accounting", "ACCT": "Accounting", "BUS": "Business", "BM": "Business Mgmt",
@@ -226,7 +229,7 @@ SUBJECT_EN_NAMES: dict[str, str] = {
     "GS": "General Studies", "GEN": "General Studies", "PH": "Primary Humanities", "PHUM": "Primary Humanities", "HUM": "Humanities",
     "ICT": "ICT", "IT": "IT", "CL": "Computer", "COMP": "Computer", "COM": "Computer",
     "STEAM": "STEAM", "STEM": "STEM", "AI": "AI", "CODE": "Coding", "ROBOT": "Robotics",
-    "DAT": "Design & Tech", "DT": "Design & Tech", "D&T": "Design & Tech", "TE": "Tech Ed.", "TL": "Tech & Living",
+    "DAT": "Design & Tech", "DT": "Design & Tech", "D&T": "Design & Tech", "TE": "Tech Ed.", "TL": "Tech & Living", "T&L": "Tech & Living",
     "VA": "Visual Arts", "ART": "Visual Arts", "ARTD": "Art & Design",
     "MUS": "Music", "MUSIC": "Music", "DRAMA": "Drama", "DRA": "Drama",
     "HE": "Home Econ.", "HEC": "Home Econ.", "HECON": "Home Econ.", "TLF": "Food & Living",
@@ -244,6 +247,8 @@ SUBJECT_EN_NAMES: dict[str, str] = {
 
 _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
     (("常識", "常识"), "GS", "🌐"),
+    (("個人、社會及人文", "個人社會及人文", "个人、社会及人文", "个人社会及人文"), "PSHE", "🌐"),
+    (("綜合人文", "综合人文"), "IH", "🌐"),
     (("小學人文", "小学人文", "人文"), "PH", "🌏"),
     (("小學科學", "小学科学"), "PS", "🔬"),
     (("導修", "导修", "功課", "功课"), "HW", "✏️"),
@@ -251,10 +256,11 @@ _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
     (("成長", "成长"), "MGA", "🌱"),
     (("體育", "体育"), "PE", "👕"),
     (("游泳", "游水"), "SWIM", "🏊"),
-    (("視藝", "视艺", "美術", "美术"), "VA", "🎨"),
+    (("視覺藝術", "视觉艺术", "視藝", "视艺", "美術", "美术"), "VA", "🎨"),
     (("音樂", "音乐"), "MUS", "🎵"),
+    (("科技與生活", "科技与生活"), "T&L", "🧵"),
     (("家政", "烹飪", "烹饪", "食物"), "HE", "🍳"),
-    (("設計", "设计", "科技與生活", "科技与生活"), "DAT", "🛠️"),
+    (("設計", "设计"), "DAT", "🛠️"),
     (("化學", "化学"), "CHEM", "🧪"),
     (("物理",), "PHY", "⚡"),
     (("生物",), "BIO", "🧬"),
@@ -264,11 +270,15 @@ _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
     (("歷史", "历史"), "HIST", "🏛️"),
     (("地理",), "GEOG", "🗺️"),
     (("公民、經濟與社會", "公民經濟與社會", "公民、经济与社会", "公民经济与社会"), "CES", "🏛️"),
+    (("生活與社會", "生活与社会"), "L&S", "🏛️"),
+    (("健康管理", "社會關懷", "社会关怀"), "HMSC", "🩺"),
     (("經濟", "经济"), "ECON", "💹"),
     (("企會財", "企会财", "會計", "会计"), "BAFS", "🧾"),
+    (("公民教育",), "CIV", "🌏"),
     (("公社", "公民", "通識", "通识"), "CS", "🌏"),
     (("中國文學", "中国文学"), "CHIL", "📚"),
     (("英國文學", "英国文学"), "ELIT", "🪶"),
+    (("英語口語", "英语口语", "英文口語", "英文口语"), "ENGO", "🗣️"),
     (("普通話", "普通话"), "PTH", "🗣️"),
     (("數學", "数学"), "MATH", "📐"),
     (("中文", "中國語文", "中国语文"), "CHIN", "📖"),
@@ -292,7 +302,7 @@ HIGHLIGHT_CHAIN_CODES: frozenset[str] = frozenset(
         "PE", "PED", "P.E.", "SPORT", "SWIM",
         "CHEM", "CHE", "PHY", "PHYS", "BIO", "BIOL", "IS", "SCI", "CSCI", "PS", "PSCI", "GS", "PH", "PHUM",
         "ICT", "IT", "CL", "COMP", "STEAM", "STEM", "AI", "DAT", "DT", "D&T",
-        "VA", "ART", "MUS", "MUSIC", "HE", "HEC", "HECON", "TLF", "COOK", "FN", "F&N",
+        "VA", "ART", "MUS", "MUSIC", "HE", "HEC", "HECON", "TL", "T&L", "TLF", "COOK", "FN", "F&N",
         "CHIS", "HIST", "GEOG", "ECON", "BAFS", "M1", "M2", "DRAMA",
     }
 )
@@ -435,7 +445,7 @@ def build_auto_day_reminders(
                 "🎨 Visual Arts today — remember your art supplies & portfolio!",
             )
         )
-    if code_set & {"HE", "HEC", "HECON", "TLF", "COOK", "FN", "F&N", "SEW"}:
+    if code_set & {"HE", "HEC", "HECON", "TL", "T&L", "TLF", "COOK", "FN", "F&N", "SEW"}:
         reminders.append(
             tr(
                 lang,

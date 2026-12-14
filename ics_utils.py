@@ -86,7 +86,18 @@ EXAM_KEYWORDS = (
 )
 _EXAM_WORD_RE = re.compile(r"\b(?:re-?)?exam(?:ination)?s?\b|\bmid-?term\s+test\b|\bterm\s+test\b", re.I)
 _MULTI_CYCLE_RANGE_RE = re.compile(
-    r"\bday\s*(?:[1-9]|1[0-4])\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:[1-9]|1[0-4])\b",
+    r"\bday\s*(?:"
+    r"(?:[1-9]|1[0-4])\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:[1-9]|1[0-4])|"
+    r"(?:VIII|VII|VI|IV|IX|III|II|I|V|X)\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:VIII|VII|VI|IV|IX|III|II|I|V|X)|"
+    r"[A-H]\s*(?:[-–—~]|to|至)\s*(?:day\s*)?[A-H]"
+    r")\b",
+    re.I,
+)
+_PURE_CYCLE_MARKER_RE = re.compile(
+    r"^(?:"
+    r"(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*(?:[1-9]|1[0-4]|VIII|VII|VI|IV|IX|III|II|I|V|X|[A-H])|"
+    r"(?:C(?:ycle)?\s*)?\d{1,2}\s*[-/]\s*(?:VIII|VII|VI|IV|IX|III|II|I|V|X)"
+    r")$",
     re.I,
 )
 
@@ -250,18 +261,32 @@ def _parse_ics_date_value(key_part: str, val_part: str) -> tuple[date | None, bo
     if not m_dt:
         return None, False, False
     y, mo, d, hh, mm, ss, zflag = m_dt.groups()
-    is_utc_tz = (zflag == "Z") or bool(re.search(r"TZID=(?:ETC/)?(?:UTC|GMT)\b", key_up))
+    m_tz = re.search(r'TZID="?([^";:]+)"?', key_part, re.I)
+    tzid_raw = m_tz.group(1).strip() if m_tz else ""
+    tzid_up = tzid_raw.upper()
+    is_utc_tz = (zflag == "Z") or tzid_up in {"UTC", "GMT", "ETC/UTC", "ETC/GMT", "GMT STANDARD TIME"}
     try:
+        ih, im, isec = int(hh), int(mm), int(ss)
+        roll_next = ih == 24 and im == 0 and isec == 0
+        base_d = date(int(y), int(mo), int(d)) + (timedelta(days=1) if roll_next else timedelta(0))
+        if roll_next:
+            ih = 0
         if is_utc_tz:
-            dt_utc = datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss), tzinfo=timezone.utc)
+            dt_utc = datetime(base_d.year, base_d.month, base_d.day, ih, im, isec, tzinfo=timezone.utc)
             dt_local = dt_utc.astimezone(get_tz())
             is_mid = dt_local.hour == 0 and dt_local.minute == 0 and dt_local.second == 0
             return dt_local.date(), False, is_mid
-        ih, im, isec = int(hh), int(mm), int(ss)
-        if ih == 24 and im == 0 and isec == 0:
-            return date(int(y), int(mo), int(d)) + timedelta(days=1), False, True
+        if tzid_raw and tzid_up not in {"ASIA/HONG_KONG", "HKT", "CHINA STANDARD TIME"}:
+            try:
+                src_tz = ZoneInfo(tzid_raw)
+                dt_src = datetime(base_d.year, base_d.month, base_d.day, ih, im, isec, tzinfo=src_tz)
+                dt_local = dt_src.astimezone(get_tz())
+                is_mid = dt_local.hour == 0 and dt_local.minute == 0 and dt_local.second == 0
+                return dt_local.date(), False, is_mid
+            except ZoneInfoNotFoundError:
+                pass
         is_mid = ih == 0 and im == 0 and isec == 0
-        return date(int(y), int(mo), int(d)), False, is_mid
+        return base_d, False, is_mid
     except ValueError:
         return None, False, False
 
@@ -269,7 +294,7 @@ def _parse_ics_date_value(key_part: str, val_part: str) -> tuple[date | None, bo
 def parse_ics_events(raw_ics: str, min_date_iso: str = "2025-09-01") -> list[dict[str, str]]:
     """Parse RFC 5545 iCalendar (.ics) text into inclusive date ranges [{start, end, summary}]."""
     unfolded = re.sub(r"\r?\n[ \t]", "", raw_ics)
-    blocks = re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", unfolded, re.S)
+    blocks = re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", unfolded, re.S | re.I)
     results: list[dict[str, str]] = []
     for block in blocks:
         status = "CONFIRMED"
@@ -336,7 +361,7 @@ def _classify_event_tags(summary: str) -> list[str]:
     is_compressed = any(kw in low for kw in COMPRESSED_KEYWORDS)
     if is_compressed:
         tags.append("compressed")
-    has_holiday_kw = any(kw in low for kw in HOLIDAY_KEYWORDS)
+    has_holiday_kw = any(kw in low for kw in HOLIDAY_KEYWORDS) or bool(_EXPLICIT_HOLIDAY_RE.search(summary))
     if has_holiday_kw and not is_compressed:
         if _EXPLICIT_HOLIDAY_RE.search(summary) or not _NON_HOLIDAY_SCHOOL_EVENT_RE.search(summary):
             tags.append("holiday")
@@ -363,9 +388,9 @@ def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, i
             continue
         day_num: int | None = None
 
-        # Pattern 1: Explicit 'Day 1', 'Cycle Day 3', 'Cycle 2 Day 4'
+        # Pattern 1: Explicit 'Day 1', 'Cycle Day 3', 'Cycle 2 Day 4' (excluding Sports Day / Exam Day etc.)
         m_explicit = re.match(r"^(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*([1-9]|1[0-4])\b", summary, re.I)
-        if m_explicit:
+        if m_explicit and not NON_CYCLE_DAY_RE.search(summary):
             day_num = int(m_explicit.group(1))
         else:
             # Pattern 2: Roman numeral cycle markers such as '1-I', '12-VI', 'C1-IV', 'Day IV'
@@ -404,10 +429,21 @@ def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, i
     return cycle_days
 
 
-def _build_event_ranges(events: list[dict[str, str]]) -> list[dict[str, Any]]:
+def _is_pure_cycle_marker_event(summary: str) -> bool:
+    """Return True if *summary* is solely a bare cycle-day marker (e.g. 'Day 1', 'Cycle 2 Day 3', '1-IV')."""
+    return bool(_PURE_CYCLE_MARKER_RE.fullmatch((summary or "").strip()))
+
+
+def _build_event_ranges(
+    events: list[dict[str, str]],
+    *,
+    exclude_pure_cycle_markers: bool = False,
+) -> list[dict[str, Any]]:
     event_ranges: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for ev in events:
+        if exclude_pure_cycle_markers and _is_pure_cycle_marker_event(ev["summary"]):
+            continue
         key = (ev["start"], ev["end"], ev["summary"])
         if key in seen:
             continue
@@ -521,7 +557,7 @@ def _find_same_origin_calendar_subpages(page_url: str, body_text: str, limit: in
         if not cleaned or cleaned.startswith(("#", "javascript:", "mailto:", "tel:")):
             return
         combined = f"{cleaned.lower()} {label_text.lower()}"
-        if not any(kw in combined for kw in ("school-calendar", "school_calendar", "calendar", "校曆", "行事曆")):
+        if not any(kw in combined for kw in ("school-calendar", "school_calendar", "calendar", "校曆", "校历", "行事曆", "行事历", "學年曆", "学年历")):
             return
         if any(bad in combined for bad in ("login", "eclass", "intranet", "webmail")):
             return

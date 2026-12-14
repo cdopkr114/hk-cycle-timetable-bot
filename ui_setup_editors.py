@@ -310,7 +310,7 @@ class AddLessonModal(discord.ui.Modal):
             default=str(suggested_p),
             placeholder=tr(lang, "填數字 1–16（例如 3）", "Number 1–16 (e.g. 3)"),
             required=True,
-            max_length=3,
+            max_length=8,
         )
         self.subject_input = discord.ui.TextInput(
             placeholder=tr(lang, "例如：CHEM、ENG、MATH 或 自修", "e.g. CHEM, ENG, MATH, or PE"),
@@ -343,7 +343,7 @@ class AddLessonModal(discord.ui.Modal):
             )
             return
 
-        raw_p = re.sub(r"^[pP第]\s*|\s*[節节]$", "", self.period_input.value.strip())
+        raw_p = re.sub(r"^(?:period\s*|[pP第]\s*)|\s*[節节]$", "", self.period_input.value.strip(), flags=re.I)
         if not raw_p.isdigit() or not (1 <= int(raw_p) <= 16):
             await interaction.response.send_message(
                 tr(lang, "⚠️ 節次編號請填 1 到 16 之間的數字哦。", "⚠️ Period number must be between 1 and 16."),

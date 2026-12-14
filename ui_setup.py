@@ -631,7 +631,7 @@ class OfflineCalendarModal(discord.ui.Modal):
         self.cycle_len = discord.ui.TextInput(
             default="6",
             required=True,
-            max_length=2,
+            max_length=10,
         )
         self.anchor_info = discord.ui.TextInput(
             placeholder=tr(
@@ -1199,7 +1199,7 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                 )
                 return
             await interaction.response.defer()
-            raw_txt = (await att.read()).decode("utf-8", errors="replace")
+            raw_txt = (await att.read()).decode("utf-8-sig", errors="replace")
             parsed = parse_ai_json_timetable(raw_txt)
             if not parsed["ok"]:
                 err_s = to_zh_hans(parsed["error"]) if lang == "zh-Hans" else parsed["error"]
@@ -1606,6 +1606,21 @@ def format_date_ranges_text(ranges: list[dict[str, str]] | None) -> str:
     return "\n".join(lines)
 
 
+def _truncate_lines_to_limit(text: str, limit: int = 2000) -> str:
+    """Keep whole lines only so modal defaults never slice a date range mid-line."""
+    if len(text) <= limit:
+        return text
+    kept: list[str] = []
+    total = 0
+    for ln in text.splitlines():
+        add_len = len(ln) + (1 if kept else 0)
+        if total + add_len > limit:
+            break
+        kept.append(ln)
+        total += add_len
+    return "\n".join(kept)
+
+
 class EditOfflineEventsModal(discord.ui.Modal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
@@ -1620,36 +1635,36 @@ class EditOfflineEventsModal(discord.ui.Modal):
 
         self.holidays_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
-            default=format_date_ranges_text(off_cfg.get("holidays"))[:600],
+            default=_truncate_lines_to_limit(format_date_ranges_text(off_cfg.get("holidays")), 2000),
             placeholder=tr(
                 lang,
                 "例如：2026-12-21..2027-01-01 聖誕假期\n2027-02-02 旅行日",
                 "e.g. 2026-12-21..2027-01-01 Christmas\n2027-02-02 School Picnic",
             ),
             required=False,
-            max_length=600,
+            max_length=2000,
         )
         self.exams_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
-            default=format_date_ranges_text(off_cfg.get("exams"))[:600],
+            default=_truncate_lines_to_limit(format_date_ranges_text(off_cfg.get("exams")), 2000),
             placeholder=tr(
                 lang,
                 "例如：2027-01-04..2027-01-15 上學期考試",
                 "e.g. 2027-01-04..2027-01-15 First Term Exam",
             ),
             required=False,
-            max_length=600,
+            max_length=2000,
         )
         self.compressed_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
-            default=format_date_ranges_text(off_cfg.get("compressed"))[:600],
+            default=_truncate_lines_to_limit(format_date_ranges_text(off_cfg.get("compressed")), 2000),
             placeholder=tr(
                 lang,
                 "例如：2026-12-18 聖誕聯歡壓縮課表",
                 "e.g. 2026-12-18 Christmas Party Half-Day",
             ),
             required=False,
-            max_length=600,
+            max_length=2000,
         )
         self.add_item(
             discord.ui.Label(
@@ -1723,6 +1738,8 @@ class EditOfflineEventsModal(discord.ui.Modal):
             off_cfg.pop("directory_source", None)
             orig_skey = school["school_key"]
             target_key = f"fork-{make_school_key(f'{self.user_id}:{orig_skey}')}"
+            if self.db.is_school_shared_or_directory(target_key, exclude_user_id=self.user_id):
+                target_key = f"{target_key}-{secrets.token_hex(3)}"
             self.db.upsert_school(
                 school_key=target_key,
                 name=school["name"],
@@ -2035,7 +2052,7 @@ class DmPushSettingsView(discord.ui.View):
     async def _on_toggle(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         user = self.db.get_user(self.user_id)
-        if user is None or not user.get("cycle_days"):
+        if user is None or not any((user.get("cycle_days") or {}).values()):
             await interaction.response.send_message(
                 tr(
                     lang,
@@ -2082,7 +2099,7 @@ class DmPushSettingsView(discord.ui.View):
     async def _on_select_time(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         user = self.db.get_user(self.user_id)
-        if user is None or not user.get("cycle_days"):
+        if user is None or not any((user.get("cycle_days") or {}).values()):
             await interaction.response.send_message(
                 tr(
                     lang,
@@ -2132,7 +2149,7 @@ class DmPushSettingsView(discord.ui.View):
     async def _on_test_dm(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         user = self.db.get_user(self.user_id)
-        if user is None or not user.get("cycle_days"):
+        if user is None or not any((user.get("cycle_days") or {}).values()):
             await interaction.response.send_message(
                 tr(lang, "請先匯入課表後再測試私訊哦！", "Please import a timetable before sending a test DM!"),
                 ephemeral=True,
@@ -2611,7 +2628,7 @@ class PersonalMenuView(_OwnerScopedSubMenu):
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
-        has_timetable = bool(user and user.get("cycle_days"))
+        has_timetable = bool(user and any((user.get("cycle_days") or {}).values()))
         has_electives = bool(has_timetable and ((user or {}).get("raw_class_template") or {}).get("elective_groups"))
 
         if has_electives:
@@ -2779,7 +2796,7 @@ class ShareBotView(discord.ui.View):
     async def _on_back_more(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
-        has_timetable = bool(user and user.get("cycle_days"))
+        has_timetable = bool(user and any((user.get("cycle_days") or {}).values()))
         content = (
             tr(
                 lang,
@@ -2810,7 +2827,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
-        has_timetable = bool(user and user.get("cycle_days"))
+        has_timetable = bool(user and any((user.get("cycle_days") or {}).values()))
 
         redeem_btn = discord.ui.Button(label=tr(lang, "🔗 輸分享碼", "🔗 Redeem"), style=discord.ButtonStyle.success, row=0)
         redeem_btn.callback = self._on_redeem  # type: ignore[method-assign]
@@ -2871,7 +2888,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
             return
 
         user = self.db.get_user(self.user_id)
-        if not user or not user.get("cycle_days"):
+        if not user or not any((user.get("cycle_days") or {}).values()):
             await interaction.response.send_message(
                 tr(lang, "⚠️ 請先匯入班別課表後再產生分享碼哦！", "⚠️ Please import a timetable before creating a share code!"),
                 ephemeral=True,
@@ -2931,7 +2948,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
     async def _on_export_backup(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         user = self.db.get_user(self.user_id)
-        if not user or not user.get("cycle_days"):
+        if not user or not any((user.get("cycle_days") or {}).values()):
             await interaction.response.send_message(
                 tr(lang, "⚠️ 你尚未匯入課表，暫無可匯出的備份哦。", "⚠️ No timetable imported yet to export."),
                 ephemeral=True,

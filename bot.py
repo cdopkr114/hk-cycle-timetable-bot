@@ -132,6 +132,8 @@ def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str |
         return str(orig_user.id) == str(interaction.user.id)
     if fallback_owner_id:
         return str(interaction.user.id) == str(fallback_owner_id)
+    if bool(getattr(getattr(msg, "flags", None), "ephemeral", False)):
+        return True
     if getattr(interaction, "guild", None) is None:
         ch_type = getattr(getattr(interaction, "channel", None), "type", None)
         if ch_type in (None, discord.ChannelType.private):
@@ -162,6 +164,20 @@ def _get_timetable_menu_options(lang: str = "zh-Hant") -> list[tuple[str, str, s
         ("week", tr(lang, "本周（未來 7 天）", "Next 7 Days"), "📆", tr(lang, "按天分欄速覽未來 7 天活動與課表", "7-day compact overview")),
         ("refresh", tr(lang, "刷新官網校曆", "Refresh Live .ics"), "🔄", tr(lang, "立即直連學校公開日曆源重新抓取最新數據", "Fetch latest school .ics feed")),
     ]
+
+
+async def _edit_or_followup_timetable(
+    interaction: discord.Interaction,
+    *,
+    embed: discord.Embed,
+    view: discord.ui.View,
+    ephemeral: bool,
+) -> None:
+    """Update the timetable card in place, falling back to followup if the original token/message expired."""
+    try:
+        await interaction.edit_original_response(embed=embed, view=view)
+    except discord.HTTPException:
+        await interaction.followup.send(embed=embed, view=view, ephemeral=ephemeral)
 
 
 class PersistentTimetableSelect(discord.ui.Select):
@@ -252,7 +268,8 @@ class PersistentTimetableSelect(discord.ui.Select):
         is_ephemeral = bool(getattr(getattr(select_interaction.message, "flags", None), "ephemeral", False))
         cal_mode = payload.get("calendar_mode")
         user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
-        await select_interaction.edit_original_response(
+        await _edit_or_followup_timetable(
+            select_interaction,
             embed=embed,
             view=PersistentTimetableView(
                 db=self.db,
@@ -266,6 +283,7 @@ class PersistentTimetableSelect(discord.ui.Select):
                 lang=user_lang,
                 timeout=900,
             ),
+            ephemeral=is_ephemeral,
         )
 
 
@@ -350,13 +368,14 @@ class QuickLookupModal(discord.ui.Modal):
         is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
         cal_mode = payload.get("calendar_mode")
         user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
-        await interaction.edit_original_response(
+        await _edit_or_followup_timetable(
+            interaction,
             embed=embed,
             view=PersistentTimetableView(
                 db=self.db,
                 cooldowns=self.cooldowns,
                 owner_id=self.user_id,
-                active_mode="next_school",
+                active_mode=("week" if payload.get("kind") == "week" else "next_school"),
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
@@ -364,6 +383,7 @@ class QuickLookupModal(discord.ui.Modal):
                 lang=user_lang,
                 timeout=900,
             ),
+            ephemeral=is_ephemeral,
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -467,7 +487,8 @@ class PersistentTimetableView(discord.ui.View):
         is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
         cal_mode = payload.get("calendar_mode")
         user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
-        await interaction.edit_original_response(
+        await _edit_or_followup_timetable(
+            interaction,
             embed=embed,
             view=PersistentTimetableView(
                 db=self.db,
@@ -481,6 +502,7 @@ class PersistentTimetableView(discord.ui.View):
                 lang=user_lang,
                 timeout=900,
             ),
+            ephemeral=is_ephemeral,
         )
 
     @discord.ui.button(
@@ -609,7 +631,7 @@ class TimetableBotClient(discord.Client):
         self.tree.on_error = self._on_app_command_error  # type: ignore[method-assign]
         self._synced = False
         self._views_registered = False
-        self._last_backup_ts = 0.0
+        self._last_backup_ts = self.db.latest_backup_mtime()
         self._bg_task: asyncio.Task[Any] | None = None
         self._dm_task: asyncio.Task[Any] | None = None
         self._register_commands()
@@ -800,6 +822,13 @@ class TimetableBotClient(discord.Client):
 
             mode_val = option.value if option is not None else "next_school"
             is_ephemeral = (interaction.guild is not None) if private is None else private
+            if not is_ephemeral and interaction.guild is not None:
+                user_pre = db.get_user(uid)
+                if user_pre is None or (
+                    not user_pre.get("school_key")
+                    and not any((user_pre.get("cycle_days") or {}).values())
+                ):
+                    is_ephemeral = True
 
             if mode_val == "refresh":
                 wait_s = cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
@@ -922,7 +951,32 @@ class TimetableBotClient(discord.Client):
             )
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
-        """Gracefully revive expired or post-restart /setup panels instead of 'did not respond'."""
+        """Gracefully revive expired or post-restart /setup panels & modals instead of 'did not respond'."""
+        if interaction.type is discord.InteractionType.modal_submit:
+            if interaction.response.is_done():
+                return
+            data = getattr(interaction, "data", None) or {}
+            custom_id = str(data.get("custom_id") or "")
+            conn = getattr(self, "_connection", None)
+            view_store = getattr(conn, "_view_store", None) if conn is not None else None
+            if view_store is not None:
+                modals_map = getattr(view_store, "_modals", None)
+                if isinstance(modals_map, dict) and custom_id in modals_map:
+                    return
+            lang = _resolve_interaction_lang(self.db, interaction)
+            try:
+                await interaction.response.send_message(
+                    tr(
+                        lang,
+                        "🔄 **剛才的填表彈窗因機器人剛重啟或超時已失效**，請重新點一次按鈕再送出即可（若還在剪貼簿直接貼上就好）！",
+                        "🔄 **That form expired (or the bot just restarted).** Please tap the button again and resubmit!",
+                    ),
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
+            return
+
         if interaction.type is not discord.InteractionType.component:
             return
         if interaction.response.is_done():

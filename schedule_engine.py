@@ -172,6 +172,7 @@ def discover_school_ics(raw_url: str, *, include_partial: bool = False) -> dict[
         cycle_len = max(cycle_days.values())
         parsed = urllib.parse.urlsplit(final_url)
         host_label = parsed.hostname or "School"
+        inline_events = _build_event_ranges(events, exclude_pure_cycle_markers=True)
         return {
             "source_type": "ics_cycle",
             "school_key": make_school_key(final_url),
@@ -181,9 +182,9 @@ def discover_school_ics(raw_url: str, *, include_partial: bool = False) -> dict[
             "events_ics_url": "",
             "cycle_length": max(2, cycle_len),
             "cycle_days_count": len(cycle_days),
-            "events_count": 0,
+            "events_count": len(inline_events),
             "cycle_days": cycle_days,
-            "event_ranges": [],
+            "event_ranges": inline_events,
         }
 
     candidates = _extract_candidate_ics_urls(final_url, body)
@@ -270,8 +271,11 @@ def discover_school_ics(raw_url: str, *, include_partial: bool = False) -> dict[
 
     probed: list[tuple[str, list[dict[str, str]], dict[str, int]]] = []
     for cand_url in candidates[:4]:
+        cand_to = _remaining_timeout(6, min_needed=1.0)
+        if cand_to is None:
+            break
         try:
-            feed = safe_fetch_text(cand_url, max_bytes=MAX_ICS_BYTES)
+            feed = safe_fetch_text(cand_url, timeout=cand_to, max_bytes=MAX_ICS_BYTES)
         except Exception:
             continue
         if "BEGIN:VCALENDAR" not in feed.body[:1000]:
@@ -317,7 +321,7 @@ def discover_school_ics(raw_url: str, *, include_partial: bool = False) -> dict[
             "找到了公開日曆連結，但裡面沒有包含 `Day 1–N` 循環日資料。"
         )
 
-    cycle_ics_url, _, best_cycle_days = max(cycle_entries, key=lambda x: len(x[2]))
+    cycle_ics_url, cycle_raw_evs, best_cycle_days = max(cycle_entries, key=lambda x: len(x[2]))
     events_ics_url = ""
     best_event_ranges: list[dict[str, Any]] = []
     other_entries = [item for item in probed if item[0] != cycle_ics_url and item[1]]
@@ -327,6 +331,9 @@ def discover_school_ics(raw_url: str, *, include_partial: bool = False) -> dict[
         pick_pool = school_specific or other_entries
         events_ics_url, raw_evs, _ = max(pick_pool, key=lambda x: len(x[1]))
         best_event_ranges = _build_event_ranges(raw_evs)
+    else:
+        # Single-feed combined calendar (both Day 1..N and school holidays/exams/compressed days in one .ics)
+        best_event_ranges = _build_event_ranges(cycle_raw_evs, exclude_pure_cycle_markers=True)
 
     title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
     page_title = _clean_school_title(title_m.group(1)) if title_m else ""
@@ -583,7 +590,8 @@ def sync_school_calendar(
 
     try:
         cycle_res = safe_fetch_text(cycle_url, max_bytes=MAX_ICS_BYTES)
-        cycle_days = _extract_cycle_days_from_events(parse_ics_events(cycle_res.body))
+        parsed_cycle_evs = parse_ics_events(cycle_res.body)
+        cycle_days = _extract_cycle_days_from_events(parsed_cycle_evs)
         if not cycle_days and cached_days:
             cycle_days = cached_days
 
@@ -597,6 +605,10 @@ def sync_school_calendar(
             except Exception:
                 # Keep cached events while still saving freshly fetched cycle_days
                 event_ranges = cached_events
+        else:
+            inline_ev = _build_event_ranges(parsed_cycle_evs, exclude_pure_cycle_markers=True)
+            if inline_ev or not cached_events:
+                event_ranges = inline_ev
 
         synced_local = get_local_now().strftime("%Y-%m-%d %H:%M HKT")
         db.update_school_cache(
@@ -693,6 +705,10 @@ def parse_date_ranges_text(
             d2 = parse_flexible_date(m.group(2))
             if d2 < d1:
                 d1, d2 = d2, d1
+            if (d2 - d1).days > 180:
+                if strict:
+                    raise ValueError(f"日期區間 `{d1}..{d2}` 超過 180 天上限，請檢查年份是否輸入有誤。")
+                d2 = d1 + timedelta(days=180)
             lbl = (m.group(3) or default_label).strip()
             items.append({"start": d1.isoformat(), "end": d2.isoformat(), "label": lbl})
             continue
@@ -723,20 +739,24 @@ def expand_date_ranges(ranges: list[dict[str, str]], max_days_per_range: int = 6
     return sorted(dates)
 
 
-def _build_date_lookup(ranges: list[dict[str, str]]) -> dict[str, list[str]]:
+def _build_date_lookup(ranges: list[dict[str, str]], *, max_days_per_range: int = 180) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for r in ranges:
-        try:
-            cur = date.fromisoformat(r["start"])
-            end = date.fromisoformat(r["end"])
-        except Exception:
+        cur = _safe_parse_date(r.get("start"))
+        end = _safe_parse_date(r.get("end"))
+        if cur is None or end is None:
             continue
+        if end < cur:
+            cur, end = end, cur
         lbl = str(r.get("label") or "").strip()
-        while cur <= end:
-            out.setdefault(cur.isoformat(), [])
-            if lbl and lbl not in out[cur.isoformat()]:
-                out[cur.isoformat()].append(lbl)
+        steps = 0
+        while cur <= end and steps < max_days_per_range:
+            iso_c = cur.isoformat()
+            out.setdefault(iso_c, [])
+            if lbl and lbl not in out[iso_c]:
+                out[iso_c].append(lbl)
             cur += timedelta(days=1)
+            steps += 1
     return out
 
 
@@ -767,13 +787,15 @@ def _prepare_calendar_context(
     ics_compressed_dates: set[str] = set()
     ics_event_map: dict[str, list[str]] = {}
     for ev in ics_events or []:
-        try:
-            cur = date.fromisoformat(ev["start"])
-            end = date.fromisoformat(ev["end"])
-        except Exception:
+        cur = _safe_parse_date(ev.get("start"))
+        end = _safe_parse_date(ev.get("end"))
+        if cur is None or end is None:
             continue
+        if end < cur:
+            cur, end = end, cur
         ev_tags = set(ev.get("tags") or [])
-        while cur <= end:
+        steps = 0
+        while cur <= end and steps < 180:
             iso_c = cur.isoformat()
             ics_event_map.setdefault(iso_c, []).append(ev["summary"])
             if "holiday" in ev_tags:
@@ -783,6 +805,7 @@ def _prepare_calendar_context(
             if "compressed" in ev_tags:
                 ics_compressed_dates.add(iso_c)
             cur += timedelta(days=1)
+            steps += 1
 
     def _is_school_day(d: date) -> bool:
         iso_d = d.isoformat()
@@ -1107,7 +1130,7 @@ def get_day_info(
     iso = d.isoformat()
     school_cfg = config.get("school") or {}
     calendar_mode = school_cfg.get("calendar_mode", "ics")
-    offline_cfg = config.get("offline_config") or {}
+    offline_cfg = config.get("offline_config") or school_cfg.get("offline_config") or {}
     calibration = config.get("calibration")
     cal_data = cal if cal is not None else sync_calendar(config, force=False)
     event_ranges = cal_data.get("event_ranges") or []
@@ -1118,6 +1141,7 @@ def get_day_info(
     is_cal_active = bool(cal_anchor_parsed is not None and d >= cal_anchor_parsed)
 
     calibration_applied = False
+    effective_label_mode = calendar_mode
     if calendar_mode == "weekly":
         cycle_day, events, tags = compute_weekly_day(
             d,
@@ -1145,6 +1169,7 @@ def get_day_info(
     elif calendar_mode == "snapshot":
         if is_cal_suspended or is_cal_active:
             if offline_cfg.get("anchor_week") or (calibration and calibration.get("anchor_week")):
+                effective_label_mode = "odd_even"
                 cycle_day, events, tags = compute_odd_even_day(
                     d,
                     offline_cfg,
@@ -1168,7 +1193,7 @@ def get_day_info(
             calibration_applied = True
         else:
             cycle_days = cal_data.get("cycle_days") or {}
-            if cycle_days:
+            if iso in cycle_days:
                 cycle_day = cycle_days.get(iso)
                 events = []
                 tags = set()
@@ -1178,20 +1203,38 @@ def get_day_info(
                         tags.update(ev.get("tags") or [])
                 if "holiday" in tags or "exam" in tags:
                     cycle_day = None
+                if offline_cfg.get("anchor_week"):
+                    effective_label_mode = "odd_even"
             elif offline_cfg.get("anchor_week"):
+                effective_label_mode = "odd_even"
                 cycle_day, events, tags = compute_odd_even_day(
                     d,
                     offline_cfg,
                     calibration=None,
                     ics_events=event_ranges,
                 )
-            else:
+            elif offline_cfg.get("anchor_date"):
+                snap_off = {
+                    **offline_cfg,
+                    "cycle_length": offline_cfg.get("cycle_length")
+                    or school_cfg.get("cycle_length")
+                    or len(config.get("cycle_days") or {})
+                    or 6,
+                }
                 cycle_day, events, tags = compute_offline_cycle_day(
                     d,
-                    offline_cfg,
+                    snap_off,
                     calibration=None,
                     ics_events=event_ranges,
                 )
+            else:
+                cycle_day = None
+                events = []
+                tags = set()
+                for ev in event_ranges:
+                    if ev["start"] <= iso <= ev["end"]:
+                        events.append(ev["summary"])
+                        tags.update(ev.get("tags") or [])
     elif is_cal_suspended or is_cal_active:
         # Typhoon / Black Rain manual calibration overrides .ics on suspended_dates and from anchor_date onward
         cycle_day, events, tags = compute_offline_cycle_day(
@@ -1232,7 +1275,7 @@ def get_day_info(
         "weekday": weekday_name(d.weekday(), lang),
         "is_weekend": is_weekend,
         "cycle_day": cycle_day,
-        "cycle_label": format_cycle_slot_label(cycle_day, calendar_mode, lang=lang),
+        "cycle_label": format_cycle_slot_label(cycle_day, effective_label_mode, lang=lang),
         "events": loc_events,
         "is_holiday": is_holiday,
         "is_compressed": is_compressed,
@@ -1293,7 +1336,7 @@ def find_next_school_day(
                 "intervening_events": intervening[:3],
                 "not_found": False,
             }
-        if cand_info["events"] and not cand_info["is_holiday"]:
+        if cand_info["events"] and not cand_info["is_weekend"]:
             intervening.append(
                 {
                     "short_date": cand_info["date"][5:],
@@ -1403,9 +1446,14 @@ def compute_live_lesson_status(
 
     def _brief(item: dict[str, Any]) -> str:
         subj = str(item.get("subject") or "")
-        disp_subj = to_zh_hans(subj) if norm_lang == "zh-Hans" else subj
         meta = lookup_subject_meta(subj, subj_map, lang=norm_lang)
         zh = str(meta.get("name") or "")
+        if norm_lang == "zh-Hans":
+            disp_subj = to_zh_hans(subj)
+        elif norm_lang == "en" and re.search(r"[\u4e00-\u9fff]", subj) and zh:
+            disp_subj = zh
+        else:
+            disp_subj = subj
         same_name = to_zh_hans(zh).upper() == to_zh_hans(disp_subj).upper()
         label = f"P{item['period']} {disp_subj}" + (f" {zh}" if zh and not same_name else "")
         room = str(item.get("room") or "").strip()
@@ -1827,7 +1875,8 @@ def build_user_schedule_payload(
     Returns (payload, runtime_config). runtime_config is None if user has no profile yet.
     """
     user = db.get_user(discord_user_id)
-    if user is None or (not user.get("school_key") and not user.get("cycle_days")):
+    has_lessons = bool(user and any((user.get("cycle_days") or {}).values()))
+    if user is None or (not user.get("school_key") and not has_lessons):
         return {"kind": "unconfigured", "language": normalize_lang((user or {}).get("language"))}, None
 
     school = db.get_school(user["school_key"]) if user.get("school_key") else None
@@ -1874,7 +1923,7 @@ def build_user_schedule_payload(
     payload["calendar_mode"] = (
         school.get("calendar_mode", "offline")
         if school is not None
-        else ("timetable_only" if user.get("cycle_days") else "unconfigured")
+        else ("timetable_only" if has_lessons else "unconfigured")
     )
     payload["has_live_ics"] = has_live_ics
     return payload, runtime_cfg

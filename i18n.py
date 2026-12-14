@@ -249,7 +249,7 @@ def localize_event_text(text: str, lang: str | None = "zh-Hant") -> str:
     if "颱風／黑雨／特別停課校準日" in text:
         return "🌀 Typhoon / Black Rain Suspension"
     m_paren = re.search(r"\(([A-Za-z0-9 '&.,/-]{3,})\)", text)
-    if m_paren:
+    if m_paren and re.search(r"[\u4e00-\u9fff]", text[:m_paren.start()]):
         return m_paren.group(1).strip()
     exact_map = {
         "學校假期": "School Holiday",

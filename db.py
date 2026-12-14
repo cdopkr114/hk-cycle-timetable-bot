@@ -304,9 +304,9 @@ class TimetableDB:
         name: str = "",
         short_name: str = "",
         calendar_mode: str = "ics",
-        calendar_page_url: str = "",
-        cycle_ics_url: str = "",
-        events_ics_url: str = "",
+        calendar_page_url: str | None = None,
+        cycle_ics_url: str | None = None,
+        events_ics_url: str | None = None,
         cycle_length: int = 6,
         offline_config: dict[str, Any] | None = None,
         cache_ttl_seconds: int = 21600,
@@ -328,9 +328,9 @@ class TimetableDB:
                         name,
                         short_name,
                         calendar_mode,
-                        calendar_page_url,
-                        cycle_ics_url,
-                        events_ics_url,
+                        calendar_page_url or "",
+                        cycle_ics_url or "",
+                        events_ics_url or "",
                         int(cycle_length),
                         _json_dumps(offline_config or {}),
                         int(cache_ttl_seconds),
@@ -338,6 +338,14 @@ class TimetableDB:
                     ),
                 )
             else:
+                next_page_url = existing["calendar_page_url"] if calendar_page_url is None else calendar_page_url
+                if cycle_ics_url is not None:
+                    next_cycle_url = cycle_ics_url
+                elif calendar_mode in ("offline", "weekly", "odd_even"):
+                    next_cycle_url = ""
+                else:
+                    next_cycle_url = existing["cycle_ics_url"]
+                next_events_url = existing["events_ics_url"] if events_ics_url is None else events_ics_url
                 self._conn.execute(
                     """
                     UPDATE schools
@@ -357,9 +365,9 @@ class TimetableDB:
                         name or existing["name"],
                         short_name or existing["short_name"],
                         calendar_mode,
-                        calendar_page_url or existing["calendar_page_url"],
-                        cycle_ics_url if calendar_mode != "offline" else existing["cycle_ics_url"],
-                        events_ics_url or existing["events_ics_url"],
+                        next_page_url,
+                        next_cycle_url,
+                        next_events_url,
                         int(cycle_length),
                         _json_dumps(offline_config if offline_config is not None else existing["offline_config"]),
                         int(cache_ttl_seconds),
@@ -1045,7 +1053,12 @@ class TimetableDB:
             ).fetchone()
             if row is None:
                 return None
-            expires_at = datetime.fromisoformat(row["expires_at"])
+            try:
+                expires_at = datetime.fromisoformat(row["expires_at"])
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
             if expires_at < datetime.now(timezone.utc):
                 return None
             self._conn.execute(
@@ -1071,7 +1084,10 @@ class TimetableDB:
             expired_codes: list[str] = []
             for r in rows:
                 try:
-                    if datetime.fromisoformat(r["expires_at"]) < ref_now:
+                    exp_dt = datetime.fromisoformat(r["expires_at"])
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    if exp_dt < ref_now:
                         expired_codes.append(r["code"])
                 except Exception:
                     expired_codes.append(r["code"])
@@ -1142,7 +1158,10 @@ class TimetableDB:
             sc_rows = cur.execute("SELECT code, expires_at FROM share_codes").fetchall()
             for sr in sc_rows:
                 try:
-                    is_exp = datetime.fromisoformat(sr["expires_at"]) < now_utc
+                    exp_dt = datetime.fromisoformat(sr["expires_at"])
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    is_exp = exp_dt < now_utc
                 except Exception:
                     is_exp = True
                 if is_exp:
@@ -1183,10 +1202,29 @@ class TimetableDB:
 
     # ---------- Safe online WAL backup ----------
 
+    def latest_backup_mtime(self, dest_dir: Path | str | None = None) -> float:
+        """Return the mtime of the newest existing SQLite backup file, or 0.0 if none exist."""
+        target_dir = Path(dest_dir) if dest_dir is not None else (self.db_path.parent / "backups")
+        if not target_dir.exists():
+            return 0.0
+        latest = 0.0
+        for p in target_dir.glob("timetable-*.db"):
+            try:
+                mt = p.stat().st_mtime
+                if mt > latest:
+                    latest = mt
+            except OSError:
+                continue
+        return latest
+
     def backup_to(self, dest_dir: Path | str | None = None, *, keep_count: int = 7) -> Path:
         """Create a consistent online SQLite backup snapshot and prune old backups."""
         target_dir = Path(dest_dir) if dest_dir is not None else (self.db_path.parent / "backups")
         target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         backup_path = target_dir / f"timetable-{stamp}.db"
         suffix_idx = 1

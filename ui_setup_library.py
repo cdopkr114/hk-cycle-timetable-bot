@@ -8,6 +8,7 @@ School calendar library & immutable snapshot UI views/modals (extracted from ui_
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import discord
@@ -294,7 +295,9 @@ class UploadCalendarJsonModal(discord.ui.Modal):
             return
 
         await interaction.response.defer()
-        raw_txt = (await att.read()).decode("utf-8", errors="replace")
+        raw_bytes = await att.read()
+        raw_txt = raw_bytes.decode("utf-8-sig", errors="replace")
+        file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         res = validate_calendar_json_with_weekday_crosscheck(
             raw_txt,
             default_source_url=self.source_url_input.value,
@@ -313,8 +316,10 @@ class UploadCalendarJsonModal(discord.ui.Modal):
             return
 
         draft = res["draft"]
+        draft["source_sha256"] = file_sha256
         existing = self.db.find_snapshot_by_exact_source(
             source_url=draft["source_url"],
+            source_sha256=file_sha256,
             academic_year=draft["academic_year"],
         )
         preview = build_snapshot_preview_text(
@@ -587,7 +592,16 @@ class SnapshotPreviewConfirmView(discord.ui.View):
             await interaction.response.send_message(tr(lang, "只有本人可以確認哦。", "Only the owner can confirm."), ephemeral=True)
             return
         adopted = self.db.adopt_calendar_snapshot(self.user_id, self.existing_match["snapshot_id"])
-        assert adopted is not None
+        if adopted is None:
+            await interaction.response.send_message(
+                tr(
+                    lang,
+                    "⚠️ 該校曆快照剛才已被移除，請改點綠色按鈕存入新快照！",
+                    "⚠️ That snapshot is no longer available — tap the green button to save a fresh snapshot!",
+                ),
+                ephemeral=True,
+            )
+            return
         snap, _ = adopted
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
@@ -620,7 +634,16 @@ class SnapshotPreviewConfirmView(discord.ui.View):
             initial_adopt_count=0,
         )
         adopted = self.db.adopt_calendar_snapshot(self.user_id, snap["snapshot_id"])
-        assert adopted is not None
+        if adopted is None:
+            await interaction.response.send_message(
+                tr(
+                    lang,
+                    "⚠️ 套用校曆快照時遇到異常，請重新點一次按鈕或搜尋校曆庫套用。",
+                    "⚠️ Could not apply the snapshot right now — please try again or search the library.",
+                ),
+                ephemeral=True,
+            )
+            return
         snap, _ = adopted
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(

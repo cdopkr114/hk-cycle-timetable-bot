@@ -2563,6 +2563,596 @@ class TestUIAndBot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_round6_network_ics_db_calendar_and_parser_fixes(self) -> None:
+        import json
+        import os
+        import stat
+        import urllib.error
+        from datetime import date, timezone as _tz
+        from pathlib import Path
+        from calendar_parser import validate_calendar_json_with_weekday_crosscheck
+        from hk_holidays import lookup_subject_meta
+        from i18n import localize_event_text
+        from ics_utils import (
+            _classify_event_tags,
+            _extract_cycle_days_from_events,
+            _find_same_origin_calendar_subpages,
+            _parse_ics_date_value,
+            parse_ics_events,
+        )
+        from schedule_engine import (
+            build_user_schedule_payload,
+            compute_live_lesson_status,
+            discover_school_ics,
+            find_next_school_day,
+            get_day_info,
+            parse_date_ranges_text,
+            sync_school_calendar,
+            _build_date_lookup,
+        )
+        from ssrf_guard import FetchBlockedError, _decode_response_bytes, safe_fetch_text
+        from timetable_parser import (
+            _extract_metadata_from_text,
+            _parse_elective_legend_table,
+            _parse_lesson_cell,
+            parse_ai_json_timetable,
+            resolve_template_with_electives,
+        )
+
+        hkt = timezone(timedelta(hours=8))
+
+        # #4: Big5 HTML decoding & reachable TimeoutError mapping
+        big5_html = '<html><head><meta charset="big5"></head><body>香港中學行事曆</body></html>'.encode("big5")
+        self.assertIn("香港中學行事曆", _decode_response_bytes(big5_html, "text/html"))
+
+        with patch("ssrf_guard._resolve_and_verify_public_ips", return_value=[(2, "93.184.216.34")]):
+            with patch("urllib.request.OpenerDirector.open", side_effect=TimeoutError("read timed out")):
+                with self.assertRaises(FetchBlockedError) as ctx_t1:
+                    safe_fetch_text("https://example.edu.hk/cal.ics")
+            self.assertEqual(ctx_t1.exception.reason_code, "timeout")
+            with patch(
+                "urllib.request.OpenerDirector.open",
+                side_effect=urllib.error.URLError(TimeoutError("connect timed out")),
+            ):
+                with self.assertRaises(FetchBlockedError) as ctx_t2:
+                    safe_fetch_text("https://example.edu.hk/cal.ics")
+            self.assertEqual(ctx_t2.exception.reason_code, "timeout")
+
+        # #7 & #24c: IANA TZID conversion, case-insensitive VEVENT, Simplified holidays, Day A-F & Sports Day rejection, Simplified subpage
+        self.assertEqual(_parse_ics_date_value('DTSTART;TZID="America/New_York"', "20260901T200000")[0], date(2026, 9, 2))
+        lower_ics = (
+            "begin:vcalendar\r\nbegin:vevent\r\n"
+            "dtstart;value=date:20260908\r\ndtend;value=date:20260909\r\nsummary:Day 4\r\n"
+            "end:vevent\r\nend:vcalendar\r\n"
+        )
+        self.assertEqual(parse_ics_events(lower_ics)[0]["summary"], "Day 4")
+        self.assertIn("holiday", _classify_event_tags("教师发展日"))
+        self.assertIn("holiday", _classify_event_tags("School Off"))
+        cyc_clean = _extract_cycle_days_from_events(
+            [
+                {"start": "2026-09-02", "end": "2026-09-02", "summary": "Day A - Day F"},
+                {"start": "2026-09-03", "end": "2026-09-03", "summary": "Day 1 of Sports Day"},
+                {"start": "2026-09-04", "end": "2026-09-04", "summary": "Day 3"},
+            ]
+        )
+        self.assertEqual(cyc_clean, {"2026-09-04": 3})
+        subpages = _find_same_origin_calendar_subpages(
+            "https://example.edu.hk/",
+            '<a href="/sc/cal.html">学校校历</a>',
+        )
+        self.assertIn("https://example.edu.hk/sc/cal.html", subpages)
+
+        # #1 & #22: Single-feed combined .ics extracts both cycle_days and non-cycle events; Phase 3 respects budget
+        combined_ics = (
+            "BEGIN:VCALENDAR\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260902\r\nDTEND;VALUE=DATE:20260903\r\nSUMMARY:Day 1\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260903\r\nDTEND;VALUE=DATE:20260904\r\nSUMMARY:Day 2\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260904\r\nDTEND;VALUE=DATE:20260905\r\nSUMMARY:Day 3\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260907\r\nDTEND;VALUE=DATE:20260908\r\nSUMMARY:Day 4\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260908\r\nDTEND;VALUE=DATE:20260909\r\nSUMMARY:Day 5\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260909\r\nDTEND;VALUE=DATE:20260910\r\nSUMMARY:Day 6\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261015\r\nDTEND;VALUE=DATE:20261016\r\nSUMMARY:Sports Day\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        with patch("ssrf_guard._resolve_and_verify_public_ips", return_value=[(2, "93.184.216.34")]):
+            with patch(
+                "schedule_engine.safe_fetch_text",
+                return_value=types.SimpleNamespace(
+                    body=combined_ics,
+                    final_url="https://example.edu.hk/combined.ics",
+                    content_type="text/calendar",
+                ),
+            ):
+                disc = discover_school_ics("https://example.edu.hk/combined.ics")
+        self.assertEqual(disc["source_type"], "ics_cycle")
+        self.assertEqual(disc["cycle_days_count"], 6)
+        self.assertEqual(disc["events_count"], 1)
+        self.assertEqual(disc["event_ranges"][0]["summary"], "Sports Day")
+
+        self.db.upsert_school(
+            school_key="single-feed-sch",
+            name="Combined Feed College",
+            short_name="CFC",
+            calendar_mode="ics",
+            cycle_ics_url="https://example.edu.hk/combined.ics",
+            events_ics_url="",
+            cycle_length=6,
+        )
+        with patch(
+            "schedule_engine.safe_fetch_text",
+            return_value=types.SimpleNamespace(body=combined_ics),
+        ):
+            s_res = sync_school_calendar(self.db, "single-feed-sch", force=True)
+        self.assertTrue(s_res["live_ok"])
+        self.assertEqual(s_res["event_ranges_count"], 1)
+
+        # #22: Phase 3 budget caps candidate probing when deadline is already reached
+        html_many = "".join(f'<a href="/cal{i}.ics">Cal {i}</a>' for i in range(4))
+        probe_calls: list[str] = []
+        clock_vals = iter([0.0, 0.5, 19.8, 20.5, 21.0, 22.0, 23.0])
+
+        def _budget_fetch(url: str, **kwargs):
+            probe_calls.append(url)
+            if url.endswith("/"):
+                return types.SimpleNamespace(body=html_many, final_url=url, content_type="text/html")
+            return types.SimpleNamespace(body="BEGIN:VCALENDAR\r\nEND:VCALENDAR", final_url=url, content_type="text/calendar")
+
+        with patch("ssrf_guard._resolve_and_verify_public_ips", return_value=[(2, "93.184.216.34")]):
+            with patch("schedule_engine.safe_fetch_text", side_effect=_budget_fetch):
+                with patch("schedule_engine.time.monotonic", side_effect=lambda: next(clock_vals, 25.0)):
+                    with self.assertRaises(ValueError):
+                        discover_school_ics("https://example.edu.hk/")
+        self.assertLessEqual(len(probe_calls), 2)
+
+        # #6: 180-day span cap & malformed date immunity
+        clamped = parse_date_ranges_text("2026-01-01..2099-12-31 Long Span")
+        self.assertEqual(len(clamped), 1)
+        self.assertEqual(clamped[0]["end"], "2026-06-30")
+        lookup = _build_date_lookup(
+            [
+                {"start": "2026-01-01", "end": "2099-12-31", "label": "Spam"},
+                {"start": "not-a-date", "end": "also-bad", "label": "Broken"},
+            ]
+        )
+        self.assertLessEqual(len(lookup), 181)
+
+        # #3 & #21: Snapshot falls back to anchor outside explicit cycle_days, and formats odd_even labels properly
+        cfg_snap_off = {
+            "school": {
+                "calendar_mode": "snapshot",
+                "cycle_length": 6,
+                "offline_config": {"anchor_date": "2026-09-02", "anchor_day": 1, "use_hk_holidays": True},
+            },
+            "cycle_days": {"1": [{"period": 1, "subject": "ENG"}]},
+        }
+        info_snap_fb = get_day_info(cfg_snap_off, date(2026, 9, 4), {"cycle_days": {"2026-09-02": 1}, "event_ranges": []})
+        self.assertEqual(info_snap_fb["cycle_day"], 3)
+
+        cfg_snap_oe = {
+            "school": {
+                "calendar_mode": "snapshot",
+                "cycle_length": 10,
+                "offline_config": {"anchor_date": "2026-09-07", "anchor_week": "A", "use_hk_holidays": True},
+            },
+            "cycle_days": {"8": [{"period": 1, "subject": "MATH"}]},
+        }
+        info_snap_oe = get_day_info(cfg_snap_oe, date(2026, 9, 16), {"cycle_days": {"2026-09-16": 8}, "event_ranges": []})
+        self.assertEqual(info_snap_oe["cycle_day"], 8)
+        self.assertIn("Week B", info_snap_oe["cycle_label"])
+
+        # #17 & #2b: upsert_school clears stale URLs on explicit "" / offline switch, naive expires_at safe, backup dir 700
+        self.db.upsert_school(
+            school_key="url-clear-sch",
+            name="Clear URL College",
+            short_name="CUC",
+            calendar_mode="ics",
+            cycle_ics_url="https://example.edu.hk/cycle.ics",
+            events_ics_url="https://example.edu.hk/events.ics",
+            cycle_length=6,
+        )
+        # Omitting preserves existing URLs
+        self.db.upsert_school(school_key="url-clear-sch", name="Clear URL College", short_name="CUC", calendar_mode="ics", cycle_length=6)
+        self.assertEqual(self.db.get_school("url-clear-sch")["events_ics_url"], "https://example.edu.hk/events.ics")
+        # Explicit "" clears stale events_ics_url
+        self.db.upsert_school(school_key="url-clear-sch", name="Clear URL College", short_name="CUC", calendar_mode="ics", events_ics_url="", cycle_length=6)
+        self.assertEqual(self.db.get_school("url-clear-sch")["events_ics_url"], "")
+        # Switching to offline clears cycle_ics_url
+        self.db.upsert_school(school_key="url-clear-sch", name="Clear URL College", short_name="CUC", calendar_mode="offline", cycle_length=6)
+        self.assertEqual(self.db.get_school("url-clear-sch")["cycle_ics_url"], "")
+
+        # Naive expires_at timestamp in share_codes handled without TypeError
+        self.db._conn.execute(
+            "INSERT INTO share_codes(code, creator_user_id, school_key, payload_json, use_count, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, 0, ?, ?)",
+            ("HK-NAIV-01", "u_n", "", '{"template":{}}', "2026-01-01T00:00:00", "2099-01-01T00:00:00"),
+        )
+        self.db._conn.commit()
+        self.assertIsNotNone(self.db.redeem_share_code("HK-NAIV-01"))
+        self.db.prune_expired_share_codes()
+
+        bk_dir = Path(self.tmpdir.name) / "bk_perms"
+        self.db.backup_to(bk_dir)
+        self.assertEqual(stat.S_IMODE(os.stat(bk_dir).st_mode), 0o700)
+        self.assertGreater(self.db.latest_backup_mtime(bk_dir), 0.0)
+
+        # #18: localize_event_text keeps pure-English parenthetical text intact while localizing bilingual strings
+        self.assertEqual(
+            localize_event_text("Christmas Party (Compressed Timetable)", "en"),
+            "Christmas Party (Compressed Timetable)",
+        )
+        self.assertEqual(localize_event_text("聖誕聯歡 (Christmas Party)", "en"), "Christmas Party")
+
+        # #19: Full HK subject metadata & fallback ordering
+        self.assertEqual(lookup_subject_meta("視覺藝術", lang="en")["name"], "Visual Arts")
+        self.assertEqual(lookup_subject_meta("英語口語", lang="en")["name"], "Eng. Oral")
+        self.assertEqual(lookup_subject_meta("綜合人文", lang="en")["name"], "Int. Humanities")
+        self.assertEqual(lookup_subject_meta("科技與生活", lang="en")["name"], "Tech & Living")
+        self.assertEqual(lookup_subject_meta("健康管理與社會關懷", lang="en")["name"], "Health Mgmt")
+        self.assertEqual(lookup_subject_meta("公民教育", lang="en")["name"], "Civic Ed.")
+
+        # #23 & #16b: calendar_parser weekly max_slot=5, odd_even Week A/B, anchor_date without anchor_day, source_url sanitize, personal backup redirect
+        wk_bad = validate_calendar_json_with_weekday_crosscheck(
+            json.dumps(
+                {
+                    "school_name": "Example Primary",
+                    "academic_year": "2026-27",
+                    "calendar_mode": "weekly",
+                    "cycle_length": 5,
+                    "cycle_days": {"2026-09-02": 6},
+                    "weekday_checks": [{"date": "2026-09-02", "weekday": "Wed"}],
+                }
+            )
+        )
+        self.assertFalse(wk_bad["ok"])
+
+        oe_ab = validate_calendar_json_with_weekday_crosscheck(
+            json.dumps(
+                {
+                    "school_name": "Example OE College",
+                    "academic_year": "2026-27",
+                    "calendar_mode": "odd_even",
+                    "cycle_length": 10,
+                    "source_url": "javascript:alert(1)",
+                    "cycle_days": {"2026-09-02": "Week A", "2026-09-09": "Week B"},
+                    "weekday_checks": [{"date": "2026-09-02", "weekday": "Wed"}],
+                }
+            )
+        )
+        self.assertTrue(oe_ab["ok"], oe_ab.get("error"))
+        self.assertEqual(oe_ab["draft"]["calendar_payload"]["cycle_days"]["2026-09-02"], 3)
+        self.assertEqual(oe_ab["draft"]["calendar_payload"]["cycle_days"]["2026-09-09"], 8)
+        self.assertEqual(oe_ab["draft"]["source_url"], "")
+
+        no_anc_day = validate_calendar_json_with_weekday_crosscheck(
+            json.dumps(
+                {
+                    "school_name": "Example Anchor College",
+                    "academic_year": "2026-27",
+                    "calendar_mode": "offline",
+                    "cycle_length": 6,
+                    "anchor_date": "2026-09-02",
+                    "weekday_checks": [{"date": "2026-09-02", "weekday": "Wed"}],
+                }
+            )
+        )
+        self.assertFalse(no_anc_day["ok"])
+
+        personal_backup_cal = validate_calendar_json_with_weekday_crosscheck(
+            json.dumps({"class_name": "4A", "cycle_days": {"1": [{"period": 1, "subject": "ENG"}]}})
+        )
+        self.assertFalse(personal_backup_cal["ok"])
+        self.assertIn("貼課表 JSON", personal_backup_cal["error"])
+
+        # #5, #15, #20, #24a, #24b: timetable_parser fixes
+        norm_paren = _parse_lesson_cell("MATH (LKW R405)", elective_group_keys=set())
+        self.assertEqual((norm_paren["subject"], norm_paren["teacher"], norm_paren["room"]), ("MATH", "LKW", "R405"))
+        gym_paren = _parse_lesson_cell("PE (BOYS GYM)", elective_group_keys=set())
+        self.assertEqual(gym_paren["room"], "GYM")
+        elec_paren = _parse_lesson_cell("Elective 1 (CHEM R302)", elective_group_keys={"elective1"})
+        self.assertEqual(elec_paren["room_override"], {"CHEM": "R302"})
+
+        bom_tt = parse_ai_json_timetable('\ufeff{"class_name":"4A","cycle_days":{"1":[{"period":1,"subject":"ENG"}]}}')
+        self.assertTrue(bom_tt["ok"], bom_tt.get("error"))
+        bom_cal = validate_calendar_json_with_weekday_crosscheck(
+            '\ufeff'
+            + json.dumps(
+                {
+                    "school_name": "BOM College",
+                    "academic_year": "2026-27",
+                    "calendar_mode": "offline",
+                    "cycle_length": 6,
+                    "cycle_days": {"2026-09-02": 1},
+                    "weekday_checks": [{"date": "2026-09-02", "weekday": "Wed"}],
+                }
+            )
+        )
+        self.assertTrue(bom_cal["ok"], bom_cal.get("error"))
+
+        res_sorted = resolve_template_with_electives(
+            {
+                "class_name": "4A",
+                "elective_groups": {"Elective 1": [{"subject": "CHEM", "room": "C.LAB"}]},
+                "grid": {
+                    "1": [
+                        {"period": 7, "subject": "Elective 1", "room_override": {"CHEM": "R405"}},
+                        {"period": 2, "subject": "Elective 1", "room_override": {"CHEM": "R302"}},
+                    ]
+                },
+            },
+            {"Elective 1": "CHEM"},
+        )
+        tip1 = res_sorted["day_tips"]["1"]
+        self.assertLess(tip1.index("第 2 節"), tip1.index("第 7 節"))
+
+        tab_leg = _parse_elective_legend_table([["Elective 1", "Visual Arts", "Ms Wong", "Art Room"]])
+        self.assertEqual(tab_leg["Elective 1"], [{"subject": "VA", "teacher": "Ms Wong", "room": "Art Room"}])
+        self.assertEqual(_extract_metadata_from_text("班别：4A  课室：R302"), ("4A", "R302"))
+
+        # #25a, #25b: empty cycle_days -> unconfigured; weekday holiday appears in intervening_events; EN live status
+        self.db.upsert_user("u_empty_cd", class_name="4A", cycle_days={"1": []})
+        p_emp, _ = build_user_schedule_payload(self.db, "u_empty_cd", mode="next_school", now_dt=datetime(2026, 12, 7, 8, 0, tzinfo=hkt))
+        self.assertEqual(p_emp["kind"], "unconfigured")
+
+        cfg_xmas = {
+            "school": {"calendar_mode": "weekly", "cycle_length": 5, "offline_config": {"use_hk_holidays": True}},
+            "cycle_days": {str(i): [{"period": 1, "subject": "ENG"}] for i in range(1, 6)},
+            "bell_schedule": {"regular": {"dismissal_hm": [15, 35], "periods": {"1": "08:30-09:15"}}},
+        }
+        nxt_xmas = find_next_school_day(cfg_xmas, datetime(2026, 12, 24, 16, 0, tzinfo=hkt), {"cycle_days": {}, "event_ranges": []})
+        self.assertEqual(nxt_xmas["info"]["date"], "2026-12-28")
+        self.assertTrue(any(item.get("short_date") == "12-25" for item in nxt_xmas["intervening_events"]))
+
+        live_en = compute_live_lesson_status(
+            [{"period": 1, "time": "08:30-09:15", "subject": "體育", "room": "GYM"}],
+            "2026-12-07",
+            datetime(2026, 12, 7, 8, 45, tzinfo=hkt),
+            lang="en",
+        )
+        self.assertIsNotNone(live_en)
+        self.assertIn("PE", live_en["banner"])
+        self.assertNotIn("體育", live_en["banner"])
+
+    def test_round6_ui_bot_and_edge_case_fixes(self) -> None:
+        import json
+        from pathlib import Path
+        from bot import QuickLookupModal, _check_card_owner
+        from ui_setup import (
+            EditOfflineEventsModal,
+            MoreMenuView,
+            OfflineCalendarModal,
+            PersonalMenuView,
+            UploadTimetablePdfModal,
+            _truncate_lines_to_limit,
+        )
+        from ui_setup_editors import AddLessonModal
+        from ui_setup_library import SnapshotPreviewConfirmView, UploadCalendarJsonModal
+
+        hkt = timezone(timedelta(hours=8))
+
+        class _R6Resp:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+                self.edits: list[dict] = []
+                self.defer_calls: list[dict] = []
+
+            def is_done(self) -> bool:
+                return bool(self.defer_calls or self.sent or self.edits)
+
+            async def defer(self, **kwargs) -> None:
+                self.defer_calls.append(kwargs)
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.sent.append({"content": content, **kwargs})
+
+            async def edit_message(self, **kwargs) -> None:
+                self.edits.append(kwargs)
+
+        class _R6Inter:
+            def __init__(
+                self,
+                uid: str,
+                *,
+                guild: object | None = object(),
+                message: object = None,
+                locale: str = "zh-TW",
+                fail_edit: bool = False,
+            ) -> None:
+                self.user = types.SimpleNamespace(id=uid)
+                self.guild = guild
+                self.message = message
+                self.locale = locale
+                self.type = discord.InteractionType.component
+                self.data: dict = {}
+                self.response = _R6Resp()
+                self.followup_sent: list[dict] = []
+                self.followup = types.SimpleNamespace(send=self._followup_send)
+                self.orig_edits: list[dict] = []
+                self._fail_edit = fail_edit
+
+            async def _followup_send(self, content: str = "", **kwargs) -> None:
+                self.followup_sent.append({"content": content, **kwargs})
+
+            async def edit_original_response(self, **kwargs) -> None:
+                if self._fail_edit:
+                    raise discord.HTTPException(types.SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+                self.orig_edits.append(kwargs)
+
+        async def _run() -> None:
+            # #2a: TimetableBotClient initializes _last_backup_ts from db.latest_backup_mtime()
+            with patch.object(self.db, "latest_backup_mtime", return_value=1765680000.0):
+                client = TimetableBotClient(db=self.db, cooldowns=self.cooldowns)
+            self.assertEqual(client._last_backup_ts, 1765680000.0)
+
+            # #8: Orphaned modal_submit gets friendly ephemeral reply; active modal is untouched
+            inter_orphan_modal = _R6Inter("u_m1")
+            inter_orphan_modal.type = discord.InteractionType.modal_submit
+            inter_orphan_modal.data = {"custom_id": "stale_modal_id"}
+            await client.on_interaction(inter_orphan_modal)
+            self.assertEqual(len(inter_orphan_modal.response.sent), 1)
+            self.assertTrue(inter_orphan_modal.response.sent[0]["ephemeral"])
+            self.assertIn("失效", inter_orphan_modal.response.sent[0]["content"])
+
+            inter_active_modal = _R6Inter("u_m1")
+            inter_active_modal.type = discord.InteractionType.modal_submit
+            inter_active_modal.data = {"custom_id": "live_modal_id"}
+            client._connection = types.SimpleNamespace(_view_store=types.SimpleNamespace(_modals={"live_modal_id": object()}))
+            await client.on_interaction(inter_active_modal)
+            self.assertEqual(len(inter_active_modal.response.sent), 0)
+
+            # #9: _check_card_owner allows ephemeral card owner after restart when interaction_metadata is None
+            inter_eph = _R6Inter(
+                "u_eph",
+                message=types.SimpleNamespace(flags=types.SimpleNamespace(ephemeral=True), interaction_metadata=None),
+            )
+            self.assertTrue(_check_card_owner(inter_eph, fallback_owner_id=None))
+            self.assertFalse(_check_card_owner(inter_eph, fallback_owner_id="someone_else"))
+
+            # #10: EditOfflineEventsModal whole-line truncation + 2000 char budget
+            many_lines = "\n".join(f"2026-09-{d:02d} Holiday Entry {d:02d} Extra Label" for d in range(1, 30))
+            trunc = _truncate_lines_to_limit(many_lines, 120)
+            self.assertLessEqual(len(trunc), 120)
+            for ln in trunc.splitlines():
+                self.assertTrue(ln.endswith("Extra Label"))
+
+            self.db.upsert_school(
+                school_key="r6-off-sch",
+                name="Example R6 School",
+                short_name="ER6",
+                calendar_mode="offline",
+                cycle_length=6,
+                offline_config={
+                    "anchor_date": "2026-09-02",
+                    "anchor_day": 1,
+                    "holidays": [{"start": f"2026-09-{d:02d}", "end": f"2026-09-{d:02d}", "label": f"Holiday {d}"} for d in range(1, 28)],
+                },
+            )
+            self.db.upsert_user("u_r6_ed", school_key="r6-off-sch", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+            ev_modal = EditOfflineEventsModal(self.db, self.cooldowns, "u_r6_ed")
+            self.assertEqual(ev_modal.holidays_input.max_length, 2000)
+            self.assertIn("2026-09-27 Holiday 27", ev_modal.holidays_input.default)
+
+            # #11: Fork collision guard avoids overwriting a classmate's shared fork-* school
+            self.db.upsert_school(
+                school_key="dir-r6-shared",
+                name="Shared R6 School",
+                short_name="SR6",
+                calendar_mode="offline",
+                cycle_length=6,
+                offline_config={"directory_source": "hk_official", "anchor_date": "2026-09-02", "anchor_day": 1},
+            )
+            self.db.upsert_user("u_r6_f1", school_key="dir-r6-shared", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+            m_f1 = EditOfflineEventsModal(self.db, self.cooldowns, "u_r6_f1")
+            m_f1.holidays_input._value = "2026-10-05 First Fork Day"
+            m_f1.exams_input._value = ""
+            m_f1.compressed_input._value = ""
+            await m_f1.on_submit(_R6Inter("u_r6_f1"))
+            first_fork = self.db.get_user("u_r6_f1")["school_key"]
+            # Classmate adopts the first fork, then u_r6_f1 re-binds dir-r6-shared and forks again
+            self.db.upsert_user("u_r6_peer", school_key=first_fork, class_name="4A")
+            self.db.upsert_user("u_r6_f1", school_key="dir-r6-shared")
+            m_f2 = EditOfflineEventsModal(self.db, self.cooldowns, "u_r6_f1")
+            m_f2.holidays_input._value = "2026-10-06 Second Fork Day"
+            m_f2.exams_input._value = ""
+            m_f2.compressed_input._value = ""
+            await m_f2.on_submit(_R6Inter("u_r6_f1"))
+            second_fork = self.db.get_user("u_r6_f1")["school_key"]
+            self.assertNotEqual(second_fork, first_fork)
+            self.assertEqual(self.db.get_school(first_fork)["offline_config"]["holidays"][0]["start"], "2026-10-05")
+
+            # #12: AddLessonModal max_length=8 + "第12節" / "Period 4"; OfflineCalendarModal max_length=10
+            add_m = AddLessonModal(self.db, self.cooldowns, "u_r6_ed", day_num=1)
+            self.assertEqual(add_m.period_input.max_length, 8)
+            add_m.period_input._value = "Period 4"
+            add_m.subject_input._value = "CHEM"
+            await add_m.on_submit(_R6Inter("u_r6_ed"))
+            self.assertTrue(any(it["period"] == 4 for it in self.db.get_user("u_r6_ed")["cycle_days"]["1"]))
+            off_m = OfflineCalendarModal(self.db, self.cooldowns, "u_r6_ed")
+            self.assertEqual(off_m.cycle_len.max_length, 10)
+
+            # #13: Unconfigured user running /timetable private=False in guild is forced ephemeral=True before defer
+            slash_tt = client.tree.get_command("timetable")
+            inter_pub_unconf = _R6Inter("brand_new_r6", guild=object(), locale="zh-TW")
+            await slash_tt.callback(inter_pub_unconf, private=False)
+            self.assertEqual(inter_pub_unconf.response.defer_calls[0]["ephemeral"], True)
+
+            # #14: QuickLookupModal falls back to followup on HTTPException and sets active_mode="week" for week queries
+            ql_m = QuickLookupModal(self.db, self.cooldowns, "u_r6_ed")
+            ql_m.query_input._value = "week:2026-12-14"
+            inter_ql = _R6Inter(
+                "u_r6_ed",
+                message=types.SimpleNamespace(flags=types.SimpleNamespace(ephemeral=True)),
+                fail_edit=True,
+            )
+            with patch("bot.get_local_now", return_value=datetime(2026, 12, 7, 9, 0, tzinfo=hkt)):
+                await ql_m.on_submit(inter_ql)
+            self.assertEqual(len(inter_ql.followup_sent), 1)
+            ql_select = [c for c in inter_ql.followup_sent[0]["view"].children if isinstance(c, discord.ui.Select)][0]
+            self.assertTrue(any(o.value == "week" and o.default for o in ql_select.options))
+
+            # #15: UploadTimetablePdfModal & UploadCalendarJsonModal handle UTF-8 BOM & compute source_sha256 dedup
+            tt_bom_bytes = b'\xef\xbb\xbf{"class_name":"4A","cycle_days":{"1":[{"period":1,"subject":"ENG"}]}}'
+
+            class _BomAtt:
+                def __init__(self, fname: str, payload: bytes) -> None:
+                    self.filename = fname
+                    self.content_type = "application/json"
+                    self.size = len(payload)
+                    self._payload = payload
+
+                async def read(self) -> bytes:
+                    return self._payload
+
+            up_tt = UploadTimetablePdfModal(self.db, self.cooldowns, "u_bom_tt")
+            up_tt.pdf_upload._values = [_BomAtt("tt.json", tt_bom_bytes)]
+            inter_up_tt = _R6Inter("u_bom_tt")
+            await up_tt.on_submit(inter_up_tt)
+            self.assertEqual(self.db.get_user("u_bom_tt")["class_name"], "4A")
+
+            cal_bom_bytes = b"\xef\xbb\xbf" + json.dumps(
+                {
+                    "school_name": "ShaDedup College",
+                    "academic_year": "2026-27",
+                    "calendar_mode": "offline",
+                    "cycle_length": 6,
+                    "cycle_days": {"2026-09-02": 1},
+                    "weekday_checks": [{"date": "2026-09-02", "weekday": "Wed"}],
+                }
+            ).encode("utf-8")
+            up_c1 = UploadCalendarJsonModal(self.db, self.cooldowns, "u_bom_tt")
+            up_c1.file_upload._values = [_BomAtt("cal.json", cal_bom_bytes)]
+            inter_c1 = _R6Inter("u_bom_tt")
+            await up_c1.on_submit(inter_c1)
+            conf_v1 = inter_c1.orig_edits[0]["view"]
+            self.assertIsInstance(conf_v1, SnapshotPreviewConfirmView)
+            self.assertTrue(conf_v1.draft.get("source_sha256"))
+            await conf_v1.confirm_publish_btn.callback(_R6Inter("u_bom_tt"))
+
+            # Re-uploading identical bytes without source_url detects existing match via SHA-256
+            up_c2 = UploadCalendarJsonModal(self.db, self.cooldowns, "u_bom_tt")
+            up_c2.file_upload._values = [_BomAtt("cal.json", cal_bom_bytes)]
+            inter_c2 = _R6Inter("u_bom_tt")
+            await up_c2.on_submit(inter_c2)
+            conf_v2 = inter_c2.orig_edits[0]["view"]
+            self.assertIsNotNone(conf_v2.existing_match)
+
+            # #16a: SnapshotPreviewConfirmView._adopt_existing handles deleted snapshot gracefully (no AssertionError)
+            self.db._conn.execute("DELETE FROM calendar_snapshots WHERE snapshot_id = ?", (conf_v2.existing_match["snapshot_id"],))
+            self.db._conn.commit()
+            inter_stale_adopt = _R6Inter("u_bom_tt")
+            await conf_v2._adopt_existing(inter_stale_adopt)
+            self.assertEqual(len(inter_stale_adopt.response.sent), 1)
+            self.assertTrue(inter_stale_adopt.response.sent[0]["ephemeral"])
+
+            # #25a: Empty {"1": []} hides timetable-only buttons in PersonalMenuView & MoreMenuView
+            self.db.upsert_user("u_empty_ui", class_name="4A", cycle_days={"1": []})
+            pers_v = PersonalMenuView(self.db, self.cooldowns, "u_empty_ui")
+            self.assertEqual(len(pers_v.children), 1)  # Only Back button
+            more_v = MoreMenuView(self.db, self.cooldowns, "u_empty_ui")
+            more_labels = [getattr(c, "label", "") for c in more_v.children]
+            self.assertFalse(any("生分享碼" in lbl or "匯出備份" in lbl for lbl in more_labels))
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
