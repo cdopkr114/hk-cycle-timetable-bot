@@ -1,0 +1,45 @@
+name: Bug Report / 回報問題
+description: Report an unexpected bug in calendar parsing, PDF import, or Discord commands
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! Please **never** paste your Discord Bot Token, real student ID, or private personal timetable PDFs containing sensitive data.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 發生了什麼問題？
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 重現步驟
+      placeholder: |
+        1. Run `/setup` -> ...
+        2. Click '...'
+        3. See error '...'
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Calendar Mode / 校曆模式
+      options:
+        - Live School .ics / 官網公開 .ics
+        - Offline Cycle Day / 離線循環周
+        - Odd/Even Week (A/B) / 固定單雙周
+        - Primary Fixed Weekly (Mon-Fri) / 小學固定週
+        - School Calendar Snapshot (CAL-XXXXXX) / 校曆快照
+        - Not sure / 其他
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error code or sanitized logs / 錯誤碼或脫敏日誌 (Optional)
+      description: Paste any error code shown by the bot (e.g., E-XXXX) or anonymized traceback.
+      render: text

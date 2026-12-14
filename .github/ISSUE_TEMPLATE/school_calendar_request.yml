@@ -1,0 +1,34 @@
+name: School Calendar Request or Opt-Out / 學校校曆適配或退出收錄
+description: Request support for a Hong Kong school's public calendar, or request removal/opt-out as a school webmaster
+title: "[School]: "
+labels: ["school-calendar"]
+body:
+  - type: dropdown
+    id: request_type
+    attributes:
+      label: Request Type / 申請類型
+      options:
+        - Add or fix public school calendar / 申請適配或修正學校公開校曆
+        - School webmaster opt-out / 學校網站管理員申請退出收錄
+    validations:
+      required: true
+  - type: input
+    id: school_name
+    attributes:
+      label: School Name / 學校名稱
+      placeholder: e.g., Example Secondary School
+    validations:
+      required: true
+  - type: input
+    id: calendar_url
+    attributes:
+      label: Public School Website or .ics URL / 學校官網或公開 .ics 連結
+      description: Must be a publicly accessible HTTPS URL (no intranet/login-only links).
+      placeholder: https://www.example.edu.hk/school-calendar/
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional Details / 補充說明
+      placeholder: Cycle days (e.g., Day 1-6 / Day 1-7 / Mon-Fri), observed issue, or opt-out verification notes.

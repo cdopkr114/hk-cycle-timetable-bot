@@ -1,0 +1,17 @@
+.git
+.venv
+__pycache__
+*.pyc
+*.pyo
+.env
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+*.log
+*.log.*
+*.pdf
+.calendar_cache.json
+config.json
+.DS_Store

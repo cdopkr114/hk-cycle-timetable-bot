@@ -25,7 +25,10 @@ DEFAULT_TIMEOUT_SECONDS: Final[int] = 10
 MAX_HTML_BYTES: Final[int] = 2 * 1024 * 1024   # 2 MB
 MAX_ICS_BYTES: Final[int] = 5 * 1024 * 1024    # 5 MB
 
-USER_AGENT: Final[str] = "Mozilla/5.0 (compatible; HKCycleTimetableBot/2.0)"
+USER_AGENT: Final[str] = (
+    "Mozilla/5.0 (compatible; HKCycleTimetableBot/1.0; "
+    "+https://github.com/cdopkr114/hk-cycle-timetable-bot)"
+)
 
 CLOUDFLARE_SIGNATURES: Final[tuple[str, ...]] = (
     "just a moment...",

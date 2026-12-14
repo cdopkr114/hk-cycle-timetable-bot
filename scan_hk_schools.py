@@ -38,7 +38,12 @@ def fetch_edb_school_entries(level_filter: str = "all") -> list[dict[str, str]]:
     """Fetch and deduplicate official HK Primary/Secondary school websites from EDB open data."""
     req = urllib.request.Request(
         EDB_OPEN_DATA_URL,
-        headers={"User-Agent": "HKCycleTimetableBot/2.1 (+https://data.gov.hk)"},
+        headers={
+            "User-Agent": (
+                "HKCycleTimetableBot/1.0 "
+                "(+https://github.com/cdopkr114/hk-cycle-timetable-bot)"
+            )
+        },
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         rows = json.loads(resp.read().decode("utf-8-sig"))

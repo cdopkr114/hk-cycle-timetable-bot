@@ -6,13 +6,13 @@
 
 *A zero-PC, trilingual (繁體 / 简体 / English), multi-school Discord timetable bot for Hong Kong Primary & Secondary schools (Fixed Mon–Fri Weekly, Cycle Day 1–N, Odd/Even Week A/B, compressed timetables, typhoon calibration, and elective splits).*
 
+[![CI](https://github.com/cdopkr114/hk-cycle-timetable-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/cdopkr114/hk-cycle-timetable-bot/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![discord.py](https://img.shields.io/badge/discord.py-2.7%2B-5865F2?logo=discord&logoColor=white)](https://github.com/Rapptz/discord.py)
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Tests](https://img.shields.io/badge/Tests-71%20Passing-22C55E)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
-[**📱 20 秒手機上手**](#-普通同學-3-步上手免電腦免寫程式) · [**🧩 系統架構**](#-系統架構概覽) · [**🛠️ 開發者自部署**](#️-開發者自部署指南) · [**🔒 隱私與條款**](PRIVACY.md)
+[**English README**](README.en.md) · [**📱 20 秒手機上手**](#-普通同學-3-步上手免電腦免寫程式) · [**🧩 系統架構**](#-系統架構概覽) · [**🛠️ 開發者自部署**](#️-開發者自部署指南) · [**🔒 隱私與條款**](PRIVACY.md) · [**🤝 參與貢獻**](CONTRIBUTING.md)
 
 </div>
 
@@ -83,15 +83,19 @@ flowchart LR
 - **最小化數據收集**：僅儲存必要的 `Discord User ID`、所綁定的校曆設定與個人課表，**絕不讀取、不記錄任何頻道聊天訊息、真實姓名或學號**（詳見 [**隱私權保護政策 (PRIVACY.md)**](PRIVACY.md) 與 [**使用條款 (TERMS.md)**](TERMS.md)）。
 - **一鍵徹底刪檔（保護共享校曆目錄）**：隨時可在 `/setup` 點擊 **「🗑️ 刪除我的所有資料」**，經二次確認後立即從 SQLite 徹底清除個人課表、校準與建立的分享碼，自動回收個人孤立學校快取，同時嚴格保留全港官方校曆目錄與其他同學使用中的校曆快照。
 - **縱深網路與檔案防護**：自動探測學校官網時強制校驗公開 `https://` 443 埠、DNS 解析逐跳封鎖所有私有／回環／內網／雲中繼資料 IP 防止 SSRF 攻擊，限制重新導向次數與下載體積，並對上傳 PDF 設有體積上限（`≤ 2 MB`、最多 3 頁）及操作冷卻限流。
-- **公益與開源說明**：本專案為純 Python + SQLite 單進程開源工具，可輕鬆部署在入門 VPS 或閒置主機上 24/7 穩定運行。
+- **公益與開源說明**：本專案為純 Python + SQLite 單進程開源工具，與香港特別行政區政府教育局（EDB）或任何學校均無官方隸屬關係，可輕鬆部署在入門 VPS 或 Docker 主機上 24/7 穩定運行。
+- **公開資料來源聲明（Data Attribution）**：選用校曆掃描工具（`scan_hk_schools.py`）所使用的全港中小學名錄資料源自**香港特別行政區政府教育局（EDB）公開資料集**（`SCH_LOC_EDB.json`，經 `data.gov.hk` 發布），僅作非商業公益學業參考用途。
+- **學校網管退出收錄（Opt-Out）**：本機器人對學校官網僅存取公開可瀏覽之校曆頁面或 `.ics` 訂閱檔，全程遵守頻率限制並附上指向本專案的透明 `User-Agent`。若貴校網站管理員不希望公開校曆被自動探測或收錄，歡迎透過 GitHub Issue（School Calendar / Opt-Out 模板）通知，我們將立即移除並加入排除名單。
 
 ---
 
 ## 🛠️ 開發者自部署指南
 
+### 方式一：本機 Python / Linux `systemd` 部署
+
 ```bash
 # 1. 下載專案
-git clone https://github.com/<your-username>/hk-cycle-timetable-bot.git
+git clone https://github.com/cdopkr114/hk-cycle-timetable-bot.git
 cd hk-cycle-timetable-bot
 
 # 2. 建立虛擬環境並安裝依賴
@@ -109,6 +113,14 @@ cp .env.example .env
 ./bot_ctl.sh timers-status
 ```
 
+### 方式二：Docker Compose 一鍵部署
+
+```bash
+cp .env.example .env
+# 編輯 .env 填入 DISCORD_BOT_TOKEN=...
+docker compose up -d --build
+```
+
 *(虛構示例配置位於 [examples/timetable.example.json](examples/timetable.example.json)，內含 `elective_groups` 與 `room_override` 範例，可一鍵體驗。)*
 
 ---
@@ -119,11 +131,12 @@ cp .env.example .env
 python -m unittest discover -s tests -v
 ```
 
-測試套件（共 69 項，已接入 [GitHub Actions CI](.github/workflows/ci.yml)）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與刪檔／編輯不污染全港共享目錄保護、`.ics` 解析與 12 秒探測／小學固定週停課校準／離線循環周／颱風校準／實時上課高亮、中／小學 PDF 表格解析（含中文／羅馬／字母表頭與橫向轉置課表）與 120+ 三語科目及智能帶物提醒、視覺化單節微調／選修記憶／分享機器人／備份還原、繁／簡／英全介面與原生斜槓指令三語本地化，以及全倉庫零敏感詞脫敏掃描。
+自動化測試套件（已接入 [GitHub Actions CI](.github/workflows/ci.yml)）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與刪檔／編輯不污染全港共享目錄保護、`.ics` 解析與 12 秒探測／小學固定週停課校準／離線循環周／颱風校準／實時上課高亮、中／小學 PDF 表格解析（含中文／羅馬／字母表頭與橫向轉置課表）與 120+ 三語科目及智能帶物提醒、視覺化單節微調／選修記憶／分享機器人／備份還原、繁／簡／英全介面與原生斜槓指令三語本地化，以及全倉庫密鑰與硬編碼路徑安全衛生掃描。
 
 ---
 
-## 📄 技術棧與開源協議
+## 📄 技術棧、文件與開源協議
 
 - **核心技術**：Python 3.11+ · `discord.py 2.7+`（支援 Modal `FileUpload`）· `pdfplumber` · SQLite (WAL) · 標準庫 iCalendar (`.ics`) 解析與防 SSRF 網路層
+- **專案文件**：[隱私權政策 (PRIVACY.md)](PRIVACY.md) · [使用條款 (TERMS.md)](TERMS.md) · [安全披露 (SECURITY.md)](SECURITY.md) · [貢獻指南 (CONTRIBUTING.md)](CONTRIBUTING.md) · [行為準則 (CODE_OF_CONDUCT.md)](CODE_OF_CONDUCT.md) · [更新日誌 (CHANGELOG.md)](CHANGELOG.md)
 - **開源協議**：本專案採用 [**MIT License**](LICENSE) 開源，歡迎各位同學與開發者 Fork、提 Issue 或提交 Pull Request！
