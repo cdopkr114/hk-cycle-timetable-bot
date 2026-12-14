@@ -1155,6 +1155,65 @@ def _strip_code_fences(raw_text: str) -> str:
     return s
 
 
+_EXACT_WEEKDAY_KEY_PATTERNS: list[tuple[re.Pattern[str], int]] = [
+    (re.compile(r"^(?:mon(?:day)?|[週周]一|星期一|[禮礼]拜一)$", re.I), 1),
+    (re.compile(r"^(?:tue(?:s|sday)?|[週周]二|星期二|[禮礼]拜二)$", re.I), 2),
+    (re.compile(r"^(?:wed(?:nesday)?|[週周]三|星期三|[禮礼]拜三)$", re.I), 3),
+    (re.compile(r"^(?:thu(?:r|rs|rsday)?|[週周]四|星期四|[禮礼]拜四)$", re.I), 4),
+    (re.compile(r"^(?:fri(?:day)?|[週周]五|星期五|[禮礼]拜五)$", re.I), 5),
+]
+
+
+def _extract_exact_weekday_key(raw: str) -> int | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    for pat, wd_num in _EXACT_WEEKDAY_KEY_PATTERNS:
+        if pat.fullmatch(s):
+            return wd_num
+    return None
+
+
+def _parse_timetable_day_key(raw_key: str) -> int | None:
+    """
+    Parse AI-emitted JSON timetable day keys into slot 1..14:
+      - Numeric / Cycle: '1', 'Day 1', 'D3', '第1日', 'Day IV', 'Day A'
+      - Odd/Even Week A/B: 'Week A Mon', 'A1', '單週週一', 'Week B (Wed)', 'B3' -> 1..10
+      - Fixed Weekday (Primary / Mon-Fri): 'Mon', 'Monday', '週一', '周一', '星期五' -> 1..5
+    Returns raw integer for numeric inputs (so caller can report out-of-range nicely).
+    """
+    s = re.sub(r"\s+", " ", str(raw_key or "")).strip()
+    if not s:
+        return None
+
+    m_num = re.fullmatch(r"(?:day\s*|cycle\s*day\s*|d\s*)?(\d+)", s, re.I)
+    if m_num:
+        return int(m_num.group(1))
+
+    m_oe = re.fullmatch(
+        r"(?:(?:week|wk)\s*([AB])|([AB])|([單单])[週周]?|([雙双])[週周]?)\s*[-_/（(]?\s*(.+?)\s*[）)]?",
+        s,
+        re.I,
+    )
+    if m_oe:
+        wk_tok = (m_oe.group(1) or m_oe.group(2) or m_oe.group(3) or m_oe.group(4) or "").upper()
+        rest = m_oe.group(5).strip()
+        wd_val: int | None = None
+        if re.fullmatch(r"[1-5]", rest):
+            wd_val = int(rest)
+        else:
+            wd_val = _extract_exact_weekday_key(rest)
+        if wd_val is not None:
+            is_week_b = wk_tok in ("B", "雙", "双")
+            return (5 if is_week_b else 0) + wd_val
+
+    hdr_day = _extract_header_day_num(s)
+    if hdr_day is not None:
+        return hdr_day
+
+    return _extract_exact_weekday_key(s)
+
+
 def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
     """
     Track B entry point: parse and strictly validate JSON produced by any free AI
@@ -1187,10 +1246,13 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
 
     normalized_grid: dict[str, list[dict[str, Any]]] = {}
     for k, lessons in raw_days.items():
-        m_day_key = re.fullmatch(r"(?:day\s*|d\s*)?([1-9]\d?)", str(k).strip(), re.I)
-        if not m_day_key or not isinstance(lessons, list):
-            return {"ok": False, "error": f"循環日 `{k}` 的格式不正確，鍵名需為數字或 `Day 1` 且值為陣列。", "template": {}}
-        day_num = int(m_day_key.group(1))
+        day_num = _parse_timetable_day_key(str(k))
+        if day_num is None or not isinstance(lessons, list):
+            return {
+                "ok": False,
+                "error": f"循環日 `{k}` 的格式不正確，鍵名需為數字、`Day 1`、`週一` / `Mon` 或 `Week A Mon` 且值為陣列。",
+                "template": {},
+            }
         if not (1 <= day_num <= 14):
             return {"ok": False, "error": f"循環日 `{k}` 超出範圍（需介於 1 到 14）。", "template": {}}
         day_items: list[dict[str, Any]] = []

@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![discord.py](https://img.shields.io/badge/discord.py-2.7%2B-5865F2?logo=discord&logoColor=white)](https://github.com/Rapptz/discord.py)
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Tests](https://img.shields.io/badge/Tests-69%20Passing-22C55E)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-70%20Passing-22C55E)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
 [**📱 20 秒手機上手**](#-普通同學-3-步上手免電腦免寫程式) · [**🧩 系統架構**](#-系統架構概覽) · [**🛠️ 開發者自部署**](#️-開發者自部署指南) · [**🔒 隱私與條款**](PRIVACY.md)

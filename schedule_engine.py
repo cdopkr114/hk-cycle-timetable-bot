@@ -35,7 +35,7 @@ from hk_holidays import (
     normalize_subject_code_base,
     resolve_day_tip,
 )
-from i18n import localize_event_text, normalize_lang, tr, weekday_name
+from i18n import localize_event_text, normalize_lang, to_zh_hans, tr, weekday_name
 from ics_utils import (
     COMPRESSED_KEYWORDS,
     DISCOVER_TIME_BUDGET_SECONDS,
@@ -381,6 +381,24 @@ def format_cycle_slot_label(
     return f"Day {d_int}"
 
 
+def _localize_synced_label(raw_label: str, lang: str) -> str:
+    """Localize stored school sync/snapshot labels (e.g. '校曆快照 ...') for zh-Hant/zh-Hans/en."""
+    norm = normalize_lang(lang)
+    txt = str(raw_label or "").strip()
+    if not txt:
+        return ""
+    if txt.startswith("校曆快照") or txt.startswith("校历快照"):
+        rest = txt[4:]
+        if norm == "en":
+            return f"Calendar Snapshot{rest}"
+        if norm == "zh-Hans":
+            return f"校历快照{to_zh_hans(rest)}"
+        return f"校曆快照{rest}"
+    if norm == "zh-Hans":
+        return to_zh_hans(txt)
+    return txt
+
+
 def sync_school_calendar(
     db: TimetableDB,
     school_key: str,
@@ -434,7 +452,8 @@ def sync_school_calendar(
         ):
             return {
                 "synced_at_ts": school["synced_at_ts"],
-                "synced_at_local": school.get("synced_at_local") or tr(lang, "官網活動 .ics 快取", "Events .ics Cached"),
+                "synced_at_local": _localize_synced_label(school.get("synced_at_local") or "", lang)
+                or tr(lang, "官網活動 .ics 快取", "Events .ics Cached"),
                 "cycle_days_count": 0,
                 "event_ranges_count": len(cached_events),
                 "cycle_days": {},
@@ -469,7 +488,8 @@ def sync_school_calendar(
         except Exception as err:
             return {
                 "synced_at_ts": float(school.get("synced_at_ts") or 0),
-                "synced_at_local": school.get("synced_at_local") or mode_labels[school["calendar_mode"]],
+                "synced_at_local": _localize_synced_label(school.get("synced_at_local") or "", lang)
+                or mode_labels[school["calendar_mode"]],
                 "cycle_days_count": 0,
                 "event_ranges_count": len(cached_events),
                 "cycle_days": {},
@@ -481,7 +501,8 @@ def sync_school_calendar(
     if school["calendar_mode"] == "snapshot":
         return {
             "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": school.get("synced_at_local") or tr(lang, "校曆版本快照", "Calendar Snapshot"),
+            "synced_at_local": _localize_synced_label(school.get("synced_at_local") or "", lang)
+            or tr(lang, "校曆版本快照", "Calendar Snapshot"),
             "cycle_days_count": len(cached_days),
             "event_ranges_count": len(cached_events),
             "cycle_days": cached_days,
@@ -498,7 +519,8 @@ def sync_school_calendar(
     ):
         return {
             "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": school.get("synced_at_local") or tr(lang, "快取中", "Cached"),
+            "synced_at_local": _localize_synced_label(school.get("synced_at_local") or "", lang)
+            or tr(lang, "快取中", "Cached"),
             "cycle_days_count": len(cached_days),
             "event_ranges_count": len(cached_events),
             "cycle_days": cached_days,
@@ -512,13 +534,14 @@ def sync_school_calendar(
     if not cycle_url:
         return {
             "synced_at_ts": school["synced_at_ts"],
-            "synced_at_local": school.get("synced_at_local") or "未配置 .ics",
+            "synced_at_local": _localize_synced_label(school.get("synced_at_local") or "", lang)
+            or tr(lang, "未配置 .ics", "No .ics configured"),
             "cycle_days_count": len(cached_days),
             "event_ranges_count": len(cached_events),
             "cycle_days": cached_days,
             "event_ranges": cached_events,
             "live_ok": False,
-            "last_error": "尚未設定循環日 .ics 連結",
+            "last_error": tr(lang, "尚未設定循環日 .ics 連結", "Cycle-day .ics URL not configured"),
         }
 
     try:
@@ -564,7 +587,8 @@ def sync_school_calendar(
             )
         return {
             "synced_at_ts": float(school.get("synced_at_ts") or 0),
-            "synced_at_local": school.get("synced_at_local") or "同步失敗",
+            "synced_at_local": _localize_synced_label(school.get("synced_at_local") or "", lang)
+            or tr(lang, "同步失敗", "Sync Failed"),
             "cycle_days_count": len(cached_days),
             "event_ranges_count": len(cached_events),
             "cycle_days": cached_days,
@@ -1492,11 +1516,10 @@ def _build_payload_with_cal(
                 m_md = re.fullmatch(r"(\d{1,2})[-/.月](\d{1,2})日?", custom_q)
                 if m_md:
                     month, day_val = int(m_md.group(1)), int(m_md.group(2))
-                    year = (
-                        (today.year if month >= 9 else today.year + 1)
-                        if today.month >= 9
-                        else (today.year - 1 if month >= 9 else today.year)
-                    )
+                    if today.month >= 7:
+                        year = today.year if month >= 7 else today.year + 1
+                    else:
+                        year = today.year - 1 if month >= 9 else today.year
                     try:
                         target = date(year, month, day_val)
                     except ValueError:

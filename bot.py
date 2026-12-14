@@ -254,6 +254,7 @@ class PersistentTimetableSelect(discord.ui.Select):
                 show_publish=bool(is_ephemeral and select_interaction.guild is not None),
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
+                timeout=900,
             ),
         )
 
@@ -345,12 +346,13 @@ class QuickLookupModal(discord.ui.Modal):
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
+                timeout=900,
             ),
         )
 
 
 class PersistentTimetableView(discord.ui.View):
-    """Persistent timetable card view (timeout=None + fixed custom_ids) that never expires."""
+    """Persistent timetable card view (fixed custom_ids; timeout=None on global fallback, 900s per-message)."""
 
     def __init__(
         self,
@@ -364,8 +366,9 @@ class PersistentTimetableView(discord.ui.View):
         show_publish: bool = True,
         show_calibrate: bool = True,
         lang: str = "zh-Hant",
+        timeout: float | None = None,
     ) -> None:
-        super().__init__(timeout=None)
+        super().__init__(timeout=timeout)
         self.db = db
         self.cooldowns = cooldowns
         self.owner_id = owner_id
@@ -449,6 +452,7 @@ class PersistentTimetableView(discord.ui.View):
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
+                timeout=900,
             ),
         )
 
@@ -665,6 +669,7 @@ class TimetableBotClient(discord.Client):
                         show_publish=bool(interaction.guild is not None and is_ephemeral),
                         show_calibrate=True,
                         lang=user_lang,
+                        timeout=900,
                     ),
                 )
 
@@ -781,8 +786,9 @@ class TimetableBotClient(discord.Client):
                     calendar_mode=cal_mode,
                     has_live_ics=bool(payload.get("has_live_ics")),
                     show_publish=bool(is_ephemeral and interaction.guild is not None),
-                    show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+                    show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                     lang=user_lang,
+                    timeout=900,
                 ),
                 ephemeral=is_ephemeral,
             )
@@ -946,7 +952,7 @@ class TimetableBotClient(discord.Client):
         if self.tree.translator is None:
             await self.tree.set_translator(TimetableTranslator())
         if not self._views_registered:
-            self.add_view(PersistentTimetableView(db=self.db, cooldowns=self.cooldowns))
+            self.add_view(PersistentTimetableView(db=self.db, cooldowns=self.cooldowns, timeout=None))
             self._views_registered = True
         if not self._synced:
             if self.dev_guild_id:

@@ -408,23 +408,32 @@ class TimetableDB:
             ).fetchone()
             return int(row[0]) if row is not None else 0
 
+    _DIR_EXCLUDE_SQL = (
+        "school_key NOT LIKE 'fork-%' "
+        "AND school_key NOT LIKE 'snap-%' "
+        "AND school_key NOT LIKE 'offline-%' "
+        "AND school_key NOT LIKE 'weekly-%' "
+        "AND school_key NOT LIKE 'oddeven-%'"
+    )
+
     def count_directory_schools(self) -> dict[str, int]:
         """Count pre-indexed schools in `schools` table broken down by source type."""
+        ex = self._DIR_EXCLUDE_SQL
         with self._lock:
             ics_cycle = int(
                 self._conn.execute(
-                    "SELECT COUNT(*) FROM schools WHERE school_key NOT LIKE 'fork-%' AND calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != ''"
+                    f"SELECT COUNT(*) FROM schools WHERE {ex} AND calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != ''"
                 ).fetchone()[0]
             )
             ics_events = int(
                 self._conn.execute(
-                    "SELECT COUNT(*) FROM schools WHERE school_key NOT LIKE 'fork-%' AND cycle_ics_url = '' AND events_ics_url != ''"
+                    f"SELECT COUNT(*) FROM schools WHERE {ex} AND cycle_ics_url = '' AND events_ics_url != ''"
                 ).fetchone()[0]
             )
             web_cal = int(
                 self._conn.execute(
-                    "SELECT COUNT(*) FROM schools "
-                    "WHERE school_key NOT LIKE 'fork-%' AND cycle_ics_url = '' AND events_ics_url = '' "
+                    f"SELECT COUNT(*) FROM schools "
+                    f"WHERE {ex} AND cycle_ics_url = '' AND events_ics_url = '' "
                     "AND calendar_page_url != '' AND calendar_mode != 'snapshot'"
                 ).fetchone()[0]
             )
@@ -437,7 +446,7 @@ class TimetableDB:
 
     def search_ics_schools(self, query: str = "", *, limit: int = 20) -> list[dict[str, Any]]:
         q = (query or "").strip()
-        clauses = ["school_key NOT LIKE 'fork-%'", "calendar_mode IN ('ics', 'hybrid')", "cycle_ics_url != ''"]
+        clauses = [self._DIR_EXCLUDE_SQL, "calendar_mode IN ('ics', 'hybrid')", "cycle_ics_url != ''"]
         params: list[Any] = []
         if q:
             like = f"%{q}%"
@@ -463,7 +472,7 @@ class TimetableDB:
         """
         q = (query or "").strip()
         clauses = [
-            "school_key NOT LIKE 'fork-%'",
+            self._DIR_EXCLUDE_SQL,
             "("
             "(calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != '') "
             "OR events_ics_url != '' "

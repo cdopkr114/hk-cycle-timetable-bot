@@ -1371,6 +1371,218 @@ class TestUIAndBot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_round3_audit_fixes_weekly_snapshot_dir_isolation_footer_i18n_ai_weekday_keys_summer_date_and_view_timeout(self) -> None:
+        import json as _json
+        import re
+        from calendar_parser import validate_calendar_json_with_weekday_crosscheck
+        from schedule_engine import build_user_schedule_payload, sync_school_calendar
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        hkt = timezone(timedelta(hours=8))
+
+        # 1. Calendar snapshot JSON accepts Primary 'weekly' mode without anchor_date / cycle_days
+        weekly_json = _json.dumps(
+            {
+                "school_name": "Example Primary School",
+                "academic_year": "2026-2027",
+                "calendar_mode": "weekly",
+                "holidays": [{"start": "2026-12-21", "end": "2027-01-01", "summary": "Christmas Holiday"}],
+                "events": [{"date": "2026-10-16", "weekday": "Fri", "summary": "Sports Day", "tags": ["holiday"]}],
+            },
+            ensure_ascii=False,
+        )
+        cal_res = validate_calendar_json_with_weekday_crosscheck(weekly_json)
+        self.assertTrue(cal_res["ok"], cal_res.get("error"))
+        cal_obj = cal_res["draft"]
+        self.assertEqual(cal_obj["calendar_mode"], "weekly")
+        self.assertEqual(cal_obj["cycle_length"], 5)
+        self.assertEqual(cal_obj["calendar_payload"]["offline_config"]["calendar_mode"], "weekly")
+
+        # 2. Adopted snapshot & private user-created schools stay excluded from public directory counts & searches
+        self.db.upsert_school(
+            school_key="example-public-sec",
+            name="Example Public Secondary",
+            short_name="EPS",
+            calendar_mode="ics",
+            cycle_ics_url="https://example.edu.hk/cal.ics",
+            offline_config={"directory_source": "ics_cycle"},
+        )
+        snap = self.db.create_calendar_snapshot(
+            school_name="Example Primary School",
+            academic_year="2026-2027",
+            calendar_mode="weekly",
+            cycle_length=5,
+            source_url="https://example.edu.hk/calendar.pdf",
+            calendar_payload=cal_obj["calendar_payload"],
+            creator_user_id="u_r3_owner",
+        )
+        adopted_pair = self.db.adopt_calendar_snapshot("u_r3_owner", snap["snapshot_id"])
+        self.assertIsNotNone(adopted_pair)
+        _, adopted_user = adopted_pair
+        adopted_weekly_key = adopted_user["school_key"]
+        self.assertTrue(adopted_weekly_key.startswith("snap-"))
+        for priv_key in ("fork-r3-1", "offline-r3-1", "weekly-r3-1", "oddeven-r3-1"):
+            self.db.upsert_school(
+                school_key=priv_key,
+                name=f"Example Private {priv_key}",
+                short_name="PRV",
+                calendar_mode="offline",
+                calendar_page_url="https://example.edu.hk/private",
+                cycle_length=6,
+            )
+        dir_counts = self.db.count_directory_schools()
+        self.assertEqual(dir_counts["total"], 1)
+        dir_rows = self.db.search_directory_schools("Example", limit=20)
+        self.assertEqual([r["school_key"] for r in dir_rows], ["example-public-sec"])
+        ics_rows = self.db.search_ics_schools("Example", limit=20)
+        self.assertEqual([r["school_key"] for r in ics_rows], ["example-public-sec"])
+
+        # 3. Snapshot footer synced_at_local is properly localized in English and Simplified Chinese
+        snap_cycle = self.db.create_calendar_snapshot(
+            school_name="Example Snapshot College",
+            academic_year="2026-2027",
+            calendar_mode="snapshot",
+            cycle_length=6,
+            calendar_payload={"cycle_days": {"2026-12-07": 1}, "event_ranges": [], "offline_config": {}},
+            creator_user_id="u_r3_owner",
+        )
+        adopted_snap_pair = self.db.adopt_calendar_snapshot("u_r3_en", snap_cycle["snapshot_id"])
+        self.assertIsNotNone(adopted_snap_pair)
+        adopted_snap_key = adopted_snap_pair[1]["school_key"]
+        sync_en = sync_school_calendar(self.db, adopted_snap_key, lang="en")
+        sync_sc = sync_school_calendar(self.db, adopted_snap_key, lang="zh-Hans")
+        self.assertTrue(sync_en["synced_at_local"].startswith("Calendar Snapshot "))
+        self.assertIsNone(cjk_re.search(sync_en["synced_at_local"]))
+        self.assertTrue(sync_sc["synced_at_local"].startswith("校历快照 "))
+        self.assertNotIn("曆", sync_sc["synced_at_local"])
+
+        self.db.upsert_user(
+            "u_r3_en",
+            school_key=adopted_snap_key,
+            class_name="4A",
+            cycle_days={"1": [{"period": 1, "subject": "ENG"}]},
+            language="en",
+        )
+        p_snap_en, rcfg_en = build_user_schedule_payload(
+            self.db,
+            "u_r3_en",
+            mode="next_school",
+            custom="2026-12-07",
+            now_dt=datetime(2026, 12, 7, 8, 0, tzinfo=hkt),
+        )
+        emb_snap_en = build_timetable_embed(p_snap_en, rcfg_en)
+        self.assertIn("Calendar Snapshot", emb_snap_en.footer.text)
+        self.assertIsNone(cjk_re.search(emb_snap_en.footer.text))
+
+        # 4. parse_ai_json_timetable accepts Primary weekday & Odd/Even Week A/B keys
+        pri_ai_json = _json.dumps(
+            {
+                "class_name": "P4A",
+                "cycle_length": 5,
+                "cycle_days": {
+                    "Mon": [{"period": 1, "subject": "CHIN"}],
+                    "週二": [{"period": 1, "subject": "ENG"}],
+                    "星期三": [{"period": 1, "subject": "MATH"}],
+                    "Thursday": [{"period": 1, "subject": "GS"}],
+                    "周五": [{"period": 1, "subject": "PE"}],
+                },
+            },
+            ensure_ascii=False,
+        )
+        parsed_pri = parse_ai_json_timetable(pri_ai_json)
+        self.assertTrue(parsed_pri["ok"], parsed_pri.get("error"))
+        self.assertEqual(sorted(parsed_pri["template"]["grid"].keys()), ["1", "2", "3", "4", "5"])
+        self.assertEqual(parsed_pri["template"]["grid"]["5"][0]["subject"], "PE")
+
+        oe_ai_json = _json.dumps(
+            {
+                "class_name": "4A",
+                "cycle_length": 10,
+                "cycle_days": {
+                    "Week A Mon": [{"period": 1, "subject": "CHIN"}],
+                    "單週週五": [{"period": 1, "subject": "ENG"}],
+                    "B3": [{"period": 1, "subject": "MATH"}],
+                    "Week B (Fri)": [{"period": 1, "subject": "BIO"}],
+                },
+            },
+            ensure_ascii=False,
+        )
+        parsed_oe = parse_ai_json_timetable(oe_ai_json)
+        self.assertTrue(parsed_oe["ok"], parsed_oe.get("error"))
+        self.assertEqual(parsed_oe["template"]["grid"]["1"][0]["subject"], "CHIN")
+        self.assertEqual(parsed_oe["template"]["grid"]["5"][0]["subject"], "ENG")
+        self.assertEqual(parsed_oe["template"]["grid"]["8"][0]["subject"], "MATH")
+        self.assertEqual(parsed_oe["template"]["grid"]["10"][0]["subject"], "BIO")
+        self.assertFalse(parse_ai_json_timetable('{"cycle_days":{"15":[{"period":1,"subject":"ENG"}]}}')["ok"])
+        self.assertFalse(parse_ai_json_timetable('{"cycle_days":{"SunFoo":[{"period":1,"subject":"ENG"}]}}')["ok"])
+
+        # 5. Summer MM-DD year inference maps July/Aug queries for '09-01' to upcoming September
+        self.db.upsert_user(
+            "u_r3_summer",
+            school_key=adopted_weekly_key,
+            class_name="P4A",
+            cycle_days={"1": [{"period": 1, "subject": "CHIN"}], "3": [{"period": 1, "subject": "MATH"}]},
+        )
+        p_aug_sep, _ = build_user_schedule_payload(
+            self.db,
+            "u_r3_summer",
+            mode="next_school",
+            custom="09-01",
+            now_dt=datetime(2027, 8, 25, 10, 0, tzinfo=hkt),
+        )
+        self.assertEqual(p_aug_sep["info"]["date"], "2027-09-01")
+        p_aug_jan, _ = build_user_schedule_payload(
+            self.db,
+            "u_r3_summer",
+            mode="next_school",
+            custom="01-05",
+            now_dt=datetime(2027, 8, 25, 10, 0, tzinfo=hkt),
+        )
+        self.assertEqual(p_aug_jan["info"]["date"], "2028-01-05")
+        p_mar_sep, _ = build_user_schedule_payload(
+            self.db,
+            "u_r3_summer",
+            mode="next_school",
+            custom="09-01",
+            now_dt=datetime(2027, 3, 15, 10, 0, tzinfo=hkt),
+        )
+        self.assertEqual(p_mar_sep["info"]["date"], "2026-09-01")
+
+        # 6. PersistentTimetableView supports global timeout=None while per-message views use bounded timeout=900
+        async def _check_views() -> None:
+            v_global = PersistentTimetableView(db=self.db, cooldowns=self.cooldowns)
+            self.assertIsNone(v_global.timeout)
+            self.assertTrue(v_global.is_persistent())
+
+            v_msg = PersistentTimetableView(db=self.db, cooldowns=self.cooldowns, owner_id="u_r3_summer", timeout=900)
+            self.assertEqual(v_msg.timeout, 900)
+
+            edits: list[dict] = []
+
+            class _StepInter:
+                user = types.SimpleNamespace(id="u_r3_summer")
+                guild = None
+                message = types.SimpleNamespace(
+                    embeds=[types.SimpleNamespace(footer=types.SimpleNamespace(text="📅 2027-09-01 · 🌐 OK"))],
+                    flags=types.SimpleNamespace(ephemeral=False),
+                    interaction_metadata=types.SimpleNamespace(user=types.SimpleNamespace(id="u_r3_summer")),
+                )
+
+                class response:
+                    @staticmethod
+                    async def defer(**kwargs) -> None:
+                        return None
+
+                @staticmethod
+                async def edit_original_response(**kwargs) -> None:
+                    edits.append(kwargs)
+
+            await v_msg.next_day_btn.callback(_StepInter())
+            self.assertEqual(len(edits), 1)
+            self.assertEqual(edits[0]["view"].timeout, 900)
+
+        asyncio.run(_check_views())
+
 
 if __name__ == "__main__":
     unittest.main()

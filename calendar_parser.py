@@ -226,16 +226,18 @@ def validate_calendar_json_with_weekday_crosscheck(
         return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
 
     raw_mode = str(data.get("calendar_mode") or "cycle").strip().lower()
-    if raw_mode not in {"cycle", "offline", "snapshot", "odd_even"}:
+    if raw_mode not in {"cycle", "offline", "snapshot", "odd_even", "weekly"}:
         return {
             "ok": False,
-            "error": f"不支援的 `calendar_mode`: `{raw_mode}`（應為 `cycle`、`odd_even` 或 `snapshot`）。",
+            "error": f"不支援的 `calendar_mode`: `{raw_mode}`（應為 `cycle`、`odd_even`、`weekly` 或 `snapshot`）。",
             "mismatches": [],
             "warnings": [],
         }
 
     if raw_mode == "odd_even":
         cycle_len = 10
+    elif raw_mode == "weekly":
+        cycle_len = 5
     else:
         try:
             cycle_len = int(data.get("cycle_length") or 6)
@@ -412,7 +414,7 @@ def validate_calendar_json_with_weekday_crosscheck(
     if holiday_overlap:
         warnings.append(f"有 {len(holiday_overlap)} 個循環日與假期重疊（例如 `{holiday_overlap[0]}`），請確認是否調課。")
 
-    if not norm_cycle_days and not anchor_date_iso and not event_ranges:
+    if not norm_cycle_days and not anchor_date_iso and not event_ranges and raw_mode != "weekly":
         return {
             "ok": False,
             "error": "這份校曆 JSON 既沒有 `cycle_days`／`anchor_date`，也沒有假期或活動資料。",
@@ -420,11 +422,15 @@ def validate_calendar_json_with_weekday_crosscheck(
             "warnings": [],
         }
 
-    effective_mode = "odd_even" if raw_mode == "odd_even" else "snapshot"
+    effective_mode = (
+        "odd_even"
+        if raw_mode == "odd_even"
+        else ("weekly" if raw_mode == "weekly" else "snapshot")
+    )
     offline_cfg: dict[str, Any] = {}
-    if anchor_date_iso or holidays or exams or compressed or raw_mode == "odd_even":
+    if anchor_date_iso or holidays or exams or compressed or raw_mode in ("odd_even", "weekly"):
         offline_cfg = {
-            "calendar_mode": "odd_even" if raw_mode == "odd_even" else "offline",
+            "calendar_mode": "odd_even" if raw_mode == "odd_even" else ("weekly" if raw_mode == "weekly" else "offline"),
             "cycle_length": cycle_len,
             "anchor_date": anchor_date_iso,
             "anchor_day": anchor_day_int,
