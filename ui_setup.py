@@ -1610,7 +1610,8 @@ class EditOfflineEventsModal(discord.ui.Modal):
         # Copy-on-write isolation: never mutate a shared HK directory school or another user's school in place!
         if self.db.is_school_shared_or_directory(school["school_key"], exclude_user_id=self.user_id):
             off_cfg.pop("directory_source", None)
-            target_key = f"fork-{make_school_key(f'{self.user_id}:{school[\"school_key\"]}')}"
+            orig_skey = school["school_key"]
+            target_key = f"fork-{make_school_key(f'{self.user_id}:{orig_skey}')}"
             self.db.upsert_school(
                 school_key=target_key,
                 name=school["name"],

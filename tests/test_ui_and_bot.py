@@ -984,6 +984,7 @@ class TestUIAndBot(unittest.TestCase):
 
     def test_audit_fixes_dup_refresh_fork_isolation_hybrid_ics_weekly_cal_en_tips_and_elective_memory(self) -> None:
         import re
+        from schedule_engine import build_user_schedule_payload
         from ui_setup import CalendarMenuView, EditOfflineEventsModal
 
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
