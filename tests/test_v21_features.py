@@ -451,7 +451,7 @@ class TestV21Features(unittest.TestCase):
             v_more_new = MoreMenuView(self.db, self.cooldowns, "u_new")
             self.assertEqual(
                 [c.label for c in v_more_new.children if isinstance(c, discord.ui.Button)],
-                ["🔗 輸分享碼", "⬅️ 返回主頁"],
+                ["🔗 輸分享碼", "📣 分享機器人", "⬅️ 返回主頁"],
             )
 
             # 2. Bound-school-only user (no timetable yet): hides Personal hub, hides Demo & Create Share, keeps Delete
@@ -480,7 +480,7 @@ class TestV21Features(unittest.TestCase):
             v_more_bound = MoreMenuView(self.db, self.cooldowns, "u_bound_only")
             self.assertEqual(
                 [c.label for c in v_more_bound.children if isinstance(c, discord.ui.Button)],
-                ["🔗 輸分享碼", "🗑️ 刪除資料", "⬅️ 返回主頁"],
+                ["🔗 輸分享碼", "📣 分享機器人", "🗑️ 刪除資料", "⬅️ 返回主頁"],
             )
             v_cal_unbound = CalendarMenuView(self.db, self.cooldowns, "u_new")
             self.assertFalse(v_cal_unbound.is_manage_mode)
@@ -513,7 +513,7 @@ class TestV21Features(unittest.TestCase):
             v_more_full = MoreMenuView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
                 [c.label for c in v_more_full.children if isinstance(c, discord.ui.Button)],
-                ["🔗 輸分享碼", "📤 生分享碼", "💾 匯出備份", "🗑️ 刪除資料", "⬅️ 返回主頁"],
+                ["🔗 輸分享碼", "📤 生分享碼", "📣 分享機器人", "💾 匯出備份", "🗑️ 刪除資料", "⬅️ 返回主頁"],
             )
             v_dm_on = DmPushSettingsView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(len(v_dm_on.children), 4)
@@ -851,6 +851,7 @@ class TestV21Features(unittest.TestCase):
             PasteAiJsonModal,
             PasteCalendarJsonModal,
             PersonalMenuView,
+            ShareBotView,
             ShareCodeRedeemModal,
             SnapshotPreviewConfirmView,
             UploadTimetablePdfModal,
@@ -1025,6 +1026,7 @@ class TestV21Features(unittest.TestCase):
                 ("DmPushSettingsView", DmPushSettingsView(self.db, self.cooldowns, uid)),
                 ("PersonalMenuView", PersonalMenuView(self.db, self.cooldowns, uid)),
                 ("MoreMenuView", MoreMenuView(self.db, self.cooldowns, uid)),
+                ("ShareBotView", ShareBotView(self.db, self.cooldowns, uid, client_id="123456789012345678", in_guild=True, from_setup=True)),
                 ("ConfirmDeleteView", ConfirmDeleteView(self.db, self.cooldowns, uid)),
                 ("CalibrationView", CalibrationView(self.db, uid, self.cooldowns, from_setup=True)),
                 ("AiTrackBView", AiTrackBView(self.db, self.cooldowns, uid)),

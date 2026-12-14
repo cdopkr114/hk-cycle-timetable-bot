@@ -66,7 +66,14 @@ from timetable_parser import (
     resolve_template_with_electives,
 )
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
-from ui_setup_common import _OwnerScopedSubMenu, _dashboard_for_user, _user_lang
+from ui_setup_common import (
+    _OwnerScopedSubMenu,
+    _dashboard_for_user,
+    _user_lang,
+    build_bot_share_links,
+    build_share_bot_payload,
+    resolve_interaction_client_id,
+)
 from ui_setup_editors import (
     AddLessonModal,
     CustomBellModal,
@@ -2517,8 +2524,129 @@ class PersonalMenuView(_OwnerScopedSubMenu):
         await self._go_home(interaction)
 
 
+class ShareBotView(discord.ui.View):
+    """Interactive share-this-bot view with static 1-tap OAuth2 link buttons & optional channel post."""
+
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager | None,
+        user_id: str,
+        *,
+        client_id: str | int | None = None,
+        in_guild: bool = False,
+        from_setup: bool = False,
+        public_card: bool = False,
+    ) -> None:
+        super().__init__(timeout=None if public_card else 600)
+        self.db = db
+        self.cooldowns = cooldowns or CooldownManager()
+        self.user_id = str(user_id)
+        self.client_id = str(client_id or "")
+        self.in_guild = in_guild
+        self.from_setup = from_setup
+        self.public_card = public_card
+        lang = _user_lang(db, self.user_id)
+        self.lang = lang
+
+        links = build_bot_share_links(client_id)
+        if links["user_install_url"]:
+            self.add_item(
+                discord.ui.Button(
+                    label=tr(lang, "➕ 個人直裝（免加群）", "➕ Add to My Apps"),
+                    style=discord.ButtonStyle.link,
+                    url=links["user_install_url"],
+                    row=0,
+                )
+            )
+        if links["guild_invite_url"] and links["guild_invite_url"] != links["user_install_url"]:
+            self.add_item(
+                discord.ui.Button(
+                    label=tr(lang, "🏫 邀請進班群", "🏫 Add to Server"),
+                    style=discord.ButtonStyle.link,
+                    url=links["guild_invite_url"],
+                    row=0,
+                )
+            )
+
+        if not public_card:
+            if in_guild:
+                post_btn = discord.ui.Button(
+                    label=tr(lang, "📢 發到本頻道安利", "📢 Post to Channel"),
+                    style=discord.ButtonStyle.success,
+                    row=1,
+                )
+                post_btn.callback = self._on_post_public  # type: ignore[method-assign]
+                self.add_item(post_btn)
+            if from_setup:
+                back_btn = discord.ui.Button(
+                    label=tr(lang, "⬅️ 返回分享更多", "⬅️ Back"),
+                    style=discord.ButtonStyle.secondary,
+                    row=1,
+                )
+                back_btn.callback = self._on_back_more  # type: ignore[method-assign]
+                self.add_item(back_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.public_card:
+            return True
+        if str(interaction.user.id) != self.user_id:
+            lang = _user_lang(self.db, str(interaction.user.id))
+            await interaction.response.send_message(
+                tr(lang, "請自行敲 `/share` 取得分享卡片哦！", "Run `/share` to open your own share card!"),
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def _on_post_public(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        wait_s = self.cooldowns.check_and_touch(self.user_id, "bot_share_post", 30.0)
+        if wait_s > 0:
+            await interaction.response.send_message(
+                tr(lang, f"⏳ 剛分享過卡片啦，請 `{wait_s}` 秒後再發！", f"⏳ Recently shared — please wait `{wait_s}`s!"),
+                ephemeral=True,
+            )
+            return
+        cid = self.client_id or resolve_interaction_client_id(interaction)
+        _, pub_embed, _ = build_share_bot_payload(lang=lang, client_id=cid, public_card=True)
+        pub_view = ShareBotView(
+            self.db,
+            self.cooldowns,
+            self.user_id,
+            client_id=cid,
+            in_guild=True,
+            from_setup=False,
+            public_card=True,
+        )
+        await interaction.response.send_message(embed=pub_embed, view=pub_view, ephemeral=False)
+
+    async def _on_back_more(self, interaction: discord.Interaction) -> None:
+        user = self.db.get_user(self.user_id)
+        lang = normalize_lang((user or {}).get("language"))
+        has_timetable = bool(user and user.get("cycle_days"))
+        content = (
+            tr(
+                lang,
+                "🔗 **同班分享與資料管理**：10 秒輸入／生成同班分享碼、分享本機器人、匯出 JSON 備份，或隨時清除你的個人資料：",
+                "🔗 **Share & Data Management**: Redeem/create share codes, share this bot, export JSON backup, or delete your data:",
+            )
+            if has_timetable
+            else tr(
+                lang,
+                "🔗 **同班分享與資料管理**：輸入同班 10 秒分享碼、分享本機器人給同學，或清除你已綁定的資料：",
+                "🔗 **Share & Data Management**: Redeem a class share code, share this bot with classmates, or delete your data:",
+            )
+        )
+        await interaction.response.edit_message(
+            content=content,
+            embed=None,
+            view=MoreMenuView(self.db, self.cooldowns, self.user_id),
+        )
+
+
 class MoreMenuView(_OwnerScopedSubMenu):
-    """Focused context-aware mobile hub for class share codes and account data deletion."""
+    """Focused context-aware mobile hub for class share codes, sharing the bot, and account data deletion."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str) -> None:
         super().__init__(db, cooldowns, user_id)
@@ -2535,6 +2663,11 @@ class MoreMenuView(_OwnerScopedSubMenu):
             create_share_btn.callback = self._on_create_share  # type: ignore[method-assign]
             self.add_item(create_share_btn)
 
+        share_bot_btn = discord.ui.Button(label=tr(lang, "📣 分享機器人", "📣 Share Bot"), style=discord.ButtonStyle.primary, row=0)
+        share_bot_btn.callback = self._on_share_bot  # type: ignore[method-assign]
+        self.add_item(share_bot_btn)
+
+        if has_timetable:
             export_btn = discord.ui.Button(label=tr(lang, "💾 匯出備份", "💾 Export"), style=discord.ButtonStyle.secondary, row=1)
             export_btn.callback = self._on_export_backup  # type: ignore[method-assign]
             self.add_item(export_btn)
@@ -2550,6 +2683,24 @@ class MoreMenuView(_OwnerScopedSubMenu):
 
     async def _on_redeem(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id))
+
+    async def _on_share_bot(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        cid = resolve_interaction_client_id(interaction)
+        copy_text, embed, _ = build_share_bot_payload(lang=lang, client_id=cid, public_card=False)
+        await interaction.response.edit_message(
+            content=copy_text,
+            embed=embed,
+            view=ShareBotView(
+                self.db,
+                self.cooldowns,
+                self.user_id,
+                client_id=cid,
+                in_guild=(getattr(interaction, "guild", None) is not None),
+                from_setup=True,
+                public_card=False,
+            ),
+        )
 
     async def _on_create_share(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
@@ -2597,11 +2748,25 @@ class MoreMenuView(_OwnerScopedSubMenu):
             ),
             color=0x22C55E,
         )
-        await interaction.response.send_message(
-            content=code,
-            embed=embed,
-            ephemeral=(getattr(interaction, "guild", None) is not None),
-        )
+        install_links = build_bot_share_links(resolve_interaction_client_id(interaction))
+        install_view: discord.ui.View | None = None
+        if install_links["user_install_url"]:
+            install_view = discord.ui.View(timeout=None)
+            install_view.add_item(
+                discord.ui.Button(
+                    label=tr(lang, "➕ 同學未裝機器人？點此 1 秒安裝", "➕ Classmate new? Install Bot"),
+                    style=discord.ButtonStyle.link,
+                    url=install_links["user_install_url"],
+                )
+            )
+        send_kwargs: dict[str, Any] = {
+            "content": code,
+            "embed": embed,
+            "ephemeral": (getattr(interaction, "guild", None) is not None),
+        }
+        if install_view is not None:
+            send_kwargs["view"] = install_view
+        await interaction.response.send_message(**send_kwargs)
 
     async def _on_export_backup(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)

@@ -37,7 +37,10 @@ from ui_setup import (
     CalibrationModal,
     CalibrationView,
     SetupDashboardView,
+    ShareBotView,
     apply_demo_profile,
+    build_share_bot_payload,
+    resolve_interaction_client_id,
 )
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
@@ -54,6 +57,7 @@ SLASH_EN_TRANSLATIONS: dict[str, str] = {
     "setup_desc": "Open 20s mobile setup wizard: school calendar, PDF/JSON timetable, electives & share codes",
     "timetable_desc": "Live school calendar & timetable card (next school day by default; private in servers)",
     "calibrate_desc": "🌀 Calibrate Cycle Day / Week A-B after typhoon, rainstorm, or special suspension",
+    "share_desc": "📣 Share this HK school timetable bot with classmates (1-tap User Install & server invite)",
     # /timetable parameter names (must be lowercase, <= 32 chars, no spaces)
     "param_option_name": "option",
     "param_custom_name": "date",
@@ -793,6 +797,41 @@ class TimetableBotClient(discord.Client):
                 tr(lang, "🌀 **颱風／黑雨後循環日校準面板**：", "🌀 **Typhoon / Rainstorm Day Calibration Panel**:"),
                 view=CalibrationView(db, uid),
                 ephemeral=True,
+            )
+
+        @self.tree.command(
+            name="share",
+            description=app_commands.locale_str(
+                "📣 分享香港中小學課表機器人給同班同學（附 1 秒個人直裝與邀請進班群連結）",
+                key="share_desc",
+            ),
+        )
+        @app_commands.allowed_installs(guilds=True, users=True)
+        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+        async def slash_share(interaction: discord.Interaction) -> None:
+            uid = str(interaction.user.id)
+            lang = _user_lang(db, uid)
+            if not self._is_channel_allowed(interaction):
+                await interaction.response.send_message(
+                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
+                    ephemeral=True,
+                )
+                return
+            cid = resolve_interaction_client_id(interaction)
+            copy_text, embed, _ = build_share_bot_payload(lang=lang, client_id=cid, public_card=False)
+            await interaction.response.send_message(
+                content=copy_text,
+                embed=embed,
+                view=ShareBotView(
+                    db,
+                    cooldowns,
+                    uid,
+                    client_id=cid,
+                    in_guild=(interaction.guild is not None),
+                    from_setup=False,
+                    public_card=False,
+                ),
+                ephemeral=(interaction.guild is not None),
             )
 
     async def periodic_ics_refresh_loop(self) -> None:

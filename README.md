@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![discord.py](https://img.shields.io/badge/discord.py-2.7%2B-5865F2?logo=discord&logoColor=white)](https://github.com/Rapptz/discord.py)
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Tests](https://img.shields.io/badge/Tests-67%20Passing-22C55E)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-68%20Passing-22C55E)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
 [**📱 20 秒手機上手**](#-普通同學-3-步上手免電腦免寫程式) · [**🧩 系統架構**](#-系統架構概覽) · [**🛠️ 開發者自部署**](#️-開發者自部署指南) · [**🔒 隱私與條款**](PRIVACY.md)
@@ -41,7 +41,7 @@
   - **軌道 A（彈窗直傳 PDF／本地 `pdfplumber` 解析）**：敲 `/setup` → `📄 課表匯入` → `📄 上傳 PDF` 直接在 Discord 彈窗選取班別課表 PDF（亦支援 `.json`），自動清洗粘連時間、支援 `Day 1–14`／`第一日`／`Day I–VIII`／`Day A–H`／`週一至週五`、橫向轉置課表（Day 在左欄）與無框線文字表回退，抓出學校真實每節時間、過濾小息午膳、保留雙老師／雙課室分班與**單節特例課室覆蓋**；
   - **軌道 B（一鍵複製純 Prompt → 免費 AI 轉單行 JSON）**：面對 eClass、aSc、WebSAMS、自製 Excel 或手機拍的課表照片，一鍵複製純文字 Prompt 丟給任何免費 AI 轉成單行緊湊 JSON 再貼回匯入（在機器人私訊 DM 使用 `/setup` 切 App 也不會消失），伺服器 **零 AI 費用**卻能 100% 吃下任何排版；
   - **貴校專屬鐘點、單節微調與 JSON 備份**：匯入課表後可隨時點 `⏱️ 編輯鐘點` 自訂本校常規與壓縮時間、點 `📝 微調單節` 速改單節課表或撰寫 Day 小提醒，亦可在「分享更多」點 `💾 匯出備份` 下載個人 `.json` 備份檔。
-- **🔗 同班 10 秒分享碼**：全班只需一位同學設定好校曆與班別課表並產生分享碼（如 `HK-7F3K9A`），其他同學輸入後在手機下拉選單點選自己的選修科，10 秒完工。
+- **🔗 同班 10 秒分享碼 ＋ 📣 一鍵分享機器人（`/share`）**：全班只需一位同學設定好校曆與班別課表並產生分享碼（如 `HK-7F3K9A`，附帶 1 秒安裝 Bot 連結），其他同學輸入後在手機下拉選單點選自己的選修科，10 秒完工；亦可隨時輸入 **`/share`** 或於 `/setup` → `🔗 分享更多` → **`📣 分享機器人`**，一鍵複製安利文案、取得「個人直裝／邀請進班群」直鏈或直接發到班群頻道！
 - **🎨 彩色 Embed 卡片 ＋ 實時上課倒數 ＋ 持久化翻頁與直裝**：支援常規／壓縮時間表自動切換、上課日實時高亮 `▶️ 現正上課` 與 `⏭️ 下一節倒數／跑班課室`；`/timetable` 底部配備持久化拉表、`◀️`/`▶️` 翻天與 `🔎 查日期` 彈窗（隔夜或重啟 Bot 都不會變磚）；支援 **Discord User Install（個人直裝）**，群組內預設僅自己可見並附「📢 公開」按鈕。
 - **🏫 務實單進程 SQLite 雙層隔離**：同校同學共享一份校曆快取與不可變校曆快照（保護學校官網流量），個人課表、選修、推送偏好與校準按 Discord User ID 獨立隔離，內建 WAL 並發鎖與每日在線冷備份（`./bot_ctl.sh backup`），整套程式常駐記憶體僅約 **40–60 MB**。
 
@@ -119,7 +119,7 @@ cp .env.example .env
 python -m unittest discover -s tests -v
 ```
 
-測試套件（共 67 項，已接入 [GitHub Actions CI](.github/workflows/ci.yml)）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與刪檔／編輯不污染全港共享目錄保護、`.ics` 解析與 12 秒探測／小學固定週停課校準／離線循環周／颱風校準／實時上課高亮、中／小學 PDF 表格解析（含中文／羅馬／字母表頭與橫向轉置課表）與 120+ 三語科目及智能帶物提醒、視覺化單節微調／選修記憶／備份還原、繁／簡／英全介面與原生斜槓指令三語本地化，以及全倉庫零敏感詞脫敏掃描。
+測試套件（共 68 項，已接入 [GitHub Actions CI](.github/workflows/ci.yml)）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與刪檔／編輯不污染全港共享目錄保護、`.ics` 解析與 12 秒探測／小學固定週停課校準／離線循環周／颱風校準／實時上課高亮、中／小學 PDF 表格解析（含中文／羅馬／字母表頭與橫向轉置課表）與 120+ 三語科目及智能帶物提醒、視覺化單節微調／選修記憶／分享機器人／備份還原、繁／簡／英全介面與原生斜槓指令三語本地化，以及全倉庫零敏感詞脫敏掃描。
 
 ---
 

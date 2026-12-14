@@ -6,6 +6,7 @@ Shared lightweight UI helpers and owner-scoped base view for the /setup wizard s
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import discord
@@ -13,6 +14,128 @@ import discord
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, tr
 from ui_embeds import build_setup_dashboard_embed
+
+
+def build_bot_share_links(client_id: str | int | None = None) -> dict[str, str]:
+    """Build official Discord User Install & Guild Invite URLs (with optional env override)."""
+    custom_url = (os.getenv("BOT_SHARE_URL") or "").strip()
+    raw_id = str(client_id or os.getenv("BOT_APPLICATION_ID") or "").strip()
+    app_id = raw_id if raw_id.isdigit() else ""
+
+    user_install_url = (
+        f"https://discord.com/oauth2/authorize?client_id={app_id}&integration_type=1&scope=applications.commands"
+        if app_id
+        else custom_url
+    )
+    guild_invite_url = (
+        f"https://discord.com/oauth2/authorize?client_id={app_id}&integration_type=0&scope=bot%20applications.commands"
+        if app_id
+        else custom_url
+    )
+    universal_url = custom_url or (
+        f"https://discord.com/oauth2/authorize?client_id={app_id}" if app_id else ""
+    )
+    return {
+        "app_id": app_id,
+        "universal_url": universal_url,
+        "user_install_url": user_install_url,
+        "guild_invite_url": guild_invite_url,
+    }
+
+
+def resolve_interaction_client_id(interaction: discord.Interaction | Any) -> str:
+    """Safely read the running Discord bot's application_id / user.id from an interaction."""
+    client = getattr(interaction, "client", None)
+    if client is None:
+        return ""
+    app_id = getattr(client, "application_id", None)
+    if app_id:
+        return str(app_id)
+    bot_user = getattr(client, "user", None)
+    if bot_user is not None and getattr(bot_user, "id", None):
+        return str(bot_user.id)
+    return ""
+
+
+def build_share_bot_payload(
+    *,
+    lang: str = "zh-Hant",
+    client_id: str | int | None = None,
+    public_card: bool = False,
+) -> tuple[str, discord.Embed, dict[str, str]]:
+    """Build copy-ready share text, Embed card, and install URLs for sharing this Bot."""
+    norm = normalize_lang(lang)
+    links = build_bot_share_links(client_id)
+    share_url = links["universal_url"] or links["user_install_url"]
+
+    url_line = f"\n👉 {share_url}" if share_url else ""
+    copy_text = tr(
+        norm,
+        "📅 推薦一個超好用的香港中小學課表 Discord 機器人（免電腦、20 秒手機上手）！\n"
+        "支援小學固定週、中學循環周 Day 1–N、單雙周、壓縮時間表、颱風校準、每晚私訊提醒、同班 10 秒分享碼，並支援繁／簡／英三語及全港 170+ 校官方校曆庫！"
+        f"{url_line}",
+        "📅 Check out this free HK Primary & Secondary School Timetable Discord Bot (20s mobile setup)!\n"
+        "Supports Primary Fixed Mon–Fri, Cycle Days 1–N, Odd/Even weeks, compressed timetables, typhoon calibration, nightly DM reminders, 10s class share codes & trilingual UI:"
+        f"{url_line}",
+    )
+
+    desc_lines = [
+        tr(
+            norm,
+            "專為香港中小學生而設、零收費、免電腦、全程手機 20 秒完成設定的開源課表機器人：",
+            "A free, open-source Discord timetable bot built for Hong Kong primary & secondary students (20s mobile setup):",
+        ),
+        tr(
+            norm,
+            "• 🏫 **全學制校曆**：小學固定週 / 中學循環周 `Day 1–N` / 單雙周 / 全港 170+ 校官方校曆庫",
+            "• 🏫 **All HK Calendars**: Primary Mon–Fri / Cycle `Day 1–N` / Odd-Even / 170+ HK Schools Directory",
+        ),
+        tr(
+            norm,
+            "• 📄 **20 秒匯入**：手機直傳課表 PDF、免費 AI 轉 JSON，或同班 10 秒分享碼 `HK-XXXXXX`",
+            "• 📄 **20s Import**: Upload PDF on mobile, free AI JSON prompt, or 10s classmate share code `HK-XXXXXX`",
+        ),
+        tr(
+            norm,
+            "• ⏱️ **實時課表卡片**：現正上課高亮、下一節跑班課室倒數、壓縮時間表自動切換、每晚私訊提醒",
+            "• ⏱️ **Live Cards**: Active period highlight, next-class room countdown, compressed schedules & nightly DMs",
+        ),
+        tr(
+            norm,
+            "• 🌐 **全鏈路三語**：繁體中文 / 简体中文 / English 一鍵切換，支援 Discord 個人直裝（免加群）",
+            "• 🌐 **Full Trilingual**: Traditional / Simplified / English + Discord User Install (works in any chat)",
+        ),
+    ]
+    if not public_card:
+        desc_lines.append(
+            tr(
+                norm,
+                "\n💡 **長按上方純文字 → 複製文字** 即可貼到 WhatsApp／IG／Discord 傳給同學，或點下方按鈕 1 秒安裝／發到本頻道安利！",
+                "\n💡 **Long-press the text above → Copy Text** to share on WhatsApp/IG/Discord, or use the buttons below to install or post to this channel!",
+            )
+        )
+    else:
+        desc_lines.append(
+            tr(
+                norm,
+                "\n👇 點下方 **「➕ 個人直裝」** 加到自己的 Discord 帳號（私訊／任何群都用到），裝完敲 `/setup` 20 秒就搞定！",
+                "\n👇 Tap **`➕ Add to My Apps`** to install to your Discord account, then run `/setup` to get started in 20 seconds!",
+            )
+        )
+
+    embed = discord.Embed(
+        title=tr(norm, "📣 分享香港中小學課表機器人", "📣 Share HK School Timetable Bot"),
+        description="\n".join(desc_lines),
+        color=0x5865F2,
+    )
+    embed.set_footer(
+        text=tr(
+            norm,
+            "🔒 開源免費 · 僅儲存必要課表設定 · 絕不讀取聊天記錄",
+            "🔒 Free & Open-Source · Minimal data · Zero chat logging",
+        )
+    )
+    return ("" if public_card else copy_text), embed, links
 
 
 def _user_lang(db: TimetableDB, user_id: str) -> str:

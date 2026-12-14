@@ -349,9 +349,9 @@ class TestUIAndBot(unittest.TestCase):
             self.assertIn("12:45", p8_preset["compressed"]["summary_note"])
             self.assertTrue(p8_preset["compressed"]["periods"]["8"].endswith("12:45"))
 
-            # 2. All 3 slash commands enable Discord User Install + all contexts
+            # 2. All 4 slash commands enable Discord User Install + all contexts
             cmds = {c.name: c for c in client.tree.get_commands()}
-            for name in ("setup", "timetable", "calibrate"):
+            for name in ("setup", "timetable", "calibrate", "share"):
                 self.assertIn(name, cmds)
                 cmd = cmds[name]
                 self.assertTrue(cmd.allowed_installs and cmd.allowed_installs.user and cmd.allowed_installs.guild)
@@ -951,7 +951,7 @@ class TestUIAndBot(unittest.TestCase):
             await client.tree.set_translator(translator)
 
             cmds = {c.name: c for c in client.tree.get_commands()}
-            for name in ("setup", "timetable", "calibrate"):
+            for name in ("setup", "timetable", "calibrate", "share"):
                 payload = await cmds[name].get_translated_payload(client.tree, translator)
                 desc_locs = payload.get("description_localizations") or {}
                 self.assertIn("en-US", desc_locs, f"{name} missing en-US description")
@@ -1168,6 +1168,77 @@ class TestUIAndBot(unittest.TestCase):
             share_code = inter_sc.response.sent[-1]["content"]
             redeemed_sc = self.db.redeem_share_code(share_code)
             self.assertNotIn("selected_electives", redeemed_sc["payload"]["template"])
+
+        asyncio.run(_run())
+
+    def test_share_bot_feature_links_trilingual_public_post_and_cooldown(self) -> None:
+        import re
+        from ui_setup import ShareBotView, build_bot_share_links, build_share_bot_payload
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+        class _CaptureResp:
+            def __init__(self) -> None:
+                self.edits: list[dict] = []
+                self.sent: list[dict] = []
+
+            async def edit_message(self, content: str = "", **kwargs) -> None:
+                self.edits.append({"content": content, **kwargs})
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.sent.append({"content": content, **kwargs})
+
+        class _Inter:
+            def __init__(self, uid: str, *, guild: object = None, app_id: int = 123456789012345678) -> None:
+                self.user = types.SimpleNamespace(id=uid)
+                self.guild = guild
+                self.client = types.SimpleNamespace(application_id=app_id, user=types.SimpleNamespace(id=app_id))
+                self.response = _CaptureResp()
+
+        async def _run() -> None:
+            links = build_bot_share_links("123456789012345678")
+            self.assertIn("integration_type=1", links["user_install_url"])
+            self.assertIn("integration_type=0", links["guild_invite_url"])
+            self.assertIn("client_id=123456789012345678", links["universal_url"])
+
+            # 1. Open Share Bot from MoreMenuView inside a guild channel
+            self.db.upsert_user("u_share_bot", class_name="4A", language="zh-Hans")
+            more_v = MoreMenuView(self.db, self.cooldowns, "u_share_bot")
+            inter_open = _Inter("u_share_bot", guild=object())
+            await more_v._on_share_bot(inter_open)
+            opened = inter_open.response.edits[-1]
+            self.assertIn("123456789012345678", opened["content"])
+            self.assertNotIn("曆", opened["content"])
+            self.assertNotIn("課", opened["content"])
+            sv = opened["view"]
+            self.assertIsInstance(sv, ShareBotView)
+            link_btns = [c for c in sv.children if isinstance(c, discord.ui.Button) and c.style == discord.ButtonStyle.link]
+            self.assertEqual(len(link_btns), 2)
+
+            # 2. Post public card to channel + enforce 30s anti-spam cooldown
+            inter_pub = _Inter("u_share_bot", guild=object())
+            await sv._on_post_public(inter_pub)
+            pub_sent = inter_pub.response.sent[-1]
+            self.assertFalse(pub_sent["ephemeral"])
+            pub_view = pub_sent["view"]
+            self.assertTrue(all(c.style == discord.ButtonStyle.link for c in pub_view.children if isinstance(c, discord.ui.Button)))
+
+            inter_pub2 = _Inter("u_share_bot", guild=object())
+            await sv._on_post_public(inter_pub2)
+            self.assertTrue(inter_pub2.response.sent[-1]["ephemeral"])
+            self.assertIn("⏳", inter_pub2.response.sent[-1]["content"])
+
+            # 3. English mode has zero CJK leak in copy text, embed, and buttons
+            self.db.update_user_language("u_share_bot", "en")
+            en_txt, en_emb, _ = build_share_bot_payload(lang="en", client_id="123456789012345678", public_card=False)
+            self.assertIsNone(cjk_re.search(en_txt))
+            self.assertIsNone(cjk_re.search(en_emb.title or ""))
+            self.assertIsNone(cjk_re.search(en_emb.description or ""))
+            self.assertIsNone(cjk_re.search((en_emb.footer.text if en_emb.footer else "") or ""))
+            sv_en = ShareBotView(self.db, self.cooldowns, "u_share_bot", client_id="123456789012345678", in_guild=True, from_setup=True)
+            for c in sv_en.children:
+                if isinstance(c, discord.ui.Button):
+                    self.assertIsNone(cjk_re.search(c.label or ""), f"CJK leak in ShareBotView button: {c.label}")
 
         asyncio.run(_run())
 
