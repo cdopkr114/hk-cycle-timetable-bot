@@ -191,15 +191,24 @@ class EditLessonDetailModal(discord.ui.Modal):
 
         day_key = str(self.day_num)
         cycle_days = {str(k): list(v) for k, v in (user.get("cycle_days") or {}).items()}
-        day_list = [dict(it) for it in cycle_days.get(day_key, [])]
+        old_day_list = [dict(it) for it in cycle_days.get(day_key, [])]
+        day_list = [dict(it) for it in old_day_list]
         existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == self.period_num), None)
+
+        day_tips = dict(user.get("day_tips") or {})
+        cur_tip = str(day_tips.get(day_key) or "").strip()
+        was_auto_tip = bool(cur_tip and cur_tip == build_auto_day_reminders(old_day_list, lang="zh-Hant"))
 
         subj_raw = self.subject_input.value.strip()
         if not subj_raw:
             if existing_idx is not None:
                 day_list.pop(existing_idx)
                 cycle_days[day_key] = day_list
-                self.db.upsert_user(self.user_id, cycle_days=cycle_days)
+                if was_auto_tip:
+                    day_tips.pop(day_key, None)
+                    self.db.upsert_user(self.user_id, cycle_days=cycle_days, day_tips=day_tips)
+                else:
+                    self.db.upsert_user(self.user_id, cycle_days=cycle_days)
                 msg = tr(
                     lang,
                     f"🗑️ **已刪除 `{self.slot_label} P{self.period_num}`**（設為空堂）。",
@@ -215,13 +224,21 @@ class EditLessonDetailModal(discord.ui.Modal):
             existing_item = day_list[existing_idx] if existing_idx is not None else {}
             bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
             time_str = str(bell_reg.get(str(self.period_num)) or existing_item.get("time") or "")
+            new_subj = _normalize_subject_code(subj_raw)
+            new_room = self.room_input.value.strip()
+            old_note = str(existing_item.get("note") or "")
+            if old_note.startswith("特例課室 ") and (
+                new_subj != str(existing_item.get("subject") or "")
+                or new_room != str(existing_item.get("room") or "")
+            ):
+                old_note = ""
             new_entry = {
                 "period": self.period_num,
                 "time": time_str,
-                "subject": _normalize_subject_code(subj_raw),
+                "subject": new_subj,
                 "teacher": self.teacher_input.value.strip(),
-                "room": self.room_input.value.strip(),
-                "note": str(existing_item.get("note") or ""),
+                "room": new_room,
+                "note": old_note,
             }
             if existing_idx is not None:
                 day_list[existing_idx] = new_entry
@@ -229,7 +246,11 @@ class EditLessonDetailModal(discord.ui.Modal):
                 day_list.append(new_entry)
             day_list.sort(key=lambda x: int(x["period"]))
             cycle_days[day_key] = day_list
-            self.db.upsert_user(self.user_id, cycle_days=cycle_days)
+            if was_auto_tip:
+                day_tips.pop(day_key, None)
+                self.db.upsert_user(self.user_id, cycle_days=cycle_days, day_tips=day_tips)
+            else:
+                self.db.upsert_user(self.user_id, cycle_days=cycle_days)
             detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
             if lang == "en":
                 detail_s = f" ({' · '.join(detail_parts)})" if detail_parts else ""
@@ -333,7 +354,11 @@ class AddLessonModal(discord.ui.Modal):
 
         day_key = str(self.day_num)
         cycle_days = {str(k): list(v) for k, v in (user.get("cycle_days") or {}).items()}
-        day_list = [dict(it) for it in cycle_days.get(day_key, [])]
+        old_day_list = [dict(it) for it in cycle_days.get(day_key, [])]
+        day_list = [dict(it) for it in old_day_list]
+        day_tips = dict(user.get("day_tips") or {})
+        cur_tip = str(day_tips.get(day_key) or "").strip()
+        was_auto_tip = bool(cur_tip and cur_tip == build_auto_day_reminders(old_day_list, lang="zh-Hant"))
         existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == p_num), None)
         bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
         time_str = str(bell_reg.get(str(p_num)) or "")
@@ -351,7 +376,11 @@ class AddLessonModal(discord.ui.Modal):
             day_list.append(new_entry)
         day_list.sort(key=lambda x: int(x["period"]))
         cycle_days[day_key] = day_list
-        self.db.upsert_user(self.user_id, cycle_days=cycle_days)
+        if was_auto_tip:
+            day_tips.pop(day_key, None)
+            self.db.upsert_user(self.user_id, cycle_days=cycle_days, day_tips=day_tips)
+        else:
+            self.db.upsert_user(self.user_id, cycle_days=cycle_days)
 
         detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
         if lang == "en":

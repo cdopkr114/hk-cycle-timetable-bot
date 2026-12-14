@@ -7,6 +7,7 @@ Shared lightweight UI helpers and owner-scoped base view for the /setup wizard s
 from __future__ import annotations
 
 import os
+import urllib.parse
 from typing import Any
 
 import discord
@@ -16,9 +17,22 @@ from i18n import normalize_lang, tr
 from ui_embeds import build_setup_dashboard_embed
 
 
+def _sanitize_share_url(raw_url: str) -> str:
+    """Return a Discord-safe https:// URL or '' if invalid."""
+    s = (raw_url or "").strip()
+    if not s:
+        return ""
+    if "://" not in s and "." in s and " " not in s:
+        s = "https://" + s
+    parsed = urllib.parse.urlsplit(s)
+    if parsed.scheme.lower() == "https" and parsed.netloc and "." in (parsed.hostname or ""):
+        return s
+    return ""
+
+
 def build_bot_share_links(client_id: str | int | None = None) -> dict[str, str]:
     """Build official Discord User Install & Guild Invite URLs (with optional env override)."""
-    custom_url = (os.getenv("BOT_SHARE_URL") or "").strip()
+    custom_url = _sanitize_share_url(os.getenv("BOT_SHARE_URL") or "")
     raw_id = str(client_id or os.getenv("BOT_APPLICATION_ID") or "").strip()
     app_id = raw_id if raw_id.isdigit() else ""
 

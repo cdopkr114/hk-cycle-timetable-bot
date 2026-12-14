@@ -1095,6 +1095,8 @@ def resolve_template_with_electives(
                     special_notes.append(f"第 {p} 節 **{subj}** 改於 **`{room}`** 上課（非平時課室）")
                 else:
                     room = default_room
+                    if note == "選修組別" or note.startswith("含特例課室覆蓋("):
+                        note = ""
             else:
                 subj = raw_subj.upper() if len(raw_subj) <= 10 else raw_subj
                 if subj in overrides:

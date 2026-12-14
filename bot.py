@@ -252,14 +252,14 @@ class PersistentTimetableSelect(discord.ui.Select):
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
                 show_publish=bool(is_ephemeral and select_interaction.guild is not None),
-                show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+                show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
             ),
         )
 
 
 def _extract_card_cursor(message: Any) -> tuple[str, Any]:
-    """Read current card date or cycle day from embed footer so ◀️/▶️ survive bot restarts."""
+    """Read current card date or slot (Day N / Mon..Fri / Week A-B) from embed footer across restarts."""
     embeds = getattr(message, "embeds", None) or []
     if not embeds:
         return "none", None
@@ -273,6 +273,24 @@ def _extract_card_cursor(message: Any) -> tuple[str, Any]:
     m_day = re.search(r"🏷️\s*Day\s*(\d{1,2})", footer_txt, re.I)
     if m_day:
         return "cycle", int(m_day.group(1))
+    wd_slot_map = {
+        "mon": 1, "週一": 1, "周一": 1,
+        "tue": 2, "週二": 2, "周二": 2,
+        "wed": 3, "週三": 3, "周三": 3,
+        "thu": 4, "週四": 4, "周四": 4,
+        "fri": 5, "週五": 5, "周五": 5,
+    }
+    m_wk = re.search(r"🏷️\s*Week\s*([AB])\s*[（(]([^）)]+)[）)]", footer_txt, re.I)
+    if m_wk:
+        wk_base = 0 if m_wk.group(1).upper() == "A" else 5
+        wd_val = wd_slot_map.get(m_wk.group(2).strip().lower())
+        if wd_val is not None:
+            return "cycle", wk_base + wd_val
+    m_wd = re.search(r"🏷️\s*(Mon|Tue|Wed|Thu|Fri|[週周][一二三四五])(?:\s|·|$)", footer_txt, re.I)
+    if m_wd:
+        wd_val = wd_slot_map.get(m_wd.group(1).strip().lower())
+        if wd_val is not None:
+            return "cycle", wd_val
     return "none", None
 
 
@@ -325,7 +343,7 @@ class QuickLookupModal(discord.ui.Modal):
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
-                show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+                show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
             ),
         )
@@ -394,8 +412,14 @@ class PersistentTimetableView(discord.ui.View):
         elif kind == "cycle" and isinstance(cur, int):
             user = self.db.get_user(uid)
             school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-            c_len = int((school or {}).get("cycle_length") or len((user or {}).get("cycle_days") or {}) or 6)
-            nxt_day = ((cur - 1 + delta) % max(1, c_len)) + 1
+            cycle_days_map = (user or {}).get("cycle_days") or {}
+            populated_days = sorted(int(k) for k in cycle_days_map.keys() if str(k).isdigit() and 1 <= int(k) <= 14)
+            c_len = int((school or {}).get("cycle_length") or len(populated_days) or 6)
+            if len(populated_days) >= 2 and cur in populated_days:
+                idx_pos = populated_days.index(cur)
+                nxt_day = populated_days[(idx_pos + delta) % len(populated_days)]
+            else:
+                nxt_day = ((cur - 1 + delta) % max(1, c_len)) + 1
             query = f"Day {nxt_day}"
         else:
             query = (get_local_now().date() + timedelta(days=delta)).isoformat()
@@ -423,7 +447,7 @@ class PersistentTimetableView(discord.ui.View):
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
-                show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
+                show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
             ),
         )

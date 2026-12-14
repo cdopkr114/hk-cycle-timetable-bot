@@ -2319,14 +2319,21 @@ class CalendarMenuView(_OwnerScopedSubMenu):
             return
         is_ephemeral = getattr(interaction, "guild", None) is not None
         await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
-        res = await asyncio.to_thread(sync_school_calendar, self.db, self.bound_school["school_key"], force=True)
+        res = await asyncio.to_thread(sync_school_calendar, self.db, self.bound_school["school_key"], force=True, lang=lang)
         banner = _format_bound_school_banner(self.bound_school, lang)
         if res.get("live_ok"):
-            status_line = tr(
-                lang,
-                f"✅ **已刷新官網校曆！**（共 `{res['cycle_days_count']}` 天循環日 · `{res['event_ranges_count']}` 條活動 · `{res['synced_at_local']}`）",
-                f"✅ **Live `.ics` calendar refreshed!** (`{res['cycle_days_count']}` cycle days · `{res['event_ranges_count']}` events · `{res['synced_at_local']}`)",
-            )
+            if self.bound_school.get("calendar_mode") != "ics" and int(res.get("cycle_days_count") or 0) == 0:
+                status_line = tr(
+                    lang,
+                    f"✅ **已刷新官網活動 `.ics`！**（共 `{res['event_ranges_count']}` 條官方假期與活動 · `{res['synced_at_local']}`）",
+                    f"✅ **Live events `.ics` refreshed!** (`{res['event_ranges_count']}` official holidays/events · `{res['synced_at_local']}`)",
+                )
+            else:
+                status_line = tr(
+                    lang,
+                    f"✅ **已刷新官網校曆！**（共 `{res['cycle_days_count']}` 天循環日 · `{res['event_ranges_count']}` 條活動 · `{res['synced_at_local']}`）",
+                    f"✅ **Live `.ics` calendar refreshed!** (`{res['cycle_days_count']}` cycle days · `{res['event_ranges_count']}` events · `{res['synced_at_local']}`)",
+                )
         else:
             err_s = res.get("last_error") or tr(lang, "暫時無法存取", "temporarily unreachable")
             status_line = tr(

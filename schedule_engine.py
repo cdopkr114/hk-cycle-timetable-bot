@@ -1375,17 +1375,23 @@ def _build_payload_with_cal(
         q_low = custom_q.lower()
         cal_mode = (config.get("school") or {}).get("calendar_mode", "offline")
 
-        # Support direct weekday queries (especially for fixed weekly primary timetables): Mon..Fri / 週一..週五
+        # Weekday queries (Mon..Sun / 週一..週日):
+        # - In Fixed Weekly (Primary) mode, Mon..Fri jump directly to slots 1..5.
+        # - In Cycle Day / Odd-Even / Live .ics modes, resolve to the nearest upcoming calendar date for that weekday!
         wd_direct_map = {
-            "mon": 1, "monday": 1, "週一": 1, "周一": 1, "星期一": 1,
-            "tue": 2, "tues": 2, "tuesday": 2, "週二": 2, "周二": 2, "星期二": 2,
-            "wed": 3, "wednesday": 3, "週三": 3, "周三": 3, "星期三": 3,
-            "thu": 4, "thur": 4, "thurs": 4, "thursday": 4, "週四": 4, "周四": 4, "星期四": 4,
-            "fri": 5, "friday": 5, "週五": 5, "周五": 5, "星期五": 5,
+            "mon": 0, "monday": 0, "週一": 0, "周一": 0, "星期一": 0,
+            "tue": 1, "tues": 1, "tuesday": 1, "週二": 1, "周二": 1, "星期二": 1,
+            "wed": 2, "wednesday": 2, "週三": 2, "周三": 2, "星期三": 2,
+            "thu": 3, "thur": 3, "thurs": 3, "thursday": 3, "週四": 3, "周四": 3, "星期四": 3,
+            "fri": 4, "friday": 4, "週五": 4, "周五": 4, "星期五": 4,
+            "sat": 5, "saturday": 5, "週六": 5, "周六": 5, "星期六": 5,
+            "sun": 6, "sunday": 6, "週日": 6, "周日": 6, "星期日": 6, "星期天": 6,
         }
+        target: date | None = None
         if q_low in wd_direct_map:
-            wd_slot = wd_direct_map[q_low]
-            if str(wd_slot) in (config.get("cycle_days") or {}):
+            wd_idx = wd_direct_map[q_low]
+            wd_slot = wd_idx + 1
+            if cal_mode == "weekly" and 1 <= wd_slot <= 5 and str(wd_slot) in (config.get("cycle_days") or {}):
                 lessons_wd = _resolve_lessons(config, wd_slot, compressed=False)
                 saved_tip_wd = (config.get("day_tips") or {}).get(str(wd_slot), "")
                 return {
@@ -1399,6 +1405,9 @@ def _build_payload_with_cal(
                     "sync_banner": None,
                     "language": lang,
                 }
+            # Non-weekly (or Sat/Sun): map to nearest upcoming calendar date matching this weekday
+            day_offset = (wd_idx - today.weekday()) % 7
+            target = today + timedelta(days=day_offset)
 
         # Support Odd/Even Week queries such as 'Week A Mon', 'Week B 週三', 'A1'..'B5'
         m_wk = re.fullmatch(
@@ -1467,36 +1476,36 @@ def _build_payload_with_cal(
                 "language": lang,
             }
 
-        target: date | None = None
-        m_iso = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", custom_q)
-        if m_iso:
-            try:
-                target = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
-            except ValueError:
-                return {
-                    "kind": "error",
-                    "mode": "custom",
-                    "message": tr(lang, f"日期 `{custom_q}` 無效，請重新檢查。", f"Invalid date `{custom_q}`."),
-                    "language": lang,
-                }
-        else:
-            m_md = re.fullmatch(r"(\d{1,2})[-/.月](\d{1,2})日?", custom_q)
-            if m_md:
-                month, day_val = int(m_md.group(1)), int(m_md.group(2))
-                year = (
-                    (today.year if month >= 9 else today.year + 1)
-                    if today.month >= 9
-                    else (today.year - 1 if month >= 9 else today.year)
-                )
+        if target is None:
+            m_iso = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", custom_q)
+            if m_iso:
                 try:
-                    target = date(year, month, day_val)
+                    target = date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
                 except ValueError:
                     return {
                         "kind": "error",
                         "mode": "custom",
-                        "message": tr(lang, f"日期 `{custom_q}` 不存在，請重新檢查。", f"Date `{custom_q}` does not exist."),
+                        "message": tr(lang, f"日期 `{custom_q}` 無效，請重新檢查。", f"Invalid date `{custom_q}`."),
                         "language": lang,
                     }
+            else:
+                m_md = re.fullmatch(r"(\d{1,2})[-/.月](\d{1,2})日?", custom_q)
+                if m_md:
+                    month, day_val = int(m_md.group(1)), int(m_md.group(2))
+                    year = (
+                        (today.year if month >= 9 else today.year + 1)
+                        if today.month >= 9
+                        else (today.year - 1 if month >= 9 else today.year)
+                    )
+                    try:
+                        target = date(year, month, day_val)
+                    except ValueError:
+                        return {
+                            "kind": "error",
+                            "mode": "custom",
+                            "message": tr(lang, f"日期 `{custom_q}` 不存在，請重新檢查。", f"Date `{custom_q}` does not exist."),
+                            "language": lang,
+                        }
 
         if target is not None:
             info = get_day_info(config, target, cal=cal)
@@ -1709,6 +1718,10 @@ def build_user_schedule_payload(
         sync_banner=sync_banner,
     )
     payload["calibration_active"] = bool(user.get("calibration"))
-    payload["calendar_mode"] = (school or {}).get("calendar_mode", "unconfigured")
+    payload["calendar_mode"] = (
+        school.get("calendar_mode", "offline")
+        if school is not None
+        else ("timetable_only" if user.get("cycle_days") else "unconfigured")
+    )
     payload["has_live_ics"] = has_live_ics
     return payload, runtime_cfg

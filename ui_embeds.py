@@ -263,8 +263,8 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             text=_clamp(
                 tr(
                     lang,
-                    f"🏷️ Day {day_num} · 🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換",
-                    f"🏷️ Day {day_num} · 🌐 {payload.get('synced_at_local', 'Unknown')} · Use menu below to switch",
+                    f"🏷️ {slot_label} · 🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換",
+                    f"🏷️ {slot_label} · 🌐 {payload.get('synced_at_local', 'Unknown')} · Use menu below to switch",
                 ),
                 512,
             )

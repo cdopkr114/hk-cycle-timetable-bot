@@ -1242,6 +1242,135 @@ class TestUIAndBot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_round2_audit_fixes_stale_tip_weekday_lookup_timetable_only_footer_and_zh_hans(self) -> None:
+        import os
+        import re
+        from datetime import datetime, timedelta, timezone
+        from i18n import to_zh_hans
+        from schedule_engine import build_user_schedule_payload
+        from timetable_parser import resolve_template_with_electives
+        from ui_setup import EditLessonDetailModal, build_bot_share_links
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+        class _R:
+            async def edit_message(self, **kw) -> None:
+                return None
+
+        async def _run() -> None:
+            # 1. Editing/deleting PE in EditLessonDetailModal clears stale auto-tip (zero stale PE & zero EN CJK leak!)
+            apply_demo_profile(self.db, "u_r2_tip")
+            self.db.update_user_language("u_r2_tip", "en")
+            u_before = self.db.get_user("u_r2_tip")
+            for item in list(u_before["cycle_days"]["3"]):
+                if item["subject"] == "PE":
+                    mod = EditLessonDetailModal(self.db, self.cooldowns, "u_r2_tip", day_num=3, period_num=item["period"])
+                    mod.subject_input._value = "ENG"
+                    await mod.on_submit(types.SimpleNamespace(user=types.SimpleNamespace(id="u_r2_tip"), response=_R()))
+            p3, rcfg3 = build_user_schedule_payload(self.db, "u_r2_tip", mode="next_school", custom="Day 3")
+            self.assertNotIn("PE", p3["tip"])
+            self.assertIsNone(cjk_re.search(p3["tip"]), f"Stale CJK leak after edit: {p3['tip']!r}")
+
+            # 2. Querying '週一' / 'Mon' on a rotating Cycle school resolves to nearest upcoming Monday date (NOT Day 1!)
+            self.db.upsert_school(
+                school_key="r2-cycle-sec",
+                name="Example Cycle Secondary",
+                short_name="ECS",
+                calendar_mode="offline",
+                cycle_length=6,
+                offline_config={"calendar_mode": "offline", "cycle_length": 6, "anchor_date": "2026-12-07", "anchor_day": 3},
+            )
+            self.db.upsert_user(
+                "u_r2_cyc",
+                school_key="r2-cycle-sec",
+                class_name="4A",
+                cycle_days={str(i): [{"period": 1, "subject": f"S{i}"}] for i in range(1, 7)},
+            )
+            hkt = timezone(timedelta(hours=8))
+            p_mon, _ = build_user_schedule_payload(
+                self.db,
+                "u_r2_cyc",
+                mode="next_school",
+                custom="週一",
+                now_dt=datetime(2026, 12, 6, 10, 0, tzinfo=hkt),  # Sunday -> next Monday is 2026-12-07 (Day 3!)
+            )
+            self.assertEqual(p_mon["kind"], "single")
+            self.assertEqual(p_mon["info"]["date"], "2026-12-07")
+            self.assertEqual(p_mon["info"]["cycle_day"], 3)
+
+            # 3. Timetable-only user (no school bound yet) keeps ◀️ / ▶️ / 🔎 Lookup buttons while hiding Calibrate & Refresh
+            self.db.upsert_user("u_r2_ttonly", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}], "3": [{"period": 1, "subject": "MATH"}]})
+            p_to, _ = build_user_schedule_payload(self.db, "u_r2_ttonly", mode="next_school")
+            self.assertEqual(p_to["calendar_mode"], "timetable_only")
+            v_to = PersistentTimetableView(
+                db=self.db,
+                cooldowns=self.cooldowns,
+                owner_id="u_r2_ttonly",
+                calendar_mode=p_to["calendar_mode"],
+                has_live_ics=p_to["has_live_ics"],
+                show_publish=False,
+                show_calibrate=False,
+            )
+            cids_to = {getattr(it, "custom_id", None) for it in v_to.children}
+            self.assertIn("hk_tt:quick_lookup", cids_to)
+            self.assertIn("hk_tt:next_day", cids_to)
+            self.assertNotIn("hk_tt:quick_calibrate", cids_to)
+
+            # 4. Primary Weekly & Odd-Even slot card footers show localized slot label & _extract_card_cursor parses them
+            self.db.upsert_school(
+                school_key="r2-pri-wk",
+                name="Example Primary",
+                short_name="EP",
+                calendar_mode="weekly",
+                cycle_length=5,
+                offline_config={"calendar_mode": "weekly", "cycle_length": 5},
+            )
+            self.db.upsert_user(
+                "u_r2_pri",
+                school_key="r2-pri-wk",
+                class_name="P4A",
+                cycle_days={"1": [{"period": 1, "subject": "CHIN"}], "3": [{"period": 1, "subject": "MATH"}]},
+                language="en",
+            )
+            p_wk, rcfg_wk = build_user_schedule_payload(self.db, "u_r2_pri", mode="next_school", custom="Mon")
+            emb_wk = build_timetable_embed(p_wk, rcfg_wk)
+            self.assertIn("🏷️ Mon", emb_wk.footer.text)
+            self.assertNotIn("Day 1", emb_wk.footer.text)
+            self.assertEqual(_extract_card_cursor(types.SimpleNamespace(embeds=[emb_wk])), ("cycle", 1))
+            oe_msg = types.SimpleNamespace(embeds=[types.SimpleNamespace(footer=types.SimpleNamespace(text="🏷️ Week B (Wed) · 🌐 OK"))])
+            self.assertEqual(_extract_card_cursor(oe_msg), ("cycle", 8))
+
+            # 5. Elective resolution strips unrelated other-subject override notes; zh-Hans idioms & BOT_SHARE_URL guard
+            tpl_clean = {
+                "class_name": "4A",
+                "elective_groups": {
+                    "Elective 1": [
+                        {"subject": "BIO", "teacher": "T01", "room": "B.LAB"},
+                        {"subject": "CHEM", "teacher": "T02", "room": "C.LAB"},
+                    ]
+                },
+                "grid": {
+                    "1": [
+                        {
+                            "period": 1,
+                            "subject": "Elective 1",
+                            "note": "含特例課室覆蓋(CHEM→R302)",
+                            "room_override": {"CHEM": "R302"},
+                        }
+                    ]
+                },
+            }
+            res_bio = resolve_template_with_electives(tpl_clean, {"Elective 1": "BIO"})
+            self.assertEqual(res_bio["cycle_days"]["1"][0]["note"], "")
+
+            self.assertEqual(to_zh_hans("介面語言"), "界面语言")
+            self.assertEqual(to_zh_hans("允許來自伺服器成員的私人訊息"), "允许来自服务器成员的私信")
+            with patch.dict(os.environ, {"BOT_SHARE_URL": "not a valid url"}):
+                safe_links = build_bot_share_links("123456789012345678")
+                self.assertTrue(safe_links["universal_url"].startswith("https://discord.com/oauth2/authorize"))
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
