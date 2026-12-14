@@ -413,18 +413,18 @@ class TimetableDB:
         with self._lock:
             ics_cycle = int(
                 self._conn.execute(
-                    "SELECT COUNT(*) FROM schools WHERE calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != ''"
+                    "SELECT COUNT(*) FROM schools WHERE school_key NOT LIKE 'fork-%' AND calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != ''"
                 ).fetchone()[0]
             )
             ics_events = int(
                 self._conn.execute(
-                    "SELECT COUNT(*) FROM schools WHERE cycle_ics_url = '' AND events_ics_url != ''"
+                    "SELECT COUNT(*) FROM schools WHERE school_key NOT LIKE 'fork-%' AND cycle_ics_url = '' AND events_ics_url != ''"
                 ).fetchone()[0]
             )
             web_cal = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM schools "
-                    "WHERE cycle_ics_url = '' AND events_ics_url = '' "
+                    "WHERE school_key NOT LIKE 'fork-%' AND cycle_ics_url = '' AND events_ics_url = '' "
                     "AND calendar_page_url != '' AND calendar_mode != 'snapshot'"
                 ).fetchone()[0]
             )
@@ -437,7 +437,7 @@ class TimetableDB:
 
     def search_ics_schools(self, query: str = "", *, limit: int = 20) -> list[dict[str, Any]]:
         q = (query or "").strip()
-        clauses = ["calendar_mode IN ('ics', 'hybrid')", "cycle_ics_url != ''"]
+        clauses = ["school_key NOT LIKE 'fork-%'", "calendar_mode IN ('ics', 'hybrid')", "cycle_ics_url != ''"]
         params: list[Any] = []
         if q:
             like = f"%{q}%"
@@ -463,11 +463,12 @@ class TimetableDB:
         """
         q = (query or "").strip()
         clauses = [
+            "school_key NOT LIKE 'fork-%'",
             "("
             "(calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != '') "
             "OR events_ics_url != '' "
             "OR (calendar_page_url != '' AND calendar_mode != 'snapshot')"
-            ")"
+            ")",
         ]
         params: list[Any] = []
         if q:
@@ -501,6 +502,35 @@ class TimetableDB:
                 return None
             self.upsert_user(uid, school_key=school["school_key"], clear_calibration=True)
             return school
+
+    def is_school_shared_or_directory(self, school_key: str, *, exclude_user_id: str | int = "") -> bool:
+        """
+        Return True if *school_key* is a pre-indexed HK public directory school OR is referenced
+        by any other user or active share code (so personal edits must copy-on-write fork).
+        """
+        skey = (school_key or "").strip()
+        if not skey:
+            return False
+        uid = str(exclude_user_id) if exclude_user_id else ""
+        with self._lock:
+            school = self.get_school(skey)
+            if school is None:
+                return False
+            off_cfg = school.get("offline_config") or {}
+            if isinstance(off_cfg, dict) and off_cfg.get("directory_source"):
+                return True
+            other_user = self._conn.execute(
+                "SELECT 1 FROM users WHERE school_key = ? AND discord_user_id != ? LIMIT 1",
+                (skey, uid),
+            ).fetchone()
+            if other_user is not None:
+                return True
+            now_iso = _utc_now_iso()
+            active_code = self._conn.execute(
+                "SELECT 1 FROM share_codes WHERE school_key = ? AND creator_user_id != ? AND expires_at >= ? LIMIT 1",
+                (skey, uid, now_iso),
+            ).fetchone()
+            return active_code is not None
 
     # ---------- User operations ----------
 

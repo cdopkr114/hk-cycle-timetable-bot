@@ -33,6 +33,7 @@ from hk_holidays import (
     lookup_subject_meta,
     merge_subject_metadata,
     normalize_subject_code_base,
+    resolve_day_tip,
 )
 from i18n import localize_event_text, normalize_lang, tr, weekday_name
 from ics_utils import (
@@ -1134,7 +1135,7 @@ def get_day_info(
     is_exam = "exam" in tags
     lessons = _resolve_lessons(config, cycle_day, is_compressed) if cycle_day else []
     saved_tip = (config.get("day_tips") or {}).get(str(cycle_day), "") if cycle_day else ""
-    tip = saved_tip or (build_auto_day_reminders(lessons, lang=lang) if lessons else "")
+    tip = resolve_day_tip(saved_tip, lessons, lang=lang) if cycle_day else ""
     loc_events = [localize_event_text(ev, lang) for ev in events]
 
     return {
@@ -1393,7 +1394,7 @@ def _build_payload_with_cal(
                     "cycle_day": wd_slot,
                     "cycle_label": format_cycle_slot_label(wd_slot, "weekly", lang=lang),
                     "lessons": lessons_wd,
-                    "tip": saved_tip_wd or build_auto_day_reminders(lessons_wd, lang=lang),
+                    "tip": resolve_day_tip(saved_tip_wd, lessons_wd, lang=lang),
                     "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
                     "sync_banner": None,
                     "language": lang,
@@ -1435,7 +1436,7 @@ def _build_payload_with_cal(
                     "cycle_day": slot,
                     "cycle_label": format_cycle_slot_label(slot, "odd_even", lang=lang),
                     "lessons": lessons_wk,
-                    "tip": saved_tip_wk or build_auto_day_reminders(lessons_wk, lang=lang),
+                    "tip": resolve_day_tip(saved_tip_wk, lessons_wk, lang=lang),
                     "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
                     "sync_banner": None,
                     "language": lang,
@@ -1460,7 +1461,7 @@ def _build_payload_with_cal(
                 "cycle_day": day_num,
                 "cycle_label": format_cycle_slot_label(day_num, cal_mode, lang=lang),
                 "lessons": lessons_day,
-                "tip": saved_tip_day or build_auto_day_reminders(lessons_day, lang=lang),
+                "tip": resolve_day_tip(saved_tip_day, lessons_day, lang=lang),
                 "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
                 "sync_banner": None,
                 "language": lang,
@@ -1673,6 +1674,7 @@ def build_user_schedule_payload(
     mode_key = (mode or "next_school").strip().lower()
     custom_q = (custom or "").strip()
 
+    has_live_ics = bool(school and ((school.get("cycle_ics_url") or "").strip() or (school.get("events_ics_url") or "").strip()))
     sync_banner: dict[str, Any] | None = None
     if school is None:
         cal = {
@@ -1693,6 +1695,7 @@ def build_user_schedule_payload(
             "event_ranges_count": cal.get("event_ranges_count", 0),
             "last_error": cal.get("last_error", ""),
             "calendar_mode": school.get("calendar_mode", "ics"),
+            "has_live_ics": has_live_ics,
         }
     else:
         cal = sync_school_calendar(db, school["school_key"], force=False, lang=lang)
@@ -1707,4 +1710,5 @@ def build_user_schedule_payload(
     )
     payload["calibration_active"] = bool(user.get("calibration"))
     payload["calendar_mode"] = (school or {}).get("calendar_mode", "unconfigured")
+    payload["has_live_ics"] = has_live_ics
     return payload, runtime_cfg

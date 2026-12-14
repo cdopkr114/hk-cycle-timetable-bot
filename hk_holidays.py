@@ -385,9 +385,23 @@ def build_auto_day_reminders(
             )
         )
 
-    if special_notes:
-        sep = "; " if normalize_lang(lang) == "en" else "；"
-        notes_joined = sep.join(to_zh_hans(n) if normalize_lang(lang) == "zh-Hans" else n for n in special_notes)
+    norm_lang = normalize_lang(lang)
+    effective_notes = list(special_notes or [])
+    if not effective_notes:
+        for it in lessons:
+            note_s = str(it.get("note") or "").strip()
+            if note_s.startswith("特例課室 "):
+                p = it.get("period", "")
+                subj = str(it.get("subject") or "").strip()
+                rm = str(it.get("room") or note_s.removeprefix("特例課室 ").strip()).strip()
+                if norm_lang == "en":
+                    effective_notes.append(f"P{p} **{subj}** is in **`{rm}`** (special room)")
+                else:
+                    effective_notes.append(f"第 {p} 節 **{subj}** 改於 **`{rm}`** 上課（非平時課室）")
+
+    if effective_notes:
+        sep = "; " if norm_lang == "en" else "；"
+        notes_joined = sep.join(to_zh_hans(n) if norm_lang == "zh-Hans" else n for n in effective_notes)
         reminders.append(f"📍 {notes_joined}")
 
     # Science lab reminder when a science class is scheduled in a lab / science room
@@ -453,6 +467,27 @@ def build_auto_day_reminders(
         )
 
     return "\n".join(reminders[:max_lines])
+
+
+def resolve_day_tip(
+    saved_tip: str | None,
+    lessons: list[dict[str, Any]],
+    *,
+    lang: str = "zh-Hant",
+) -> str:
+    """
+    Return localized day reminder tip:
+    - If *saved_tip* is empty or matches the unmodified system-generated zh-Hant auto-tip,
+      dynamically render `build_auto_day_reminders` in *lang* (zero CJK leak in English!).
+    - Otherwise preserve the user's custom tip (converting Traditional->Simplified for zh-Hans).
+    """
+    clean_saved = str(saved_tip or "").strip()
+    if not clean_saved:
+        return build_auto_day_reminders(lessons, lang=lang)
+    auto_hant = build_auto_day_reminders(lessons, lang="zh-Hant")
+    if clean_saved == auto_hant:
+        return build_auto_day_reminders(lessons, lang=lang)
+    return to_zh_hans(clean_saved) if normalize_lang(lang) == "zh-Hans" else clean_saved
 
 BELL_PRESETS: dict[str, dict[str, Any]] = {
     "hk_7p": {

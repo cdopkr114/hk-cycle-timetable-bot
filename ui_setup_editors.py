@@ -79,13 +79,15 @@ def _build_day_editor_embed(
         lines.append(f"`{p_badge}` {emoji} **{subj}**{zh_part}{room_badge}{teacher_part}")
 
     tip_txt = str(((user or {}).get("day_tips") or {}).get(str(day_num)) or "").strip()
+    auto_hant = build_auto_day_reminders(lessons, lang="zh-Hant")
+    is_custom_tip = bool(tip_txt and tip_txt != auto_hant)
     auto_tip_txt = build_auto_day_reminders(lessons, lang=lang)
     body = "\n".join(lines) if lines else tr(
         lang,
         "*(這一天目前尚未排課，可點下方「➕ 新增節次」加入課堂)*",
         "*(No lessons yet — tap `➕ Add` below to add a period)*",
     )
-    if tip_txt:
+    if is_custom_tip:
         tip_s = to_zh_hans(tip_txt) if lang == "zh-Hans" else tip_txt
         tip_block = tr(lang, f"\n\n💡 **本日自訂小提醒**：{tip_s}", f"\n\n💡 **Custom Reminder**: {tip_s}")
     elif auto_tip_txt:
@@ -394,6 +396,9 @@ class EditDayTipModal(discord.ui.Modal):
         self.lang = lang
 
         cur_tip = str(((user or {}).get("day_tips") or {}).get(str(self.day_num)) or "")
+        day_lessons = list(((user or {}).get("cycle_days") or {}).get(str(self.day_num)) or [])
+        if cur_tip and cur_tip.strip() == build_auto_day_reminders(day_lessons, lang="zh-Hant"):
+            cur_tip = ""
         self.tip_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
             default=cur_tip[:200],

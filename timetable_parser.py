@@ -1099,7 +1099,8 @@ def resolve_template_with_electives(
                 subj = raw_subj.upper() if len(raw_subj) <= 10 else raw_subj
                 if subj in overrides:
                     room = overrides[subj]
-                    special_notes.append(f"第 {p} 節 **{subj}** 於 **`{room}`** 上課")
+                    note = f"特例課室 {room}"
+                    special_notes.append(f"第 {p} 節 **{subj}** 改於 **`{room}`** 上課（非平時課室）")
 
             day_lessons.append(
                 {

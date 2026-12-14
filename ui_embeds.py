@@ -306,7 +306,38 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     desc_parts: list[str] = []
     if sync_banner:
         b_mode = sync_banner.get("calendar_mode")
-        if b_mode == "weekly":
+        has_live_ics = bool(
+            sync_banner.get("has_live_ics")
+            or b_mode in (None, "ics", "hybrid")
+            or sync_banner.get("cycle_days_count")
+        )
+        if has_live_ics:
+            if sync_banner.get("live_ok"):
+                if b_mode in ("weekly", "offline", "odd_even") and not sync_banner.get("cycle_days_count"):
+                    desc_parts.append(
+                        tr(
+                            lang,
+                            f"✅ **已即時同步官網活動 `.ics`**（活動／假期 `{sync_banner['event_ranges_count']}` 條）",
+                            f"✅ **Synced live events `.ics`** (`{sync_banner['event_ranges_count']}` holidays/events)",
+                        )
+                    )
+                else:
+                    desc_parts.append(
+                        tr(
+                            lang,
+                            f"✅ **已即時同步官網校曆**（循環日 `{sync_banner['cycle_days_count']}` 天 · 活動 `{sync_banner['event_ranges_count']}` 條）",
+                            f"✅ **Synced live `.ics` calendar** (`{sync_banner['cycle_days_count']}` cycle days · `{sync_banner['event_ranges_count']}` events)",
+                        )
+                    )
+            else:
+                desc_parts.append(
+                    tr(
+                        lang,
+                        f"⚠️ 同步提示：`{_clamp(sync_banner.get('last_error') or '使用本地快取', 200)}`",
+                        f"⚠️ Sync notice: `{_clamp(sync_banner.get('last_error') or 'Using local cache', 200)}`",
+                    )
+                )
+        elif b_mode == "weekly":
             desc_parts.append(tr(lang, "🗓️ **當前使用固定星期一至五課表（小學／固定週制）**", "🗓️ **Using Fixed Weekly Timetable (Mon–Fri)**"))
         elif b_mode == "offline":
             desc_parts.append(tr(lang, "📆 **當前使用離線循環周推算引擎**（無需依賴學校官網 `.ics`）", "📆 **Using Offline Cycle Engine** (no school `.ics` needed)"))
@@ -314,22 +345,6 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             desc_parts.append(tr(lang, "🗓️ **當前使用固定單雙周引擎**（Week A / Week B · 假期不順延）", "🗓️ **Using Odd/Even Week Engine** (Week A / B · fixed weekdays)"))
         elif b_mode == "snapshot":
             desc_parts.append(tr(lang, "🏫 **當前使用校級不可變校曆快照**（免重複解析官網）", "🏫 **Using Shared School Calendar Snapshot**"))
-        elif sync_banner.get("live_ok"):
-            desc_parts.append(
-                tr(
-                    lang,
-                    f"✅ **已即時同步官網校曆**（循環日 `{sync_banner['cycle_days_count']}` 天 · 活動 `{sync_banner['event_ranges_count']}` 條）",
-                    f"✅ **Synced live `.ics` calendar** (`{sync_banner['cycle_days_count']}` cycle days · `{sync_banner['event_ranges_count']}` events)",
-                )
-            )
-        else:
-            desc_parts.append(
-                tr(
-                    lang,
-                    f"⚠️ 同步提示：`{_clamp(sync_banner.get('last_error') or '使用本地快取', 200)}`",
-                    f"⚠️ Sync notice: `{_clamp(sync_banner.get('last_error') or 'Using local cache', 200)}`",
-                )
-            )
 
     meta_badges: list[str] = []
     if rel_label and rel_label not in prefix:
@@ -575,14 +590,25 @@ def build_setup_dashboard_embed(
 
     if user and user.get("calibration"):
         cal = user["calibration"]
-        cal_val = f"Week {cal['anchor_week']}" if cal.get("anchor_week") else f"Day {cal.get('anchor_day')}"
-        lines.append(
-            tr(
-                lang,
-                f"🌀 **颱風/黑雨校準中**：自 `{cal.get('anchor_date')}` 起為 `{cal_val}`",
-                f"🌀 **Calibration active**: `{cal_val}` from `{cal.get('anchor_date')}`",
+        if not cal.get("anchor_day") and not cal.get("anchor_week"):
+            susp = list(cal.get("suspended_dates") or [])
+            span_s = f"{susp[0]}..{susp[-1]}" if len(susp) > 1 else (susp[0] if susp else "—")
+            lines.append(
+                tr(
+                    lang,
+                    f"🌀 **颱風/特別停課標記**：`{span_s}`（共 {len(susp)} 天 · 星期不順延）",
+                    f"🌀 **Suspended date(s)**: `{span_s}` ({len(susp)}d · fixed weekdays)",
+                )
             )
-        )
+        else:
+            cal_val = f"Week {cal['anchor_week']}" if cal.get("anchor_week") else f"Day {cal.get('anchor_day')}"
+            lines.append(
+                tr(
+                    lang,
+                    f"🌀 **颱風/黑雨校準中**：自 `{cal.get('anchor_date')}` 起為 `{cal_val}`",
+                    f"🌀 **Calibration active**: `{cal_val}` from `{cal.get('anchor_date')}`",
+                )
+            )
 
     if user is None:
         hint_line = tr(

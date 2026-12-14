@@ -982,6 +982,194 @@ class TestUIAndBot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_audit_fixes_dup_refresh_fork_isolation_hybrid_ics_weekly_cal_en_tips_and_elective_memory(self) -> None:
+        import re
+        from ui_setup import CalendarMenuView, EditOfflineEventsModal
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+        class _CaptureResp:
+            def __init__(self) -> None:
+                self.edits: list[dict] = []
+                self.sent: list[dict] = []
+
+            async def edit_message(self, content: str = "", **kwargs) -> None:
+                self.edits.append({"content": content, **kwargs})
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.sent.append({"content": content, **kwargs})
+
+        class _Inter:
+            def __init__(self, uid: str) -> None:
+                self.user = types.SimpleNamespace(id=uid)
+                self.guild = None
+                self.response = _CaptureResp()
+
+        async def _run() -> None:
+            # 1. No duplicate Refresh button when an 'ics' school also has events_ics_url
+            self.db.upsert_school(
+                school_key="dual-ics-school",
+                name="Example Dual ICS School",
+                short_name="EDIS",
+                calendar_mode="ics",
+                cycle_ics_url="https://calendar.google.com/calendar/ical/cycle/public/basic.ics",
+                events_ics_url="https://calendar.google.com/calendar/ical/events/public/basic.ics",
+                cycle_length=6,
+            )
+            self.db.upsert_user("u_dual_ics", school_key="dual-ics-school", class_name="4A")
+            cal_view = CalendarMenuView(self.db, self.cooldowns, "u_dual_ics")
+            refresh_btns = [
+                it for it in cal_view.children
+                if isinstance(it, discord.ui.Button) and "刷新" in (it.label or "")
+            ]
+            self.assertEqual(len(refresh_btns), 1)
+
+            # 2. Copy-on-write fork isolation: editing holidays on a public directory school never mutates shared row
+            self.db.upsert_school(
+                school_key="public-dir-web",
+                name="Public Directory Secondary School",
+                short_name="PDSS",
+                calendar_mode="offline",
+                calendar_page_url="https://www.pdss.edu.hk/calendar",
+                cycle_length=6,
+                offline_config={"calendar_mode": "offline", "cycle_length": 6, "directory_source": "web_calendar", "holidays": []},
+            )
+            self.db.upsert_user("u_dir_a", school_key="public-dir-web", class_name="4A")
+            self.db.upsert_user("u_dir_b", school_key="public-dir-web", class_name="4B")
+
+            edit_ev = EditOfflineEventsModal(self.db, self.cooldowns, "u_dir_a")
+            edit_ev.holidays_input._value = "2026-12-18 校慶特別假"
+            edit_ev.exams_input._value = ""
+            edit_ev.compressed_input._value = ""
+            await edit_ev.on_submit(_Inter("u_dir_a"))
+
+            pub_after = self.db.get_school("public-dir-web")
+            self.assertEqual(pub_after["offline_config"]["holidays"], [])
+            self.assertEqual(self.db.get_user("u_dir_b")["school_key"], "public-dir-web")
+            forked_key = self.db.get_user("u_dir_a")["school_key"]
+            self.assertTrue(forked_key.startswith("fork-"))
+            self.assertEqual(len(self.db.get_school(forked_key)["offline_config"]["holidays"]), 1)
+            self.assertEqual(self.db.count_directory_schools()["web_calendar"], 1)
+
+            # 3. Hybrid events-only .ics school keeps Refresh in card dropdown & shows live events .ics sync banner
+            self.db.upsert_school(
+                school_key="hybrid-ev-sec",
+                name="Hybrid Events Secondary School",
+                short_name="HESS",
+                calendar_mode="offline",
+                events_ics_url="https://calendar.google.com/calendar/ical/hess/public/basic.ics",
+                cycle_length=6,
+                offline_config={"calendar_mode": "offline", "cycle_length": 6, "anchor_date": "2026-12-07", "anchor_day": 1},
+            )
+            self.db.upsert_user(
+                "u_hybrid",
+                school_key="hybrid-ev-sec",
+                class_name="4A",
+                cycle_days={"1": [{"period": 1, "subject": "ENG"}]},
+            )
+            fake_sync = {
+                "synced_at_ts": 1796000000.0,
+                "synced_at_local": "2026-12-07 10:00 HKT",
+                "cycle_days_count": 0,
+                "event_ranges_count": 12,
+                "cycle_days": {},
+                "event_ranges": [],
+                "live_ok": True,
+                "last_error": "",
+            }
+            with patch("schedule_engine.sync_school_calendar", return_value=fake_sync):
+                p_hyb, rcfg_hyb = build_user_schedule_payload(self.db, "u_hybrid", mode="refresh")
+            self.assertTrue(p_hyb["has_live_ics"])
+            pt_hyb = PersistentTimetableView(
+                db=self.db,
+                cooldowns=self.cooldowns,
+                owner_id="u_hybrid",
+                calendar_mode=p_hyb["calendar_mode"],
+                has_live_ics=p_hyb["has_live_ics"],
+            )
+            sel_hyb = [it for it in pt_hyb.children if isinstance(it, discord.ui.Select)][0]
+            self.assertIn("refresh", [o.value for o in sel_hyb.options])
+            emb_hyb = build_timetable_embed(p_hyb, rcfg_hyb)
+            self.assertIn("已即時同步官網活動 `.ics`", emb_hyb.description or "")
+            self.assertNotIn("無需依賴學校官網", emb_hyb.description or "")
+
+            # 4. Primary fixed weekly calibration marks suspended days without asking for Day X or printing 'Day None'
+            self.db.upsert_school(
+                school_key="pri-weekly-cal",
+                name="Example Primary School",
+                short_name="EPS",
+                calendar_mode="weekly",
+                cycle_length=5,
+                offline_config={"calendar_mode": "weekly", "cycle_length": 5, "use_hk_holidays": True},
+            )
+            self.db.upsert_user(
+                "u_pri_cal",
+                school_key="pri-weekly-cal",
+                class_name="P4A",
+                cycle_days={"1": [{"period": 1, "subject": "CHIN"}]},
+            )
+            cal_m_wk = CalibrationModal(self.db, "u_pri_cal", cooldowns=self.cooldowns, from_setup=True)
+            self.assertEqual(len(cal_m_wk.children), 1)
+            cal_m_wk.suspended_dates._value = "2026-12-07"
+            inter_wk = _Inter("u_pri_cal")
+            await cal_m_wk.on_submit(inter_wk)
+            dash_emb = inter_wk.response.edits[-1]["embed"]
+            self.assertIn("2026-12-07", dash_emb.description or "")
+            self.assertNotIn("Day None", dash_emb.description or "")
+            p_susp, _ = build_user_schedule_payload(self.db, "u_pri_cal", mode="next_school", custom="2026-12-07")
+            self.assertTrue(p_susp["info"]["is_holiday"])
+            self.assertIsNone(p_susp["info"]["cycle_day"])
+
+            # 5. Auto-generated elective room-override & PE tips dynamically localize in English (zero CJK leak!)
+            apply_demo_profile(self.db, "u_en_tips")
+            self.db.update_user_language("u_en_tips", "en")
+            for day_q in ("Day 1", "Day 3"):
+                p_en, rcfg_en = build_user_schedule_payload(self.db, "u_en_tips", mode="next_school", custom=day_q)
+                emb_en = build_timetable_embed(p_en, rcfg_en)
+                for fld in emb_en.fields:
+                    self.assertIsNone(cjk_re.search(fld.name), f"CJK leak in field name ({day_q}): {fld.name}")
+                    self.assertIsNone(cjk_re.search(fld.value), f"CJK leak in field value ({day_q}): {fld.value}")
+
+            # 6. ElectivePickerView remembers previously chosen electives & strips personal choice from share codes
+            tpl_mem = {
+                "class_name": "4A",
+                "homeroom": "R301",
+                "elective_groups": {
+                    "Elective 1": [
+                        {"subject": "CHEM", "teacher": "T05", "room": "C.LAB1"},
+                        {"subject": "CHEM", "teacher": "T12", "room": "C.LAB2"},
+                        {"subject": "PHY", "teacher": "T08", "room": "P.LAB"},
+                    ],
+                    "Elective 2": [
+                        {"subject": "ICT", "teacher": "T06", "room": "COMP"},
+                        {"subject": "HIST", "teacher": "T07", "room": "R305"},
+                    ],
+                },
+                "grid": {"1": [{"period": 1, "subject": "Elective 1"}, {"period": 2, "subject": "Elective 2"}]},
+            }
+            self.db.upsert_user("u_mem", class_name="4A", raw_class_template=tpl_mem)
+            picker1 = ElectivePickerView(self.db, "u_mem", tpl_mem, self.cooldowns)
+            picker1.selected["Elective 1"] = "CHEM#2"
+            picker1.selected["Elective 2"] = "HIST"
+            await picker1.confirm_btn.callback(_Inter("u_mem"))
+
+            saved_mem = self.db.get_user("u_mem")
+            picker2 = ElectivePickerView(self.db, "u_mem", saved_mem["raw_class_template"], self.cooldowns)
+            self.assertEqual(picker2.selected["Elective 1"], "CHEM#2")
+            self.assertEqual(picker2.selected["Elective 2"], "HIST")
+            sels2 = [it for it in picker2.children if isinstance(it, discord.ui.Select)]
+            def_ids = [[o.value for o in s.options if o.default] for s in sels2]
+            self.assertEqual(def_ids, [["CHEM#2"], ["HIST"]])
+
+            more_mem = MoreMenuView(self.db, self.cooldowns, "u_mem")
+            inter_sc = _Inter("u_mem")
+            await more_mem._on_create_share(inter_sc)
+            share_code = inter_sc.response.sent[-1]["content"]
+            redeemed_sc = self.db.redeem_share_code(share_code)
+            self.assertNotIn("selected_electives", redeemed_sc["payload"]["template"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

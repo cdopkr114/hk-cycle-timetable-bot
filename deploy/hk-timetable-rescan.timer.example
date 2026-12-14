@@ -2,7 +2,7 @@
 Description=Weekly HK School Calendar Directory Refresh Timer
 
 [Timer]
-OnCalendar=Sun *-*-* 05:30:00
+OnCalendar=Sun *-*-* 05:30:00 Asia/Hong_Kong
 RandomizedDelaySec=20m
 Persistent=true
 

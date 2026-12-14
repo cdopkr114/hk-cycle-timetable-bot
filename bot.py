@@ -161,13 +161,14 @@ class PersistentTimetableSelect(discord.ui.Select):
         owner_id: str | None = None,
         active_mode: str = "next_school",
         calendar_mode: str | None = None,
+        has_live_ics: bool = False,
         lang: str = "zh-Hant",
     ) -> None:
         self.db = db
         self.cooldowns = cooldowns
         self.owner_id = owner_id
         self.lang = normalize_lang(lang)
-        include_refresh = calendar_mode in (None, "ics", "hybrid")
+        include_refresh = bool(has_live_ics or calendar_mode in (None, "ics", "hybrid"))
         menu_opts = _get_timetable_menu_options(self.lang)
         active_opts = (
             menu_opts
@@ -245,6 +246,7 @@ class PersistentTimetableSelect(discord.ui.Select):
                 owner_id=uid,
                 active_mode=next_active,
                 calendar_mode=cal_mode,
+                has_live_ics=bool(payload.get("has_live_ics")),
                 show_publish=bool(is_ephemeral and select_interaction.guild is not None),
                 show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
                 lang=user_lang,
@@ -317,6 +319,7 @@ class QuickLookupModal(discord.ui.Modal):
                 owner_id=self.user_id,
                 active_mode="next_school",
                 calendar_mode=cal_mode,
+                has_live_ics=bool(payload.get("has_live_ics")),
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
                 show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
                 lang=user_lang,
@@ -335,6 +338,7 @@ class PersistentTimetableView(discord.ui.View):
         owner_id: str | None = None,
         active_mode: str = "next_school",
         calendar_mode: str | None = None,
+        has_live_ics: bool = False,
         show_publish: bool = True,
         show_calibrate: bool = True,
         lang: str = "zh-Hant",
@@ -351,6 +355,7 @@ class PersistentTimetableView(discord.ui.View):
                 owner_id=owner_id,
                 active_mode=active_mode,
                 calendar_mode=calendar_mode,
+                has_live_ics=has_live_ics,
                 lang=self.lang,
             )
         )
@@ -412,6 +417,7 @@ class PersistentTimetableView(discord.ui.View):
                 owner_id=uid,
                 active_mode="next_school",
                 calendar_mode=cal_mode,
+                has_live_ics=bool(payload.get("has_live_ics")),
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
                 show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
                 lang=user_lang,
@@ -745,6 +751,7 @@ class TimetableBotClient(discord.Client):
                     owner_id=uid,
                     active_mode=active,
                     calendar_mode=cal_mode,
+                    has_live_ics=bool(payload.get("has_live_ics")),
                     show_publish=bool(is_ephemeral and interaction.guild is not None),
                     show_calibrate=bool(cal_mode and cal_mode != "unconfigured"),
                     lang=user_lang,

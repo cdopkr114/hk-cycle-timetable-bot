@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![discord.py](https://img.shields.io/badge/discord.py-2.7%2B-5865F2?logo=discord&logoColor=white)](https://github.com/Rapptz/discord.py)
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Tests](https://img.shields.io/badge/Tests-66%20Passing-22C55E)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-67%20Passing-22C55E)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
 [**📱 20 秒手機上手**](#-普通同學-3-步上手免電腦免寫程式) · [**🧩 系統架構**](#-系統架構概覽) · [**🛠️ 開發者自部署**](#️-開發者自部署指南) · [**🔒 隱私與條款**](PRIVACY.md)
@@ -119,7 +119,7 @@ cp .env.example .env
 python -m unittest discover -s tests -v
 ```
 
-測試套件（共 66 項，已接入 [GitHub Actions CI](.github/workflows/ci.yml)）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與刪檔不誤刪全港目錄保護、`.ics` 解析與 12 秒探測／小學固定週／離線循環周／颱風校準／實時上課高亮、中／小學 PDF 表格解析（含中文／羅馬／字母表頭與橫向轉置課表）與 120+ 三語科目及智能帶物提醒、視覺化單節微調／備份還原、繁／簡／英全介面與原生斜槓指令三語本地化，以及全倉庫零敏感詞脫敏掃描。
+測試套件（共 67 項，已接入 [GitHub Actions CI](.github/workflows/ci.yml)）涵蓋：SSRF 防護與 Cloudflare/登入牆偵測、SQLite 雙層隔離與刪檔／編輯不污染全港共享目錄保護、`.ics` 解析與 12 秒探測／小學固定週停課校準／離線循環周／颱風校準／實時上課高亮、中／小學 PDF 表格解析（含中文／羅馬／字母表頭與橫向轉置課表）與 120+ 三語科目及智能帶物提醒、視覺化單節微調／選修記憶／備份還原、繁／簡／英全介面與原生斜槓指令三語本地化，以及全倉庫零敏感詞脫敏掃描。
 
 ---
 
