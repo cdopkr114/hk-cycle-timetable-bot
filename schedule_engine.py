@@ -399,6 +399,38 @@ def _localize_synced_label(raw_label: str, lang: str) -> str:
     return txt
 
 
+def _localize_sync_error(raw_err: str, lang: str) -> str:
+    """Localize fetcher / SSRF error messages for zh-Hant, zh-Hans, and en refresh banners."""
+    norm = normalize_lang(lang)
+    txt = str(raw_err or "").strip()
+    if not txt:
+        return ""
+    if norm == "zh-Hans":
+        return to_zh_hans(txt)[:160]
+    if norm == "en":
+        if "Cloudflare" in txt or "防爬蟲" in txt:
+            return "Blocked by school Cloudflare / anti-bot protection (HTTP 403/503)."
+        if "內聯網" in txt or "eClass" in txt:
+            return "School intranet login required (no public .ics feed)."
+        if "逾時" in txt:
+            return "Connection timed out while contacting the school server."
+        if "拒絕訪問" in txt or "HTTP 401" in txt or "HTTP 403" in txt:
+            return "School server denied access (HTTP 401/403)."
+        if "檔案大小超過" in txt:
+            return "Calendar file exceeds the safety size limit."
+        if "防 SSRF" in txt or "https://" in txt or "連接埠" in txt:
+            return "URL blocked by HTTPS / SSRF security policy."
+        if "無法連線" in txt or "無法解析網域" in txt:
+            return "Unable to connect to the school server."
+        if "抓取失敗" in txt:
+            m_code = re.search(r"HTTP\s*(\d{3})", txt)
+            return f"School server fetch failed (HTTP {m_code.group(1)})." if m_code else "School server fetch failed."
+        if re.search(r"[\u4e00-\u9fff]", txt):
+            return "Temporarily unable to sync live calendar feed."
+        return txt[:160]
+    return txt[:160]
+
+
 def sync_school_calendar(
     db: TimetableDB,
     school_key: str,
@@ -433,9 +465,14 @@ def sync_school_calendar(
         }
         events_url = (school.get("events_ics_url") or "").strip()
         if not events_url:
+            snap_lbl = (
+                _localize_synced_label(school.get("synced_at_local") or "", lang)
+                if str(school.get("school_key") or "").startswith("snap-")
+                else ""
+            )
             return {
                 "synced_at_ts": school["synced_at_ts"],
-                "synced_at_local": mode_labels[school["calendar_mode"]],
+                "synced_at_local": snap_lbl or mode_labels[school["calendar_mode"]],
                 "cycle_days_count": 0,
                 "event_ranges_count": len(cached_events),
                 "cycle_days": {},
@@ -495,7 +532,7 @@ def sync_school_calendar(
                 "cycle_days": {},
                 "event_ranges": cached_events,
                 "live_ok": False,
-                "last_error": str(err)[:160],
+                "last_error": _localize_sync_error(str(err), lang),
             }
 
     if school["calendar_mode"] == "snapshot":
@@ -575,7 +612,7 @@ def sync_school_calendar(
             "last_error": "",
         }
     except Exception as err:
-        err_msg = str(err)[:160]
+        err_msg = _localize_sync_error(str(err), lang)
         if cached_days:
             db.update_school_cache(
                 school_key,
@@ -583,7 +620,7 @@ def sync_school_calendar(
                 event_ranges=cached_events,
                 synced_at_ts=float(school.get("synced_at_ts") or 0),
                 synced_at_local=school.get("synced_at_local") or "離線快取",
-                last_error=err_msg,
+                last_error=str(err)[:160],
             )
         return {
             "synced_at_ts": float(school.get("synced_at_ts") or 0),

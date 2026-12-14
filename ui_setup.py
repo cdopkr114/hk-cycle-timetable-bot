@@ -340,6 +340,16 @@ class ElectivePickerView(discord.ui.View):
         resolved = resolve_template_with_electives(self.template, self.selected)
         existing = self.db.get_user(self.user_id)
         keep_bell = (existing or {}).get("bell_schedule") or resolved["bell_schedule"]
+        merged_tips = dict(resolved["day_tips"])
+        if existing:
+            old_days = existing.get("cycle_days") or {}
+            for dk, old_tip in (existing.get("day_tips") or {}).items():
+                tip_clean = str(old_tip or "").strip()
+                if not tip_clean:
+                    continue
+                old_auto = build_auto_day_reminders(old_days.get(str(dk)) or [], lang="zh-Hant")
+                if tip_clean != old_auto:
+                    merged_tips[str(dk)] = tip_clean
         stored_tpl = {**self.template, "selected_electives": dict(self.selected)}
         self.db.upsert_user(
             self.user_id,
@@ -350,7 +360,7 @@ class ElectivePickerView(discord.ui.View):
             subjects=resolved["subjects"],
             cycle_days=resolved["cycle_days"],
             raw_class_template=stored_tpl,
-            day_tips=resolved["day_tips"],
+            day_tips=merged_tips,
         )
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
@@ -1614,7 +1624,19 @@ class EditOfflineEventsModal(discord.ui.Modal):
         off_cfg["exams"] = exams_list
         off_cfg["compressed"] = compressed_list
 
-        # Copy-on-write isolation: never mutate a shared HK directory school or another user's school in place!
+        has_live_ev_ics = bool((school.get("events_ics_url") or "").strip())
+        raw_cached_ev = list(school.get("cache_events") or [])
+        next_cached_ev = (
+            raw_cached_ev
+            if has_live_ev_ics
+            else [
+                ev
+                for ev in raw_cached_ev
+                if not (set(ev.get("tags") or []) & {"holiday", "exam", "compressed"})
+            ]
+        )
+
+        # Copy-on-write isolation: never mutate a shared HK directory school, snapshot, demo, or another user's school in place!
         if self.db.is_school_shared_or_directory(school["school_key"], exclude_user_id=self.user_id):
             off_cfg.pop("directory_source", None)
             orig_skey = school["school_key"]
@@ -1630,13 +1652,22 @@ class EditOfflineEventsModal(discord.ui.Modal):
                 cycle_length=int(school["cycle_length"]),
                 offline_config=off_cfg,
             )
-            if school.get("cache_cycle_days") or school.get("cache_events"):
+            if school.get("cache_cycle_days") or next_cached_ev or has_live_ev_ics:
                 self.db.update_school_cache(
                     target_key,
                     cycle_days=school.get("cache_cycle_days") or {},
-                    event_ranges=school.get("cache_events") or [],
-                    synced_at_ts=float(school.get("synced_at_ts") or 0.0),
-                    synced_at_local=school.get("synced_at_local", ""),
+                    event_ranges=next_cached_ev,
+                    synced_at_ts=float(school.get("synced_at_ts") or 0.0) if has_live_ev_ics else 0.0,
+                    synced_at_local=(school.get("synced_at_local", "") if has_live_ev_ics else ""),
+                    last_error="",
+                )
+            else:
+                self.db.update_school_cache(
+                    target_key,
+                    cycle_days={},
+                    event_ranges=[],
+                    synced_at_ts=0.0,
+                    synced_at_local="",
                     last_error="",
                 )
             self.db.upsert_user(self.user_id, school_key=target_key, clear_calibration=False)
@@ -1652,6 +1683,15 @@ class EditOfflineEventsModal(discord.ui.Modal):
                 cycle_length=int(school["cycle_length"]),
                 offline_config=off_cfg,
             )
+            if not has_live_ev_ics and len(next_cached_ev) != len(raw_cached_ev):
+                self.db.update_school_cache(
+                    school["school_key"],
+                    cycle_days=school.get("cache_cycle_days") or {},
+                    event_ranges=next_cached_ev,
+                    synced_at_ts=0.0,
+                    synced_at_local="",
+                    last_error="",
+                )
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
             content=tr(

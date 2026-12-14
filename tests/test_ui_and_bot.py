@@ -1583,6 +1583,222 @@ class TestUIAndBot(unittest.TestCase):
 
         asyncio.run(_check_views())
 
+    def test_round4_audit_fixes_snapshot_cow_pruning_elective_tips_compressed_extra_and_i18n_errors(self) -> None:
+        import json as _json
+        import re
+        from calendar_parser import validate_calendar_json_with_weekday_crosscheck
+        from schedule_engine import build_user_schedule_payload, sync_school_calendar
+        from ssrf_guard import FetchBlockedError
+        from ui_setup import EditOfflineEventsModal, apply_template_to_user
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        hkt = timezone(timedelta(hours=8))
+
+        class _R4Resp:
+            def __init__(self) -> None:
+                self.edits: list[dict] = []
+                self.sent: list[dict] = []
+
+            async def edit_message(self, content: str = "", **kwargs) -> None:
+                self.edits.append({"content": content, **kwargs})
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.sent.append({"content": content, **kwargs})
+
+        class _R4Inter:
+            def __init__(self, uid: str) -> None:
+                self.user = types.SimpleNamespace(id=uid)
+                self.guild = None
+                self.response = _R4Resp()
+
+        async def _run() -> None:
+            # 1. Weekly snapshot preserves footer, forces CoW fork on edit, prunes deleted snapshot holidays, and protects demo
+            wk_json = _json.dumps(
+                {
+                    "school_name": "Example Primary School",
+                    "academic_year": "2026-2027",
+                    "calendar_mode": "weekly",
+                    "holidays": [{"start": "2026-12-21", "end": "2026-12-24", "label": "School Winter Break"}],
+                    "special_events": [{"start": "2026-10-16", "end": "2026-10-16", "label": "School Open Day"}],
+                },
+                ensure_ascii=False,
+            )
+            cal_res = validate_calendar_json_with_weekday_crosscheck(wk_json)
+            self.assertTrue(cal_res["ok"], cal_res.get("error"))
+            draft = cal_res["draft"]
+            snap = self.db.create_calendar_snapshot(
+                school_name=draft["school_name"],
+                academic_year="2026-2027",
+                calendar_mode=draft["calendar_mode"],
+                cycle_length=draft["cycle_length"],
+                calendar_payload=draft["calendar_payload"],
+                creator_user_id="u_r4_a",
+            )
+            self.assertEqual(snap["academic_year"], "2026-27")
+            self.assertEqual(len(self.db.search_calendar_snapshots("Example Primary", academic_year="2026-2027")), 1)
+            self.assertEqual(len(self.db.search_calendar_snapshots("Example Primary", academic_year="2026/27")), 1)
+
+            adopted_a = self.db.adopt_calendar_snapshot("u_r4_a", snap["snapshot_id"])
+            assert adopted_a is not None
+            snap_skey = adopted_a[1]["school_key"]
+            self.assertTrue(self.db.is_school_shared_or_directory(snap_skey, exclude_user_id="u_r4_a"))
+            sync_wk_en = sync_school_calendar(self.db, snap_skey, lang="en")
+            self.assertTrue(sync_wk_en["synced_at_local"].startswith("Calendar Snapshot CAL-"))
+
+            self.db.upsert_user(
+                "u_r4_a",
+                school_key=snap_skey,
+                class_name="P4A",
+                cycle_days={"1": [{"period": 1, "subject": "CHIN"}], "5": [{"period": 1, "subject": "PE"}]},
+            )
+            # Clear the holiday via EditOfflineEventsModal -> forks to fork-* and removes stale holiday cache_event
+            ev_modal = EditOfflineEventsModal(self.db, self.cooldowns, "u_r4_a")
+            ev_modal.holidays_input._value = ""
+            ev_modal.exams_input._value = ""
+            ev_modal.compressed_input._value = ""
+            await ev_modal.on_submit(_R4Inter("u_r4_a"))
+            u_a_after = self.db.get_user("u_r4_a")
+            self.assertTrue(u_a_after["school_key"].startswith("fork-"))
+            # Another user adopting the same snapshot does not affect u_r4_a's fork
+            self.db.adopt_calendar_snapshot("u_r4_b", snap["snapshot_id"])
+            p_dec21, _ = build_user_schedule_payload(
+                self.db,
+                "u_r4_a",
+                mode="next_school",
+                custom="2026-12-21",
+                now_dt=datetime(2026, 12, 21, 8, 0, tzinfo=hkt),
+            )
+            self.assertFalse(p_dec21["info"]["is_holiday"])
+            self.assertEqual(p_dec21["info"]["cycle_day"], 1)
+            # Non-holiday special event survives pruning
+            p_oct16, _ = build_user_schedule_payload(
+                self.db,
+                "u_r4_a",
+                mode="next_school",
+                custom="2026-10-16",
+                now_dt=datetime(2026, 10, 16, 8, 0, tzinfo=hkt),
+            )
+            self.assertTrue(any("Open Day" in ev for ev in p_oct16["info"]["events"]))
+
+            apply_demo_profile(self.db, "u_r4_demo")
+            self.assertTrue(self.db.is_school_shared_or_directory("demo-example-school", exclude_user_id="u_r4_demo"))
+
+            # 2. ElectivePickerView preserves user-authored custom day_tips while refreshing auto-tips
+            tpl_e = {
+                "class_name": "4A",
+                "elective_groups": {
+                    "Elective 1": [
+                        {"subject": "CHEM", "teacher": "T01", "room": "C.LAB"},
+                        {"subject": "BIO", "teacher": "T02", "room": "B.LAB"},
+                    ]
+                },
+                "grid": {
+                    "1": [{"period": 1, "subject": "Elective 1"}],
+                    "2": [{"period": 1, "subject": "MATH"}],
+                },
+            }
+            apply_template_to_user(self.db, "u_r4_elec", tpl_e)
+            u_el = self.db.get_user("u_r4_elec")
+            custom_tips = dict(u_el["day_tips"])
+            custom_tips["2"] = "記得帶計算機與作文簿！"
+            self.db.upsert_user("u_r4_elec", day_tips=custom_tips)
+            ep_v = ElectivePickerView(self.db, "u_r4_elec", tpl_e, self.cooldowns)
+            ep_v.selected["Elective 1"] = "BIO"
+            await ep_v.confirm_btn.callback(_R4Inter("u_r4_elec"))
+            u_el_after = self.db.get_user("u_r4_elec")
+            self.assertEqual(u_el_after["day_tips"]["2"], "記得帶計算機與作文簿！")
+            self.assertIn("B.LAB", u_el_after["day_tips"]["1"])
+
+            # 3. Compressed timetable renders extra periods outside compressed.sections (never drops P8)
+            self.db.upsert_school(
+                school_key="r4-cmp-sch",
+                name="Example Compressed College",
+                short_name="ECC",
+                calendar_mode="offline",
+                cycle_length=6,
+                offline_config={
+                    "cycle_length": 6,
+                    "anchor_date": "2026-12-07",
+                    "anchor_day": 1,
+                    "compressed": [{"start": "2026-12-07", "end": "2026-12-07", "label": "Compressed Day"}],
+                },
+            )
+            self.db.upsert_user(
+                "u_r4_cmp",
+                school_key="r4-cmp-sch",
+                class_name="4A",
+                cycle_days={
+                    "1": [
+                        {"period": 1, "subject": "ENG", "room": "R301"},
+                        {"period": 8, "subject": "M2", "room": "R405"},
+                    ]
+                },
+                language="en",
+            )
+            p_cmp, rcfg_cmp = build_user_schedule_payload(
+                self.db,
+                "u_r4_cmp",
+                mode="next_school",
+                custom="2026-12-07",
+                now_dt=datetime(2026, 12, 7, 8, 0, tzinfo=hkt),
+            )
+            emb_cmp = build_timetable_embed(p_cmp, rcfg_cmp)
+            all_field_txt = "\n".join(f"{f.name}\n{f.value}" for f in emb_cmp.fields)
+            self.assertIn("ENG", all_field_txt)
+            self.assertIn("M2", all_field_txt)
+            self.assertIn("Other Periods", all_field_txt)
+
+            # 4. parse_ai_json_timetable normalizes day_tips keys & backup JSON computes cycle_length from max slot
+            ai_tips_json = _json.dumps(
+                {
+                    "class_name": "4A",
+                    "cycle_days": {
+                        "Mon": [{"period": 1, "subject": "ENG"}],
+                        "Week B (Wed)": [{"period": 1, "subject": "VA"}],
+                    },
+                    "day_tips": {
+                        "Mon": "記得帶課本",
+                        "Week B (Wed)": "記得帶畫具",
+                    },
+                },
+                ensure_ascii=False,
+            )
+            parsed_tips = parse_ai_json_timetable(ai_tips_json)
+            self.assertTrue(parsed_tips["ok"], parsed_tips.get("error"))
+            self.assertEqual(parsed_tips["template"]["day_tips"], {"1": "記得帶課本", "8": "記得帶畫具"})
+
+            sparse_user = {
+                "class_name": "4A",
+                "cycle_days": {"1": [{"period": 1, "subject": "ENG"}], "6": [{"period": 1, "subject": "MATH"}]},
+                "raw_class_template": {"cycle_length": 6},
+            }
+            bk_obj = _json.loads(build_user_backup_json(sparse_user))
+            self.assertEqual(bk_obj["cycle_length"], 6)
+
+            # 5. sync_school_calendar localizes Traditional fetcher errors for en & zh-Hans
+            self.db.upsert_school(
+                school_key="r4-err-ics",
+                name="Example Error College",
+                short_name="EEC",
+                calendar_mode="ics",
+                cycle_ics_url="https://example.edu.hk/cal.ics",
+                cycle_length=6,
+            )
+            cf_err = FetchBlockedError(
+                "cloudflare",
+                "該學校官網啟用了 Cloudflare 防爬蟲盾（HTTP 403/503），建議直接使用離線循環周推算。",
+            )
+            with patch("schedule_engine.safe_fetch_text", side_effect=cf_err):
+                res_en = sync_school_calendar(self.db, "r4-err-ics", force=True, lang="en")
+                res_sc = sync_school_calendar(self.db, "r4-err-ics", force=True, lang="zh-Hans")
+            self.assertFalse(res_en["live_ok"])
+            self.assertIsNone(cjk_re.search(res_en["last_error"]))
+            self.assertIn("Cloudflare", res_en["last_error"])
+            self.assertNotIn("網", res_sc["last_error"])
+            self.assertNotIn("啟", res_sc["last_error"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

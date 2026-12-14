@@ -35,6 +35,20 @@ def infer_academic_year(ref_date: date | None = None) -> str:
     return f"{start_year}-{(start_year + 1) % 100:02d}"
 
 
+def normalize_academic_year(raw: str | None) -> str:
+    """Normalize '2026-2027', '2026/2027', or '2026/27' into canonical '2026-27'."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m_long = re.fullmatch(r"(\d{4})\s*[-/]\s*(\d{4})", s)
+    if m_long:
+        return f"{m_long.group(1)}-{m_long.group(2)[-2:]}"
+    m_short = re.fullmatch(r"(\d{4})\s*[-/]\s*(\d{2})", s)
+    if m_short:
+        return f"{m_short.group(1)}-{m_short.group(2)}"
+    return s
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -514,12 +528,15 @@ class TimetableDB:
 
     def is_school_shared_or_directory(self, school_key: str, *, exclude_user_id: str | int = "") -> bool:
         """
-        Return True if *school_key* is a pre-indexed HK public directory school OR is referenced
-        by any other user or active share code (so personal edits must copy-on-write fork).
+        Return True if *school_key* is a pre-indexed HK public directory school, an immutable
+        snapshot school ('snap-*'), the shared demo school, OR is referenced by any other user
+        or active share code (so personal edits must copy-on-write fork).
         """
         skey = (school_key or "").strip()
         if not skey:
             return False
+        if skey.startswith("snap-") or skey == "demo-example-school":
+            return True
         uid = str(exclude_user_id) if exclude_user_id else ""
         with self._lock:
             school = self.get_school(skey)
@@ -782,7 +799,7 @@ class TimetableDB:
         norm_url, domain = self.normalize_source_url(source_url)
         sha_clean = (source_sha256 or "").strip().lower()
         clean_name = (school_name or "").strip()[:80]
-        clean_year = (academic_year or "").strip() or infer_academic_year()
+        clean_year = normalize_academic_year(academic_year) or infer_academic_year()
         now = _utc_now_iso()
         uid = str(creator_user_id) if creator_user_id else ""
 
@@ -853,7 +870,7 @@ class TimetableDB:
         """
         norm_url, _ = self.normalize_source_url(source_url)
         sha_clean = (source_sha256 or "").strip().lower()
-        year_clean = (academic_year or "").strip()
+        year_clean = normalize_academic_year(academic_year)
         if not norm_url and not sha_clean:
             return None
 
@@ -888,7 +905,7 @@ class TimetableDB:
         limit: int = 10,
     ) -> list[dict[str, Any]]:
         q = (query or "").strip()
-        year_clean = (academic_year or "").strip()
+        year_clean = normalize_academic_year(academic_year)
         clauses: list[str] = []
         params: list[Any] = []
         if q:

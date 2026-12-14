@@ -483,14 +483,18 @@ class EditDayTipModal(discord.ui.Modal):
 
 def build_user_backup_json(user: dict[str, Any]) -> str:
     """Serialize a user's timetable, custom bell schedule, and day tips as re-importable JSON."""
+    cycle_days = user.get("cycle_days") or {}
+    day_nums = [int(k) for k in cycle_days.keys() if str(k).isdigit()]
+    tpl_len = int(((user.get("raw_class_template") or {}).get("cycle_length")) or 0)
+    inferred_len = max(max(day_nums, default=0), tpl_len) or 6
     payload: dict[str, Any] = {
         "class_name": user.get("class_name") or "",
         "homeroom": user.get("homeroom") or "",
         "electives_summary": user.get("electives_summary") or "",
-        "cycle_length": len(user.get("cycle_days") or {}) or 6,
+        "cycle_length": inferred_len,
         "bell_schedule": user.get("bell_schedule") or {},
         "subjects": user.get("subjects") or {},
-        "cycle_days": user.get("cycle_days") or {},
+        "cycle_days": cycle_days,
         "day_tips": user.get("day_tips") or {},
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)

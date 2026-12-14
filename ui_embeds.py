@@ -419,12 +419,26 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
 
     if lessons:
         if info["is_compressed"] and (bell_cfg.get("compressed") or {}).get("sections"):
+            covered_periods: set[int] = set()
             for idx_s, sec in enumerate(bell_cfg["compressed"]["sections"], start=1):
                 p_set = set(sec.get("periods") or [])
+                covered_periods.update(p_set)
                 rows = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] in p_set]
                 if rows:
                     sec_lbl = _localize_bell_label(sec.get("label", ""), sec.get("label", ""), f"⏱️ Session {idx_s}", lang)
                     _add_clamped_field(embed, name=sec_lbl, value="\n".join(rows), inline=False)
+            extra_rows = [
+                _format_lesson_row(x, cfg, live_status=live_status, lang=lang)
+                for x in lessons
+                if x["period"] not in covered_periods
+            ]
+            if extra_rows:
+                _add_clamped_field(
+                    embed,
+                    name=tr(lang, "📌 其他節次", "📌 Other Periods"),
+                    value="\n".join(extra_rows),
+                    inline=False,
+                )
         else:
             reg = bell_cfg.get("regular") or {}
             split_p = int(reg.get("afternoon_start_period") or 6)

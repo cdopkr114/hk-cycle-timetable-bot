@@ -1368,6 +1368,17 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
     if not (1 <= cycle_len <= 14):
         return {"ok": False, "error": f"`cycle_length` 超出合理範圍（需介於 1 到 14）。", "template": {}}
 
+    raw_tips = data.get("day_tips")
+    normalized_tips: dict[str, str] = {}
+    if isinstance(raw_tips, dict):
+        for tk, tv in raw_tips.items():
+            tip_s = str(tv or "").strip()
+            if not tip_s:
+                continue
+            d_num = _parse_timetable_day_key(str(tk))
+            if d_num is not None and 1 <= d_num <= 14:
+                normalized_tips[str(d_num)] = tip_s
+
     template = {
         "class_name": class_name,
         "homeroom": homeroom,
@@ -1378,7 +1389,7 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
         "subjects": merge_subject_metadata(data.get("subjects")),
         "elective_groups": normalized_groups,
         "grid": normalized_grid,
-        "day_tips": data.get("day_tips") if isinstance(data.get("day_tips"), dict) else {},
+        "day_tips": normalized_tips,
         "source_track": "ai_json",
     }
     return {"ok": True, "error": "", "template": template}
