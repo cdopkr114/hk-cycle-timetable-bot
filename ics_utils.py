@@ -30,12 +30,15 @@ HOLIDAY_KEYWORDS = (
     "day after mid-autumn",
     "day after open",
     "day following",
-    "christmas",
+    "christmas day",
+    "christmas break",
     "boxing day",
-    "new year",
+    "new year's day",
+    "new year day",
     "lunar new year",
     "good friday",
-    "easter",
+    "easter monday",
+    "easter break",
     "ching ming",
     "labour day",
     "staff development",
@@ -52,6 +55,18 @@ HOLIDAY_KEYWORDS = (
     "補假",
 )
 
+_NON_HOLIDAY_SCHOOL_EVENT_RE = re.compile(
+    r"\b(?:party|mass|service|assembly|celebration|fair|ceremony|concert|carnival|eve|rehearsal|competition)\b"
+    r"|聯歡|联欢|崇拜|早會|早会|典禮|典礼|慶祝|庆祝|晚會|晚会|嘉年華|嘉年华|花市|升旗",
+    re.I,
+)
+
+_EXPLICIT_HOLIDAY_RE = re.compile(
+    r"\b(?:holiday|holidays|vacation|break|day\s+after|day\s+following|no\s+school|school\s+off|staff\s+development)\b"
+    r"|假期|放假|補假|补假|公眾假期|公众假期|教師發展日|教师发展日|停課|停课",
+    re.I,
+)
+
 COMPRESSED_KEYWORDS = (
     "compressed",
     "壓縮",
@@ -63,12 +78,16 @@ COMPRESSED_KEYWORDS = (
 EXAM_KEYWORDS = (
     "examination",
     "term test",
-    "exam",
     "考試",
     "考试",
     "統測",
     "统测",
     "測驗週",
+)
+_EXAM_WORD_RE = re.compile(r"\b(?:re-?)?exam(?:ination)?s?\b|\bmid-?term\s+test\b|\bterm\s+test\b", re.I)
+_MULTI_CYCLE_RANGE_RE = re.compile(
+    r"\bday\s*(?:[1-9]|1[0-4])\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:[1-9]|1[0-4])\b",
+    re.I,
 )
 
 NON_CYCLE_DAY_RE = re.compile(
@@ -216,24 +235,35 @@ def _parse_ics_date_value(key_part: str, val_part: str) -> tuple[date | None, bo
     Returns (local_date, is_all_day, is_local_midnight).
     """
     val = val_part.strip()
-    is_all_day = "VALUE=DATE" in key_part.upper() or bool(re.fullmatch(r"\d{8}", val))
+    key_up = key_part.upper()
+    is_all_day = "VALUE=DATE" in key_up or bool(re.fullmatch(r"\d{8}", val))
     if is_all_day:
         m = re.match(r"(\d{4})(\d{2})(\d{2})", val)
         if not m:
             return None, True, True
-        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))), True, True
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))), True, True
+        except ValueError:
+            return None, True, True
 
     m_dt = re.match(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)", val)
     if not m_dt:
         return None, False, False
     y, mo, d, hh, mm, ss, zflag = m_dt.groups()
-    if zflag == "Z":
-        dt_utc = datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss), tzinfo=timezone.utc)
-        dt_local = dt_utc.astimezone(get_tz())
-        is_mid = dt_local.hour == 0 and dt_local.minute == 0 and dt_local.second == 0
-        return dt_local.date(), False, is_mid
-    is_mid = int(hh) == 0 and int(mm) == 0 and int(ss) == 0
-    return date(int(y), int(mo), int(d)), False, is_mid
+    is_utc_tz = (zflag == "Z") or bool(re.search(r"TZID=(?:ETC/)?(?:UTC|GMT)\b", key_up))
+    try:
+        if is_utc_tz:
+            dt_utc = datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss), tzinfo=timezone.utc)
+            dt_local = dt_utc.astimezone(get_tz())
+            is_mid = dt_local.hour == 0 and dt_local.minute == 0 and dt_local.second == 0
+            return dt_local.date(), False, is_mid
+        ih, im, isec = int(hh), int(mm), int(ss)
+        if ih == 24 and im == 0 and isec == 0:
+            return date(int(y), int(mo), int(d)) + timedelta(days=1), False, True
+        is_mid = ih == 0 and im == 0 and isec == 0
+        return date(int(y), int(mo), int(d)), False, is_mid
+    except ValueError:
+        return None, False, False
 
 
 def parse_ics_events(raw_ics: str, min_date_iso: str = "2025-09-01") -> list[dict[str, str]]:
@@ -246,6 +276,7 @@ def parse_ics_events(raw_ics: str, min_date_iso: str = "2025-09-01") -> list[dic
         summary = ""
         dtstart_raw: tuple[str, str] | None = None
         dtend_raw: tuple[str, str] | None = None
+        in_valarm = False
 
         for raw_line in block.splitlines():
             line = raw_line.strip()
@@ -253,8 +284,17 @@ def parse_ics_events(raw_ics: str, min_date_iso: str = "2025-09-01") -> list[dic
                 continue
             k, v = line.split(":", 1)
             k_upper = k.upper()
+            v_upper = v.strip().upper()
+            if k_upper == "BEGIN" and v_upper == "VALARM":
+                in_valarm = True
+                continue
+            if k_upper == "END" and v_upper == "VALARM":
+                in_valarm = False
+                continue
+            if in_valarm:
+                continue
             if k_upper == "STATUS":
-                status = v.strip().upper()
+                status = v_upper
             elif k_upper == "SUMMARY" or k_upper.startswith("SUMMARY;"):
                 summary = _unescape_ics_text(v)
             elif k_upper == "DTSTART" or k_upper.startswith("DTSTART;"):
@@ -293,11 +333,14 @@ def parse_ics_events(raw_ics: str, min_date_iso: str = "2025-09-01") -> list[dic
 def _classify_event_tags(summary: str) -> list[str]:
     low = summary.lower()
     tags: list[str] = []
-    if any(kw in low for kw in COMPRESSED_KEYWORDS):
+    is_compressed = any(kw in low for kw in COMPRESSED_KEYWORDS)
+    if is_compressed:
         tags.append("compressed")
-    if any(kw in low for kw in HOLIDAY_KEYWORDS):
-        tags.append("holiday")
-    if any(kw in low for kw in EXAM_KEYWORDS):
+    has_holiday_kw = any(kw in low for kw in HOLIDAY_KEYWORDS)
+    if has_holiday_kw and not is_compressed:
+        if _EXPLICIT_HOLIDAY_RE.search(summary) or not _NON_HOLIDAY_SCHOOL_EVENT_RE.search(summary):
+            tags.append("holiday")
+    if any(kw in low for kw in EXAM_KEYWORDS) or _EXAM_WORD_RE.search(low):
         tags.append("exam")
     if not tags:
         tags.append("school_event")
@@ -308,6 +351,16 @@ def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, i
     cycle_days: dict[str, int] = {}
     for ev in events:
         summary = ev["summary"].strip()
+        if _MULTI_CYCLE_RANGE_RE.search(summary):
+            continue
+        try:
+            d_cur = date.fromisoformat(ev["start"])
+            d_end = date.fromisoformat(ev["end"])
+        except ValueError:
+            continue
+        # A single Cycle Day marker cannot legitimately span multiple calendar days (avoids weekly range banners overwriting Day 2..6)
+        if d_end > d_cur:
+            continue
         day_num: int | None = None
 
         # Pattern 1: Explicit 'Day 1', 'Cycle Day 3', 'Cycle 2 Day 4'
@@ -347,11 +400,7 @@ def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, i
 
         if day_num is None or not (1 <= day_num <= 14):
             continue
-        d_cur = date.fromisoformat(ev["start"])
-        d_end = date.fromisoformat(ev["end"])
-        while d_cur <= d_end:
-            cycle_days[d_cur.isoformat()] = day_num
-            d_cur += timedelta(days=1)
+        cycle_days[d_cur.isoformat()] = day_num
     return cycle_days
 
 
@@ -438,18 +487,19 @@ def _extract_candidate_ics_urls(
         for src in qs.get("src", []):
             _add(_google_cal_id_to_ics(src))
 
-    # 4. Raw Google calendar IDs in HTML/JS (e.g. FullCalendar googleCalendarId or group/import IDs)
+    # 4. Raw Google calendar IDs in HTML/JS (skipping generic contact mailto:/@gmail.com emails outside calendar context)
     for cal_id in re.findall(
-        r"['\"]([A-Za-z0-9._%+-]+@(?:group\.calendar|import\.calendar)\.google\.com|[^'\"\s]+@gmail\.com)['\"]",
+        r"['\"]([A-Za-z0-9._%+-]+@(?:group\.calendar|import\.calendar)\.google\.com)['\"]",
         body_text,
     ):
         _add(_google_cal_id_to_ics(cal_id))
     for cal_id in re.findall(
-        r"googleCalendarId\s*[:=]\s*['\"]([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})['\"]",
+        r"(?:googleCalendarId|calendarId)\s*[:=]\s*['\"]([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})['\"]",
         body_text,
         re.I,
     ):
-        _add(_google_cal_id_to_ics(cal_id))
+        if not cal_id.lower().startswith("mailto:"):
+            _add(_google_cal_id_to_ics(cal_id))
 
     return candidates
 

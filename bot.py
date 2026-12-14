@@ -42,6 +42,7 @@ from ui_setup import (
     build_share_bot_payload,
     resolve_interaction_client_id,
 )
+from ui_setup_common import handle_ui_error, resolve_locale_lang
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
     ("next_school", "下一個上課天（預設）", "🎒", "自動定位最近一個上課日（放學後自動切換下一天）"),
@@ -141,6 +142,15 @@ def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str |
 def _user_lang(db: TimetableDB, user_id: str | int) -> str:
     user = db.get_user(str(user_id))
     return normalize_lang((user or {}).get("language"))
+
+
+def _resolve_interaction_lang(db: TimetableDB, interaction: discord.Interaction | Any) -> str:
+    """Resolve saved user language, falling back to Discord client locale for first-time users."""
+    uid = str(getattr(getattr(interaction, "user", None), "id", "") or "")
+    user = db.get_user(uid) if uid else None
+    if user and user.get("language"):
+        return normalize_lang(user["language"])
+    return resolve_locale_lang(interaction)
 
 
 def _get_timetable_menu_options(lang: str = "zh-Hant") -> list[tuple[str, str, str, str]]:
@@ -260,11 +270,17 @@ class PersistentTimetableSelect(discord.ui.Select):
 
 
 def _extract_card_cursor(message: Any) -> tuple[str, Any]:
-    """Read current card date or slot (Day N / Mon..Fri / Week A-B) from embed footer across restarts."""
+    """Read current card date, week start, or slot (Day N / Mon..Fri / Week A-B) from embed footer across restarts."""
     embeds = getattr(message, "embeds", None) or []
     if not embeds:
         return "none", None
     footer_txt = str(getattr(getattr(embeds[0], "footer", None), "text", "") or "")
+    m_week = re.search(r"📆\s*(\d{4}-\d{2}-\d{2})", footer_txt)
+    if m_week:
+        try:
+            return "week", date.fromisoformat(m_week.group(1))
+        except ValueError:
+            pass
     m_iso = re.search(r"📅\s*(\d{4}-\d{2}-\d{2})", footer_txt)
     if m_iso:
         try:
@@ -350,6 +366,9 @@ class QuickLookupModal(discord.ui.Modal):
             ),
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="QuickLookupModal")
+
 
 class PersistentTimetableView(discord.ui.View):
     """Persistent timetable card view (fixed custom_ids; timeout=None on global fallback, 900s per-message)."""
@@ -410,13 +429,21 @@ class PersistentTimetableView(discord.ui.View):
             )
             return
         kind, cur = _extract_card_cursor(interaction.message)
-        if kind == "date" and isinstance(cur, date):
+        next_active_mode = "next_school"
+        if kind == "week" and isinstance(cur, date):
+            query = f"week:{(cur + timedelta(days=7 * delta)).isoformat()}"
+            next_active_mode = "week"
+        elif kind == "date" and isinstance(cur, date):
             query = (cur + timedelta(days=delta)).isoformat()
         elif kind == "cycle" and isinstance(cur, int):
             user = self.db.get_user(uid)
             school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
             cycle_days_map = (user or {}).get("cycle_days") or {}
-            populated_days = sorted(int(k) for k in cycle_days_map.keys() if str(k).isdigit() and 1 <= int(k) <= 14)
+            populated_days = sorted(
+                int(k)
+                for k, v in cycle_days_map.items()
+                if v and str(k).isdigit() and 1 <= int(k) <= 14
+            )
             c_len = int((school or {}).get("cycle_length") or len(populated_days) or 6)
             if len(populated_days) >= 2 and cur in populated_days:
                 idx_pos = populated_days.index(cur)
@@ -446,7 +473,7 @@ class PersistentTimetableView(discord.ui.View):
                 db=self.db,
                 cooldowns=self.cooldowns,
                 owner_id=uid,
-                active_mode="next_school",
+                active_mode=next_active_mode,
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
                 show_publish=bool(is_ephemeral and interaction.guild is not None),
@@ -531,6 +558,13 @@ class PersistentTimetableView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        wait_s = self.cooldowns.check_and_touch(uid, "publish_card", 15.0)
+        if wait_s > 0:
+            await interaction.response.send_message(
+                tr(lang, f"⏳ 剛公開過課表卡片啦，請 `{wait_s}` 秒後再發！", f"⏳ Recently published — please wait `{wait_s}`s!"),
+                ephemeral=True,
+            )
+            return
         msg = getattr(interaction, "message", None)
         embeds = getattr(msg, "embeds", None) or []
         if not embeds:
@@ -539,7 +573,20 @@ class PersistentTimetableView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        await interaction.response.send_message(embed=embeds[0], ephemeral=False)
+        pub_embed = embeds[0].copy()
+        raw_footer = str(getattr(getattr(pub_embed, "footer", None), "text", "") or "")
+        if raw_footer:
+            clean_footer = re.sub(
+                r"\s*·\s*(?:下方拉表可隨時切換|下方拉表可随时切换|Use menu below to switch)\s*$",
+                "",
+                raw_footer,
+            ).strip()
+            if clean_footer:
+                pub_embed.set_footer(text=clean_footer)
+        await interaction.response.send_message(embed=pub_embed, ephemeral=False)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="PersistentTimetableView")
 
 
 class TimetableBotClient(discord.Client):
@@ -585,8 +632,7 @@ class TimetableBotClient(discord.Client):
         traceback.print_exception(type(orig), orig, orig.__traceback__, file=sys.stderr)
 
         try:
-            uid_err = str(getattr(getattr(interaction, "user", None), "id", "") or "")
-            lang = _user_lang(self.db, uid_err) if uid_err else "zh-Hant"
+            lang = _resolve_interaction_lang(self.db, interaction)
         except Exception:
             lang = "zh-Hant"
         user_msg = tr(
@@ -628,11 +674,14 @@ class TimetableBotClient(discord.Client):
                     return
                 user = db.get_user(self.owner_id)
                 school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-                await interaction.response.edit_message(
-                    content=None,
-                    embed=build_setup_dashboard_embed(user, school),
-                    view=SetupDashboardView(db, self.owner_id, cooldowns),
-                )
+                lang = _resolve_interaction_lang(db, interaction)
+                is_msg_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+                embed = build_setup_dashboard_embed(user, school, lang_override=lang)
+                view = SetupDashboardView(db, self.owner_id, cooldowns, lang_override=lang)
+                if interaction.guild is not None and not is_msg_ephemeral:
+                    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+                else:
+                    await interaction.response.edit_message(content=None, embed=embed, view=view)
 
             @discord.ui.button(label="✨ 一鍵載入虛構示例體驗", style=discord.ButtonStyle.success)
             async def load_demo_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -673,6 +722,9 @@ class TimetableBotClient(discord.Client):
                     ),
                 )
 
+            async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+                await handle_ui_error(db, interaction, error, source="UnconfiguredView")
+
         @self.tree.command(
             name="setup",
             description=app_commands.locale_str(
@@ -684,8 +736,8 @@ class TimetableBotClient(discord.Client):
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
         async def slash_setup(interaction: discord.Interaction) -> None:
             uid = str(interaction.user.id)
+            lang = _resolve_interaction_lang(db, interaction)
             if not self._is_channel_allowed(interaction):
-                lang = _user_lang(db, uid)
                 await interaction.response.send_message(
                     tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
                     ephemeral=True,
@@ -697,8 +749,8 @@ class TimetableBotClient(discord.Client):
             user = db.get_user(uid)
             school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
             await interaction.response.send_message(
-                embed=build_setup_dashboard_embed(user, school),
-                view=SetupDashboardView(db, uid, cooldowns),
+                embed=build_setup_dashboard_embed(user, school, lang_override=lang),
+                view=SetupDashboardView(db, uid, cooldowns, lang_override=lang),
                 ephemeral=is_ephemeral,
             )
 
@@ -738,10 +790,10 @@ class TimetableBotClient(discord.Client):
             private: bool | None = None,
         ) -> None:
             uid = str(interaction.user.id)
+            fallback_lang = _resolve_interaction_lang(db, interaction)
             if not self._is_channel_allowed(interaction):
-                lang = _user_lang(db, uid)
                 await interaction.response.send_message(
-                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
+                    tr(fallback_lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
                     ephemeral=True,
                 )
                 return
@@ -752,9 +804,8 @@ class TimetableBotClient(discord.Client):
             if mode_val == "refresh":
                 wait_s = cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
                 if wait_s > 0:
-                    lang = _user_lang(db, uid)
                     await interaction.response.send_message(
-                        tr(lang, f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", f"⏳ Recently refreshed — please wait `{wait_s}`s!"),
+                        tr(fallback_lang, f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", f"⏳ Recently refreshed — please wait `{wait_s}`s!"),
                         ephemeral=True,
                     )
                     return
@@ -768,11 +819,16 @@ class TimetableBotClient(discord.Client):
                 custom=(custom or "").strip(),
                 now_dt=get_local_now(),
             )
-            embed = build_timetable_embed(payload, runtime_cfg)
-            user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
             if payload.get("kind") == "unconfigured":
-                await interaction.followup.send(embed=embed, view=UnconfiguredView(uid, lang=user_lang), ephemeral=True)
+                payload = {**payload, "language": fallback_lang}
+                cfg_unconf = dict(runtime_cfg or {})
+                cfg_unconf.setdefault("language", fallback_lang)
+                embed = build_timetable_embed(payload, cfg_unconf)
+                await interaction.followup.send(embed=embed, view=UnconfiguredView(uid, lang=fallback_lang), ephemeral=True)
                 return
+
+            embed = build_timetable_embed(payload, runtime_cfg)
+            user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language") or fallback_lang)
 
             active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
             cal_mode = payload.get("calendar_mode")
@@ -804,7 +860,7 @@ class TimetableBotClient(discord.Client):
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
         async def slash_calibrate(interaction: discord.Interaction) -> None:
             uid = str(interaction.user.id)
-            lang = _user_lang(db, uid)
+            lang = _resolve_interaction_lang(db, interaction)
             if not self._is_channel_allowed(interaction):
                 await interaction.response.send_message(
                     tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
@@ -840,7 +896,7 @@ class TimetableBotClient(discord.Client):
         @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
         async def slash_share(interaction: discord.Interaction) -> None:
             uid = str(interaction.user.id)
-            lang = _user_lang(db, uid)
+            lang = _resolve_interaction_lang(db, interaction)
             if not self._is_channel_allowed(interaction):
                 await interaction.response.send_message(
                     tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
@@ -860,9 +916,87 @@ class TimetableBotClient(discord.Client):
                     in_guild=(interaction.guild is not None),
                     from_setup=False,
                     public_card=False,
+                    lang_override=lang,
                 ),
                 ephemeral=(interaction.guild is not None),
             )
+
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        """Gracefully revive expired or post-restart /setup panels instead of 'did not respond'."""
+        if interaction.type is not discord.InteractionType.component:
+            return
+        if interaction.response.is_done():
+            return
+        data = getattr(interaction, "data", None) or {}
+        custom_id = str(data.get("custom_id") or "")
+        comp_type = data.get("component_type")
+        if not custom_id or custom_id.startswith("hk_tt:"):
+            return
+
+        conn = getattr(self, "_connection", None)
+        view_store = getattr(conn, "_view_store", None) if conn is not None else None
+        if view_store is not None:
+            msg = getattr(interaction, "message", None)
+            msg_id = getattr(msg, "id", None)
+            key = (comp_type, custom_id)
+            if (msg_id is not None and key in view_store._views.get(msg_id, {})) or (
+                key in view_store._views.get(None, {})
+            ):
+                return
+            for dyn_key in getattr(view_store, "_dynamic_items", ()):
+                if isinstance(dyn_key, tuple) and len(dyn_key) == 2 and dyn_key[0] == comp_type:
+                    pat = dyn_key[1]
+                    if hasattr(pat, "fullmatch") and pat.fullmatch(custom_id):
+                        return
+
+        uid = str(interaction.user.id)
+        lang = _resolve_interaction_lang(self.db, interaction)
+        is_msg_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+        is_owner = is_msg_ephemeral or _check_card_owner(interaction)
+
+        if is_owner:
+            user = self.db.get_user(uid)
+            school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+            revive_msg = tr(
+                lang,
+                "🔄 **這個設定面板剛才已超時（或機器人剛重啟），已為你自動重新整理啦！** 請重新點下方按鈕：",
+                "🔄 **This setup panel expired (or the bot just restarted) — refreshed automatically!** Tap a button below:",
+            )
+            embed = build_setup_dashboard_embed(user, school, lang_override=lang)
+            view = SetupDashboardView(self.db, uid, self.cooldowns, lang_override=lang)
+            try:
+                if interaction.guild is None or is_msg_ephemeral:
+                    await interaction.response.edit_message(content=revive_msg, embed=embed, view=view)
+                else:
+                    await interaction.response.send_message(
+                        content=revive_msg,
+                        embed=embed,
+                        view=view,
+                        ephemeral=True,
+                    )
+            except discord.HTTPException:
+                try:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message(
+                            content=revive_msg,
+                            embed=embed,
+                            view=view,
+                            ephemeral=(interaction.guild is not None),
+                        )
+                except discord.HTTPException:
+                    pass
+        else:
+            try:
+                await interaction.response.send_message(
+                    tr(
+                        lang,
+                        "🔄 這個面板按鈕已經過期囉！請自行輸入 `/setup` 或 `/timetable` 開啟你的最新面板～",
+                        "🔄 This button has expired! Run `/setup` or `/timetable` to open a fresh panel.",
+                    ),
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
 
     async def periodic_ics_refresh_loop(self) -> None:
         await self.wait_until_ready()
@@ -872,21 +1006,31 @@ class TimetableBotClient(discord.Client):
                 for sch in schools:
                     if self.is_closed():
                         break
-                    await asyncio.to_thread(sync_school_calendar, self.db, sch["school_key"], force=False)
+                    try:
+                        await asyncio.to_thread(sync_school_calendar, self.db, sch["school_key"], force=False)
+                    except Exception as sch_err:
+                        print(
+                            f"⚠️ Background sync warning ({sch.get('school_key', '?')}): {type(sch_err).__name__}: {sch_err}",
+                            file=sys.stderr,
+                        )
                     await asyncio.sleep(2)
-                # Daily maintenance: prune expired share codes, rotate bot.log, and take SQLite WAL backup
-                now_ts = time.time()
-                if now_ts - self._last_backup_ts >= 24 * 3600:
+            except Exception as err:
+                print(f"⚠️ Background sync list warning: {type(err).__name__}: {err}", file=sys.stderr)
+
+            # Daily maintenance isolated from per-school sync so backups always run on schedule
+            now_ts = time.time()
+            if now_ts - self._last_backup_ts >= 24 * 3600:
+                try:
                     await asyncio.to_thread(self.db.prune_expired_share_codes)
                     await asyncio.to_thread(rotate_log_file_if_needed)
                     await asyncio.to_thread(self.db.backup_to)
                     self._last_backup_ts = now_ts
-            except Exception as err:
-                print(f"⚠️ Background sync/backup warning: {type(err).__name__}: {err}", file=sys.stderr)
+                except Exception as maint_err:
+                    print(f"⚠️ Daily maintenance warning: {type(maint_err).__name__}: {maint_err}", file=sys.stderr)
             await asyncio.sleep(6 * 3600)
 
     async def dispatch_due_dm_pushes(self, now_dt: datetime | None = None) -> dict[str, int]:
-        """Deliver nightly next-school-day timetable cards to users whose HKT push time is due."""
+        """Deliver nightly tomorrow-school-day timetable cards to users whose HKT push time is due."""
         current = now_dt or get_local_now()
         local_date_iso = current.date().isoformat()
         current_hm = current.strftime("%H:%M")
@@ -897,24 +1041,25 @@ class TimetableBotClient(discord.Client):
             if self.is_closed():
                 break
             uid = u["discord_user_id"]
-            if not u.get("cycle_days"):
-                await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
-                stats["skipped"] += 1
-                continue
-
-            payload, runtime_cfg = await asyncio.to_thread(
-                build_user_schedule_payload,
-                self.db,
-                uid,
-                mode="next_school",
-                now_dt=current,
-            )
-            if payload.get("kind") != "single" or payload.get("not_found") or payload.get("delta_days") != 1:
-                await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
-                stats["skipped"] += 1
-                continue
-
             try:
+                if not any((u.get("cycle_days") or {}).values()):
+                    await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
+                    stats["skipped"] += 1
+                    continue
+
+                payload, runtime_cfg = await asyncio.to_thread(
+                    build_user_schedule_payload,
+                    self.db,
+                    uid,
+                    mode="tomorrow",
+                    now_dt=current,
+                )
+                info = payload.get("info") or {}
+                if payload.get("kind") != "single" or payload.get("not_found") or not info.get("cycle_day"):
+                    await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
+                    stats["skipped"] += 1
+                    continue
+
                 uid_int = int(uid)
                 discord_user = self.get_user(uid_int)
                 if discord_user is None:

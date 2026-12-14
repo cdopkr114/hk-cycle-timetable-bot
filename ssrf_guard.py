@@ -137,6 +137,23 @@ def _resolve_and_verify_public_ips(host: str, port: int = 443) -> list[tuple[int
     return verified
 
 
+def _normalize_request_url(url: str) -> str:
+    """Percent-encode non-ASCII characters and spaces in URL path/query for http.client safety."""
+    parsed = urllib.parse.urlsplit(url)
+    host_netloc = parsed.netloc
+    if parsed.hostname:
+        try:
+            ascii_host = parsed.hostname.encode("idna").decode("ascii")
+        except UnicodeError:
+            ascii_host = parsed.hostname
+        if ":" in ascii_host and not ascii_host.startswith("["):
+            ascii_host = f"[{ascii_host}]"
+        host_netloc = f"{ascii_host}:{parsed.port}" if parsed.port else ascii_host
+    safe_path = urllib.parse.quote(parsed.path, safe="/:@!$&'()*+,;=-._~%")
+    safe_query = urllib.parse.quote(parsed.query, safe="=&/:@!$'()*+,;?-._~%")
+    return urllib.parse.urlunsplit((parsed.scheme.lower(), host_netloc, safe_path, safe_query, ""))
+
+
 def validate_public_https_url(url: str, *, resolve_dns: bool = True) -> str:
     """
     Validate that *url* is a clean public https:// URL with no embedded credentials,
@@ -178,7 +195,7 @@ def validate_public_https_url(url: str, *, resolve_dns: bool = True) -> str:
         if literal_ip is not None and _is_disallowed_ip(literal_ip):
             raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖私有／保留 IP 位址。")
 
-    return cleaned
+    return _normalize_request_url(cleaned)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -212,7 +229,11 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise last_err or OSError(f"無法連線至 {self.host}:{port}")
 
         sni_hostname = self.host.strip("[]")
-        self.sock = self._context.wrap_socket(raw_sock, server_hostname=sni_hostname)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=sni_hostname)
+        except Exception:
+            raw_sock.close()
+            raise
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
@@ -236,8 +257,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if self._hops > self._max_redirects:
             raise SSRFBlockedError(f"重新導向次數超過安全上限（{self._max_redirects} 次）。")
         absolute_next = urllib.parse.urljoin(req.full_url, newurl)
-        validate_public_https_url(absolute_next, resolve_dns=True)
-        return super().redirect_request(req, fp, code, msg, headers, absolute_next)
+        safe_next = validate_public_https_url(absolute_next, resolve_dns=True)
+        return super().redirect_request(req, fp, code, msg, headers, safe_next)
 
 
 def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | None = None) -> str | None:
@@ -373,5 +394,7 @@ def safe_fetch_text(
         if isinstance(err.reason, SSRFBlockedError):
             raise err.reason from err
         raise FetchBlockedError("network_error", f"無法連線至目標網站：{err.reason}") from err
+    except (http.client.HTTPException, UnicodeEncodeError, OSError) as err:
+        raise FetchBlockedError("network_error", f"目標網站連線中斷或回應異常：{err}") from err
     except TimeoutError as err:
         raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。") from err

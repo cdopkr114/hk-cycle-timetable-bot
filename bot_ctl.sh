@@ -14,7 +14,9 @@ cd "$APP_DIR"
 
 lock_perms() {
   [[ -f "$ENV_FILE" ]] && chmod 600 "$ENV_FILE" || true
-  [[ -f "$APP_DIR/data/timetable.db" ]] && chmod 600 "$APP_DIR/data/timetable.db" || true
+  for dbf in "$APP_DIR/data/timetable.db" "$APP_DIR/data/timetable.db-wal" "$APP_DIR/data/timetable.db-shm"; do
+    [[ -f "$dbf" ]] && chmod 600 "$dbf" || true
+  done
 }
 
 rotate_logs() {

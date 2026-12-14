@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import re
+import secrets
 from datetime import date
 from typing import Any
 
@@ -56,6 +57,7 @@ from ssrf_guard import FetchBlockedError, SSRFBlockedError
 from timetable_parser import (
     AI_CONVERSION_PROMPT,
     MAX_PDF_BYTES,
+    _normalize_group_key,
     build_bell_schedule_from_periods,
     build_elective_option_entries,
     format_bell_periods_text,
@@ -72,6 +74,7 @@ from ui_setup_common import (
     _user_lang,
     build_bot_share_links,
     build_share_bot_payload,
+    handle_ui_error,
     resolve_interaction_client_id,
 )
 from ui_setup_editors import (
@@ -91,6 +94,7 @@ from ui_setup_library import (
     CalendarSnapshotPickerView,
     PasteCalendarJsonModal,
     SnapshotPreviewConfirmView,
+    UploadCalendarJsonModal,
     build_snapshot_preview_text,
 )
 
@@ -182,11 +186,39 @@ def apply_template_to_user(
     elective_groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
 
     if elective_groups:
-        default_sel = {
-            g: entries[0]["option_id"]
-            for g, opts in elective_groups.items()
-            if (entries := build_elective_option_entries(opts))
-        }
+        prior_sel_raw: dict[str, str] = {}
+        prior_sel_norm: dict[str, str] = {}
+        prior_summary_tokens: list[str] = []
+        if existing and not school_changed:
+            raw_prior = ((existing.get("raw_class_template") or {}).get("selected_electives")) or {}
+            if isinstance(raw_prior, dict):
+                for pk, pv in raw_prior.items():
+                    if str(pk).strip() and str(pv).strip():
+                        v_up = str(pv).strip().upper()
+                        prior_sel_raw[str(pk).strip()] = v_up
+                        prior_sel_norm[_normalize_group_key(str(pk))] = v_up
+            prior_summary_tokens = [
+                t.strip().upper()
+                for t in str(existing.get("electives_summary") or "").split("/")
+                if t.strip()
+            ]
+        default_sel: dict[str, str] = {}
+        for g_idx, (g, opts) in enumerate(elective_groups.items()):
+            entries = build_elective_option_entries(opts)
+            if not entries:
+                continue
+            valid_ids = {e["option_id"].upper(): e["option_id"] for e in entries}
+            subj_map: dict[str, str] = {}
+            for e in entries:
+                subj_map.setdefault(e["subject"].upper(), e["option_id"])
+            chosen_id = ""
+            cand = prior_sel_raw.get(g) or prior_sel_norm.get(_normalize_group_key(g), "")
+            if cand:
+                chosen_id = valid_ids.get(cand) or subj_map.get(cand.split("#", 1)[0], "")
+            if not chosen_id and g_idx < len(prior_summary_tokens):
+                tok = prior_summary_tokens[g_idx]
+                chosen_id = valid_ids.get(tok) or subj_map.get(tok, "")
+            default_sel[g] = chosen_id or entries[0]["option_id"]
         resolved = resolve_template_with_electives(template, default_sel)
         stored_template = {**template, "selected_electives": default_sel}
         needs_picker = bool(default_sel)
@@ -194,6 +226,23 @@ def apply_template_to_user(
         resolved = resolve_template_with_electives(template, {})
         stored_template = template
         needs_picker = False
+
+    merged_tips = dict(resolved["day_tips"])
+    if existing and not school_changed:
+        explicit_tpl_tips = {
+            str(k): str(v).strip()
+            for k, v in (template.get("day_tips") or {}).items()
+            if str(v or "").strip()
+        }
+        old_days = existing.get("cycle_days") or {}
+        for dk, old_tip in (existing.get("day_tips") or {}).items():
+            dk_s = str(dk)
+            tip_clean = str(old_tip or "").strip()
+            if not tip_clean or dk_s in explicit_tpl_tips:
+                continue
+            old_auto = build_auto_day_reminders(old_days.get(dk_s) or [], lang="zh-Hant")
+            if tip_clean != old_auto:
+                merged_tips[dk_s] = tip_clean
 
     existing_bell = (existing or {}).get("bell_schedule") or {}
     new_bell = resolved["bell_schedule"]
@@ -216,7 +265,7 @@ def apply_template_to_user(
         subjects=resolved["subjects"],
         cycle_days=resolved["cycle_days"],
         raw_class_template=stored_template,
-        day_tips=resolved["day_tips"],
+        day_tips=merged_tips,
         clear_calibration=school_changed,
     )
     return user_rec, needs_picker
@@ -245,8 +294,8 @@ class _ElectiveGroupSelect(discord.ui.Select):
             desc_parts = [p for p in (entry.get("teacher"), entry.get("room")) if p]
             select_options.append(
                 discord.SelectOption(
-                    label=entry["label"],
-                    value=entry["option_id"],
+                    label=str(entry["label"])[:100],
+                    value=str(entry["option_id"])[:100],
                     description=(
                         " · ".join(desc_parts)
                         if desc_parts
@@ -256,7 +305,7 @@ class _ElectiveGroupSelect(discord.ui.Select):
                 )
             )
         super().__init__(
-            placeholder=tr(lang, f"選擇 {group_name} 科目...", f"Select {group_name} subject..."),
+            placeholder=tr(lang, f"選擇 {group_name} 科目...", f"Select {group_name} subject...")[:150],
             min_values=1,
             max_values=1,
             options=select_options,
@@ -304,7 +353,7 @@ class ElectivePickerView(discord.ui.View):
         ]
 
         groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
-        for g_idx, (g_name, opts) in enumerate(list(groups.items())[:4]):
+        for g_idx, (g_name, opts) in enumerate(groups.items()):
             entries = build_elective_option_entries(opts)
             if entries:
                 valid_ids = {e["option_id"].upper(): e["option_id"] for e in entries}
@@ -317,7 +366,8 @@ class ElectivePickerView(discord.ui.View):
                 if not chosen_id:
                     chosen_id = entries[0]["option_id"]
                 self.selected[g_name] = chosen_id
-                self.add_item(_ElectiveGroupSelect(g_name, opts, self, default_option_id=chosen_id))
+                if g_idx < 4:
+                    self.add_item(_ElectiveGroupSelect(g_name, opts, self, default_option_id=chosen_id))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:
@@ -389,6 +439,9 @@ class ElectivePickerView(discord.ui.View):
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ElectivePickerView")
+
 
 async def _finish_deferred_response(
     interaction: discord.Interaction,
@@ -397,7 +450,7 @@ async def _finish_deferred_response(
     embed: discord.Embed | None = None,
     view: discord.ui.View | None = None,
 ) -> None:
-    """Complete a deferred(thinking=True) interaction, falling back to followup on HTTPException."""
+    """Complete a deferred interaction in-place, falling back to followup on HTTPException."""
     try:
         await interaction.edit_original_response(content=content, embed=embed, view=view)
     except discord.HTTPException:
@@ -471,8 +524,7 @@ class WebsiteIcsModal(discord.ui.Modal):
             )
             return
 
-        is_ephemeral = getattr(interaction, "guild", None) is not None
-        await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
+        await interaction.response.defer()
         raw_url = self.url_input.value.strip()
         custom_name = self.school_name_input.value.strip()
         try:
@@ -500,20 +552,29 @@ class WebsiteIcsModal(discord.ui.Modal):
             )
             return
         except Exception as err:
+            err_id = f"ERR-{secrets.token_hex(2).upper()}"
+            _LOGGER.exception("[%s] WebsiteIcsModal probe failed: %s", err_id, err)
             await _finish_deferred_response(
                 interaction,
                 content=tr(
                     lang,
-                    f"⚠️ **探測校曆時發生未預期錯誤**：`{err}`\n👇 建議點下方 **「📆 離線循環」** 或 **「🏫 校曆庫」**：",
-                    f"⚠️ **Unexpected error probing calendar**: `{err}`\n👇 Try **`📆 Cycle Day`**, **`🏫 Weekly`**, or **`🏫 Cal Lib`** below:",
+                    f"⚠️ **探測校曆時發生暫時性錯誤**（追蹤碼 `{err_id}`），請稍後重試。\n👇 建議點下方 **「📆 離線循環」** 或 **「🏫 校曆庫」**：",
+                    f"⚠️ **Temporary error probing calendar** (Ref `{err_id}`).\n👇 Try **`📆 Cycle Day`**, **`🏫 Weekly`**, or **`🏫 Cal Lib`** below:",
                 ),
                 embed=None,
                 view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=True),
             )
             return
 
-        display_name = custom_name or info["name_hint"]
-        short_name = custom_name or display_name[:18]
+        existing_sch = self.db.get_school(info["school_key"])
+        if existing_sch is not None:
+            display_name = existing_sch.get("name") or custom_name or info["name_hint"]
+            short_name = existing_sch.get("short_name") or custom_name or display_name[:18]
+            off_cfg_to_save = dict(existing_sch.get("offline_config") or {})
+        else:
+            display_name = custom_name or info["name_hint"]
+            short_name = custom_name or display_name[:18]
+            off_cfg_to_save = {"user_submitted_ics": True}
         school = self.db.upsert_school(
             school_key=info["school_key"],
             name=display_name,
@@ -523,6 +584,7 @@ class WebsiteIcsModal(discord.ui.Modal):
             cycle_ics_url=info["cycle_ics_url"],
             events_ics_url=info["events_ics_url"],
             cycle_length=info["cycle_length"],
+            offline_config=off_cfg_to_save,
         )
         self.db.update_school_cache(
             info["school_key"],
@@ -546,21 +608,7 @@ class WebsiteIcsModal(discord.ui.Modal):
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        _LOGGER.exception("WebsiteIcsModal failed: %s", error)
-        lang = _user_lang(self.db, self.user_id)
-        msg = tr(
-            lang,
-            f"⚠️ **處理校曆網址時發生未預期錯誤**：`{type(error).__name__}: {error}`\n請稍後再試或改用「📆 離線循環」。",
-            f"⚠️ **Unexpected error handling calendar URL**: `{type(error).__name__}: {error}`\nPlease retry or use `📆 Cycle Day`.",
-        )
-        is_ephemeral = getattr(interaction, "guild", None) is not None
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=is_ephemeral)
-            else:
-                await interaction.response.send_message(msg, ephemeral=is_ephemeral)
-        except discord.HTTPException:
-            pass
+        await handle_ui_error(self.db, interaction, error, source="WebsiteIcsModal")
 
 
 class OfflineCalendarModal(discord.ui.Modal):
@@ -638,13 +686,22 @@ class OfflineCalendarModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         try:
-            c_len = int(self.cycle_len.value.strip())
+            m_cl = re.fullmatch(r"(?:day\s*1\s*[-–~至]\s*)?(\d{1,2})\s*[天日]?", self.cycle_len.value.strip(), re.I)
+            if not m_cl:
+                raise ValueError(
+                    tr(
+                        lang,
+                        "循環天數請填 2 到 14 之間的數字（例如 `6`）。",
+                        "Cycle length must be an integer between 2 and 14 (e.g. `6`).",
+                    )
+                )
+            c_len = int(m_cl.group(1))
             if not (2 <= c_len <= 14):
                 raise ValueError(tr(lang, "循環天數必須介於 2 到 14 之間。", "Cycle length must be between 2 and 14."))
 
             raw_anchor = self.anchor_info.value.strip()
-            m_full = re.match(r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:day\s*|d\s*)?(\d{1,2})$", raw_anchor, re.I)
-            m_day_only = re.match(r"^(?:day\s*|d\s*)?(\d{1,2})$", raw_anchor, re.I)
+            m_full = re.match(r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:cycle\s*day\s*|day\s*|d\s*|第)?(\d{1,2})\s*[日天]?$", raw_anchor, re.I)
+            m_day_only = re.match(r"^(?:cycle\s*day\s*|day\s*|d\s*|第)?(\d{1,2})\s*[日天]?$", raw_anchor, re.I)
             if m_full:
                 anchor_d = parse_flexible_date(m_full.group(1)).isoformat()
                 anchor_day = int(m_full.group(2))
@@ -680,6 +737,8 @@ class OfflineCalendarModal(discord.ui.Modal):
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
         school_key = f"offline-{make_school_key(f'{self.user_id}:{s_name}')}"
+        if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+            school_key = f"{school_key}-{secrets.token_hex(3)}"
 
         self.db.upsert_school(
             school_key=school_key,
@@ -709,6 +768,9 @@ class OfflineCalendarModal(discord.ui.Modal):
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="OfflineCalendarModal")
 
 
 class OddEvenCalendarModal(discord.ui.Modal):
@@ -803,6 +865,8 @@ class OddEvenCalendarModal(discord.ui.Modal):
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
         school_key = f"oddeven-{make_school_key(f'{self.user_id}:{s_name}')}"
+        if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+            school_key = f"{school_key}-{secrets.token_hex(3)}"
 
         self.db.upsert_school(
             school_key=school_key,
@@ -835,6 +899,9 @@ class OddEvenCalendarModal(discord.ui.Modal):
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="OddEvenCalendarModal")
 
 
 class WeeklyCalendarModal(discord.ui.Modal):
@@ -901,6 +968,8 @@ class WeeklyCalendarModal(discord.ui.Modal):
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
         school_key = f"weekly-{make_school_key(f'{self.user_id}:{s_name}')}"
+        if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+            school_key = f"{school_key}-{secrets.token_hex(3)}"
 
         self.db.upsert_school(
             school_key=school_key,
@@ -929,6 +998,9 @@ class WeeklyCalendarModal(discord.ui.Modal):
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="WeeklyCalendarModal")
 
 
 class ShareCodeRedeemModal(discord.ui.Modal):
@@ -994,6 +1066,9 @@ class ShareCodeRedeemModal(discord.ui.Modal):
                 embed=embed,
                 view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
             )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ShareCodeRedeemModal")
 
 
 class PasteAiJsonModal(discord.ui.Modal):
@@ -1066,6 +1141,9 @@ class PasteAiJsonModal(discord.ui.Modal):
                 view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
             )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="PasteAiJsonModal")
+
 
 class UploadTimetablePdfModal(discord.ui.Modal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
@@ -1108,7 +1186,6 @@ class UploadTimetablePdfModal(discord.ui.Modal):
         fname = (getattr(att, "filename", "") or "").lower()
         ctype = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
         size = int(getattr(att, "size", 0) or 0)
-        is_ephemeral = getattr(interaction, "guild", None) is not None
 
         if fname.endswith(".json") or ctype == "application/json":
             if size > MAX_JSON_BYTES:
@@ -1121,7 +1198,7 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                     ephemeral=True,
                 )
                 return
-            await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
+            await interaction.response.defer()
             raw_txt = (await att.read()).decode("utf-8", errors="replace")
             parsed = parse_ai_json_timetable(raw_txt)
             if not parsed["ok"]:
@@ -1191,7 +1268,7 @@ class UploadTimetablePdfModal(discord.ui.Modal):
             )
             return
 
-        await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
+        await interaction.response.defer()
         raw_bytes = await att.read()
         parsed = await asyncio.to_thread(parse_timetable_pdf, raw_bytes)
         if not parsed["ok"]:
@@ -1235,21 +1312,7 @@ class UploadTimetablePdfModal(discord.ui.Modal):
             )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        _LOGGER.exception("UploadTimetablePdfModal failed: %s", error)
-        lang = _user_lang(self.db, self.user_id)
-        msg = tr(
-            lang,
-            f"⚠️ **讀取課表檔案時發生未預期錯誤**：`{type(error).__name__}: {error}`\n請稍後再試，或改點「📋 AI Prompt」／「📥 貼課表 JSON」匯入。",
-            f"⚠️ **Unexpected error reading file**: `{type(error).__name__}: {error}`\nPlease retry, or use `📋 AI Prompt` / `📥 Paste JSON`.",
-        )
-        is_ephemeral = getattr(interaction, "guild", None) is not None
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=is_ephemeral)
-            else:
-                await interaction.response.send_message(msg, ephemeral=is_ephemeral)
-        except discord.HTTPException:
-            pass
+        await handle_ui_error(self.db, interaction, error, source="UploadTimetablePdfModal")
 
 
 class CalibrationModal(discord.ui.Modal):
@@ -1273,7 +1336,10 @@ class CalibrationModal(discord.ui.Modal):
         user = db.get_user(self.user_id)
         school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
         cal_mode = (school or {}).get("calendar_mode", "offline")
+        off_cfg_init = (school or {}).get("offline_config") or {}
+        is_odd_even = (cal_mode == "odd_even") or bool(off_cfg_init.get("anchor_week"))
         self.cal_mode = cal_mode
+        self.is_odd_even = is_odd_even
         today_iso = get_local_now().date().isoformat()
 
         if cal_mode == "weekly":
@@ -1299,12 +1365,12 @@ class CalibrationModal(discord.ui.Modal):
             )
             return
 
-        if cal_mode == "odd_even":
+        if is_odd_even:
             actual_label = tr(lang, "指定日期實際上是哪一週？（Week A / B）", "Actual Week on Date (Week A / B)")[:45]
             actual_placeholder = tr(lang, "例如：Week A 或 Week B（單周 / 雙周）", "e.g. Week A or Week B")
         else:
-            actual_label = tr(lang, "指定日期實際上是 Day 幾？（填數字）", "Actual Cycle Day Number (e.g. 3)")[:45]
-            actual_placeholder = tr(lang, "例如：3", "e.g. 3")
+            actual_label = tr(lang, "指定日期實際上是 Day 幾？（填數字或 Day X）", "Actual Cycle Day (e.g. 3 or Day 3)")[:45]
+            actual_placeholder = tr(lang, "例如：3 或 Day 3", "e.g. 3 or Day 3")
 
         self.actual_day = discord.ui.TextInput(
             placeholder=actual_placeholder,
@@ -1409,7 +1475,8 @@ class CalibrationModal(discord.ui.Modal):
                 )
 
             anchor_week = ""
-            if cal_mode == "odd_even":
+            is_odd_even = (cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
+            if is_odd_even:
                 try:
                     anchor_week = normalize_week_parity(raw_val)
                     d_val = 1 if anchor_week == "A" else 6
@@ -1420,7 +1487,16 @@ class CalibrationModal(discord.ui.Modal):
                     else:
                         raise
             else:
-                d_val = int(raw_val)
+                m_day = re.fullmatch(r"(?:cycle\s*day|day|d|第)?\s*(\d{1,2})\s*[日天]?", raw_val, re.I)
+                if not m_day:
+                    raise ValueError(
+                        tr(
+                            lang,
+                            f"請填 1 到 {cycle_len} 之間的數字或 `Day X`（例如 `3` 或 `Day 3`）。",
+                            f"Please enter a number 1–{cycle_len} or `Day X` (e.g. `3` or `Day 3`).",
+                        )
+                    )
+                d_val = int(m_day.group(1))
                 if not (1 <= d_val <= cycle_len):
                     raise ValueError(
                         tr(lang, f"Day 必須介於 1 到 {cycle_len} 之間。", f"Day must be between 1 and {cycle_len}.")
@@ -1469,6 +1545,9 @@ class CalibrationModal(discord.ui.Modal):
             ephemeral=True,
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="CalibrationModal")
+
 
 # ==================== Secondary Views ====================
 
@@ -1508,6 +1587,9 @@ class AiTrackBView(discord.ui.View):
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="AiTrackBView")
 
 
 def format_date_ranges_text(ranges: list[dict[str, str]] | None) -> str:
@@ -1703,6 +1785,9 @@ class EditOfflineEventsModal(discord.ui.Modal):
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="EditOfflineEventsModal")
+
 
 class CalibrationView(discord.ui.View):
     def __init__(
@@ -1724,6 +1809,7 @@ class CalibrationView(discord.ui.View):
         self.lang = lang
         school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
         cal_mode = (school or {}).get("calendar_mode", "offline")
+        is_odd_even = (cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
         has_calibration = bool(user and user.get("calibration"))
 
         set_day_btn = discord.ui.Button(
@@ -1732,7 +1818,7 @@ class CalibrationView(discord.ui.View):
                 if cal_mode == "weekly"
                 else (
                     tr(lang, "🌀 設定 Week A / B", "🌀 Set Week A / B")
-                    if cal_mode == "odd_even"
+                    if is_odd_even
                     else tr(lang, "🌀 設定今日為 Day X", "🌀 Set Today's Day X")
                 )
             ),
@@ -1808,6 +1894,9 @@ class CalibrationView(discord.ui.View):
                 view=CalibrationView(self.db, self.user_id, self.cooldowns, from_setup=False),
             )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="CalibrationView")
+
 
 class ConfirmDeleteView(discord.ui.View):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
@@ -1871,6 +1960,9 @@ class ConfirmDeleteView(discord.ui.View):
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ConfirmDeleteView")
 
 
 DM_TIME_PRESETS = ["20:00", "20:30", "21:00", "21:30", "22:00", "22:30"]
@@ -1966,6 +2058,12 @@ class DmPushSettingsView(discord.ui.View):
                     f"\n💡 今晚 `{updated['dm_push_time']}` 時段已過，將自明晚起自動推送；如需立即預覽可點「🧪 立即試發一次私訊」。",
                     f"\n💡 Tonight's `{updated['dm_push_time']}` slot has passed — pushes start tomorrow night (tap `🧪 Send Test DM` to preview now).",
                 )
+            if not user.get("school_key") or self.db.get_school(user["school_key"]) is None:
+                extra_note += tr(
+                    lang,
+                    "\n⚠️ 你目前尚未綁定學校校曆，請返回主頁點「📅 校曆設定」，每晚推送才能辨識明天是 Day 幾哦！",
+                    "\n⚠️ No school calendar bound yet — tap Home → `📅 Calendar` so nightly pushes know tomorrow's Day!",
+                )
         state_txt = (
             tr(lang, f"已開啟（每晚 `{updated['dm_push_time']}` HKT）", f"Enabled (nightly at `{updated['dm_push_time']}` HKT)")
             if next_state
@@ -2015,10 +2113,11 @@ class DmPushSettingsView(discord.ui.View):
                 f" (tonight's `{chosen}` slot has passed — starts tomorrow night; tap `🧪 Send Test DM` to preview)",
             )
         else:
+            self.db.mark_dm_pushed(self.user_id, "")
             note = tr(
                 lang,
-                "（建議先點「🧪 立即試發一次私訊」確認 Discord 隱私允許收信）",
-                " (tap `🧪 Send Test DM` to make sure your Discord privacy settings allow DMs)",
+                "（今晚就會按新時間推送；建議先點「🧪 立即試發一次私訊」確認 Discord 隱私允許收信）",
+                " (will push tonight at the new time; tap `🧪 Send Test DM` to verify your Discord DM settings)",
             )
         await interaction.response.edit_message(
             content=tr(
@@ -2083,6 +2182,9 @@ class DmPushSettingsView(discord.ui.View):
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="DmPushSettingsView")
 
 
 # ==================== Layered 2x2 Mobile Sub-Menus & Main /setup Dashboard ====================
@@ -2357,8 +2459,7 @@ class CalendarMenuView(_OwnerScopedSubMenu):
         if not self.bound_school:
             await self._go_home(interaction)
             return
-        is_ephemeral = getattr(interaction, "guild", None) is not None
-        await interaction.response.defer(ephemeral=is_ephemeral, thinking=True)
+        await interaction.response.defer()
         res = await asyncio.to_thread(sync_school_calendar, self.db, self.bound_school["school_key"], force=True, lang=lang)
         banner = _format_bound_school_banner(self.bound_school, lang)
         if res.get("live_ok"):
@@ -2401,7 +2502,13 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         lang = normalize_lang((user or {}).get("language"))
         self.lang = lang
         has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
-        has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
+        has_timetable = bool(
+            user
+            and (
+                any((user.get("cycle_days") or {}).values())
+                or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
+            )
+        )
 
         pdf_btn = discord.ui.Button(label=tr(lang, "📄 上傳 PDF", "📄 Upload PDF"), style=discord.ButtonStyle.primary, row=0)
         pdf_btn.callback = self._on_upload_pdf  # type: ignore[method-assign]
@@ -2584,6 +2691,7 @@ class ShareBotView(discord.ui.View):
         in_guild: bool = False,
         from_setup: bool = False,
         public_card: bool = False,
+        lang_override: str | None = None,
     ) -> None:
         super().__init__(timeout=None if public_card else 600)
         self.db = db
@@ -2593,7 +2701,7 @@ class ShareBotView(discord.ui.View):
         self.in_guild = in_guild
         self.from_setup = from_setup
         self.public_card = public_card
-        lang = _user_lang(db, self.user_id)
+        lang = _user_lang(db, self.user_id, fallback_lang=lang_override)
         self.lang = lang
 
         links = build_bot_share_links(client_id)
@@ -2691,6 +2799,9 @@ class ShareBotView(discord.ui.View):
             view=MoreMenuView(self.db, self.cooldowns, self.user_id),
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ShareBotView")
+
 
 class MoreMenuView(_OwnerScopedSubMenu):
     """Focused context-aware mobile hub for class share codes, sharing the bot, and account data deletion."""
@@ -2770,6 +2881,8 @@ class MoreMenuView(_OwnerScopedSubMenu):
         if user.get("raw_class_template"):
             tpl = dict(user["raw_class_template"])
             tpl.pop("selected_electives", None)
+            tpl.pop("electives_summary", None)
+            tpl["day_tips"] = {}
             if user.get("bell_schedule"):
                 tpl["bell_schedule"] = user["bell_schedule"]
         else:
@@ -2781,7 +2894,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
                 "subjects": user.get("subjects") or {},
                 "elective_groups": {},
                 "grid": user.get("cycle_days") or {},
-                "day_tips": user.get("day_tips") or {},
+                "day_tips": {},
             }
         code = self.db.create_share_code(self.user_id, school_key, {"template": tpl})
         embed = discord.Embed(
@@ -2863,16 +2976,24 @@ class SetupDashboardView(discord.ui.View):
         db: TimetableDB,
         user_id: str,
         cooldowns: CooldownManager | None = None,
+        *,
+        lang_override: str | None = None,
     ) -> None:
         super().__init__(timeout=1800)
         self.db = db
         self.user_id = str(user_id)
         self.cooldowns = cooldowns or CooldownManager()
         user = db.get_user(self.user_id)
-        lang = normalize_lang((user or {}).get("language"))
+        lang = normalize_lang((user or {}).get("language") or lang_override)
         self.lang = lang
         has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
-        has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
+        has_timetable = bool(
+            user
+            and (
+                any((user.get("cycle_days") or {}).values())
+                or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
+            )
+        )
         has_electives = bool(has_timetable and ((user or {}).get("raw_class_template") or {}).get("elective_groups"))
 
         self.open_calendar_hub = discord.ui.Button(
@@ -2973,7 +3094,13 @@ class SetupDashboardView(discord.ui.View):
         user = self.db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
         has_school = bool(user and user.get("school_key") and self.db.get_school(user["school_key"]))
-        has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
+        has_timetable = bool(
+            user
+            and (
+                any((user.get("cycle_days") or {}).values())
+                or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
+            )
+        )
         content = _timetable_hub_content(lang, has_timetable=has_timetable, has_school=has_school)
         await interaction.response.edit_message(
             content=content,
@@ -3021,18 +3148,18 @@ class SetupDashboardView(discord.ui.View):
     async def _on_open_more_hub(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
-        has_timetable = bool(user and user.get("cycle_days"))
+        has_timetable = bool(user and any((user.get("cycle_days") or {}).values()))
         content = (
             tr(
                 lang,
-                "🔗 **同班分享與資料管理**：10 秒輸入／生成同班分享碼、匯出 JSON 備份，或隨時清除你的個人資料：",
-                "🔗 **Share & Data Management**: Redeem/create class share codes, export JSON backup, or delete your data:",
+                "🔗 **同班分享與資料管理**：10 秒輸入／生成同班分享碼、分享本機器人、匯出 JSON 備份，或隨時清除你的個人資料：",
+                "🔗 **Share & Data Management**: Redeem/create class share codes, share this bot, export JSON backup, or delete your data:",
             )
             if has_timetable
             else tr(
                 lang,
-                "🔗 **同班分享與資料管理**：輸入同班 10 秒分享碼，或清除你已綁定的資料：",
-                "🔗 **Share & Data Management**: Redeem a class share code or delete your data:",
+                "🔗 **同班分享與資料管理**：輸入同班 10 秒分享碼、分享本機器人給同學，或清除你已綁定的資料：",
+                "🔗 **Share & Data Management**: Redeem a class share code, share this bot with classmates, or delete your data:",
             )
         )
         await interaction.response.edit_message(
@@ -3052,3 +3179,6 @@ class SetupDashboardView(discord.ui.View):
             embed=None,
             view=LanguagePickerView(self.db, self.cooldowns, self.user_id),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="SetupDashboardView")

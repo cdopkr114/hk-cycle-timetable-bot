@@ -487,7 +487,7 @@ class TestUIAndBot(unittest.TestCase):
             with patch("ui_setup.discover_school_ics", return_value=fake_ics):
                 await modal_guild.on_submit(inter_guild)
 
-            self.assertEqual(inter_guild.response.defer_calls, [(True, True)])
+            self.assertEqual(inter_guild.response.defer_calls, [(False, False)])
             self.assertEqual(len(inter_guild.edit_calls), 1)
             self.assertIn("✅", inter_guild.edit_calls[0]["content"])
             self.assertIsInstance(inter_guild.edit_calls[0]["view"], SetupDashboardView)
@@ -504,7 +504,7 @@ class TestUIAndBot(unittest.TestCase):
             with patch("ui_setup.discover_school_ics", return_value=fake_ics):
                 await modal_dm.on_submit(inter_dm)
 
-            self.assertEqual(inter_dm.response.defer_calls, [(False, True)])
+            self.assertEqual(inter_dm.response.defer_calls, [(False, False)])
             self.assertEqual(len(inter_dm.followup.sent_calls), 1)
             fb_call = inter_dm.followup.sent_calls[0]
             self.assertFalse(fb_call["ephemeral"])
@@ -513,7 +513,7 @@ class TestUIAndBot(unittest.TestCase):
             self.assertIsNotNone(fb_call.get("embed"))
             self.assertIsNotNone(fb_call.get("view"))
 
-            # 3. CalendarMenuView._on_refresh also uses thinking defer(ephemeral=True, thinking=True)
+            # 3. CalendarMenuView._on_refresh also uses Type 6 in-place defer()
             cal_view = CalendarMenuView(self.db, self.cooldowns, "u_ics_guild")
             inter_refresh = _FakeInter("u_ics_guild", guild=object())
             sync_res = {
@@ -525,7 +525,7 @@ class TestUIAndBot(unittest.TestCase):
             with patch("ui_setup.sync_school_calendar", return_value=sync_res):
                 await cal_view._on_refresh(inter_refresh)
 
-            self.assertEqual(inter_refresh.response.defer_calls, [(True, True)])
+            self.assertEqual(inter_refresh.response.defer_calls, [(False, False)])
             self.assertEqual(len(inter_refresh.edit_calls), 1)
             self.assertIn("✅", inter_refresh.edit_calls[0]["content"])
 
@@ -623,7 +623,7 @@ class TestUIAndBot(unittest.TestCase):
             with patch("ui_setup.parse_timetable_pdf", return_value=fake_pdf_parsed):
                 await modal_ok.on_submit(inter_pdf)
 
-            self.assertEqual(inter_pdf.response.defer_calls, [(True, True)])
+            self.assertEqual(inter_pdf.response.defer_calls, [(False, False)])
             self.assertEqual(len(inter_pdf.edit_calls), 1)
             self.assertIn("PDF 課表解析成功", inter_pdf.edit_calls[0]["content"])
             self.assertIsInstance(inter_pdf.edit_calls[0]["view"], ElectivePickerView)
@@ -638,7 +638,7 @@ class TestUIAndBot(unittest.TestCase):
             inter_json = _FakeInter("u_json_modal", guild=None)
             await modal_json.on_submit(inter_json)
 
-            self.assertEqual(inter_json.response.defer_calls, [(False, True)])
+            self.assertEqual(inter_json.response.defer_calls, [(False, False)])
             self.assertEqual(len(inter_json.edit_calls), 1)
             self.assertIn("JSON 課表匯入成功", inter_json.edit_calls[0]["content"])
             self.assertIsInstance(inter_json.edit_calls[0]["view"], SetupDashboardView)
@@ -1796,6 +1796,770 @@ class TestUIAndBot(unittest.TestCase):
             self.assertIn("Cloudflare", res_en["last_error"])
             self.assertNotIn("網", res_sc["last_error"])
             self.assertNotIn("啟", res_sc["last_error"])
+
+        asyncio.run(_run())
+
+    def test_round5_network_ics_db_and_holidays_fixes(self) -> None:
+        import http.client
+        from datetime import date
+        from pathlib import Path
+        from hk_holidays import lookup_subject_meta
+        from i18n import to_zh_hans
+        from ics_utils import (
+            _classify_event_tags,
+            _extract_candidate_ics_urls,
+            _extract_cycle_days_from_events,
+            _parse_ics_date_value,
+            parse_ics_events,
+        )
+        from ssrf_guard import FetchBlockedError, safe_fetch_text, validate_public_https_url
+
+        # #10a: Percent-encode non-ASCII and spaces in URLs
+        norm_url = validate_public_https_url("https://example.edu.hk/行事曆 2026.ics", resolve_dns=False)
+        self.assertNotIn(" ", norm_url)
+        self.assertIn("%20", norm_url)
+        self.assertTrue(norm_url.isascii())
+
+        # #30: RemoteDisconnected wrapped as FetchBlockedError("network_error")
+        with patch("ssrf_guard._resolve_and_verify_public_ips", return_value=[(2, "93.184.216.34")]):
+            with patch("urllib.request.OpenerDirector.open", side_effect=http.client.RemoteDisconnected("closed")):
+                with self.assertRaises(FetchBlockedError) as ctx:
+                    safe_fetch_text("https://example.edu.hk/cal.ics")
+        self.assertEqual(ctx.exception.reason_code, "network_error")
+
+        # #13: Malformed calendar dates never crash; T240000 rolls over safely
+        self.assertIsNone(_parse_ics_date_value("DTSTART;VALUE=DATE", "20260230")[0])
+        self.assertEqual(_parse_ics_date_value("DTSTART", "20260901T240000")[0], date(2026, 9, 2))
+
+        # #14: TZID=Etc/UTC converts UTC->HKT; multi-day range summaries ignored
+        self.assertEqual(_parse_ics_date_value("DTSTART;TZID=Etc/UTC", "20260901T160000")[0], date(2026, 9, 2))
+        cycle_map = _extract_cycle_days_from_events(
+            [
+                {"start": "2026-09-02", "end": "2026-09-02", "summary": "Day 1 - Day 6"},
+                {"start": "2026-09-03", "end": "2026-09-05", "summary": "Day 2"},
+                {"start": "2026-09-07", "end": "2026-09-07", "summary": "Day 3"},
+            ]
+        )
+        self.assertEqual(cycle_map, {"2026-09-07": 3})
+
+        # #33: Exclude mailto: emails while keeping explicit googleCalendarId
+        html_doc = (
+            '<a href="mailto:school@gmail.com">Contact</a>'
+            '<script>var googleCalendarId = "calfeed123@gmail.com";</script>'
+        )
+        cands = _extract_candidate_ics_urls("https://example.edu.hk/cal", html_doc)
+        self.assertFalse(any("school%40gmail.com" in u for u in cands))
+        self.assertTrue(any("calfeed123%40gmail.com" in u for u in cands))
+
+        # #37: Nested VALARM SUMMARY does not overwrite VEVENT SUMMARY
+        ics_valarm = (
+            "BEGIN:VCALENDAR\r\n"
+            "BEGIN:VEVENT\r\n"
+            "DTSTART;VALUE=DATE:20260908\r\n"
+            "DTEND;VALUE=DATE:20260909\r\n"
+            "SUMMARY:Day 4\r\n"
+            "BEGIN:VALARM\r\n"
+            "ACTION:DISPLAY\r\n"
+            "SUMMARY:Alarm Reminder\r\n"
+            "END:VALARM\r\n"
+            "END:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        parsed_ev = parse_ics_events(ics_valarm)
+        self.assertEqual(len(parsed_ev), 1)
+        self.assertEqual(parsed_ev[0]["summary"], "Day 4")
+
+        # #39: Tight holiday & exam keyword classification
+        tags_party = _classify_event_tags("Christmas Party (Compressed Timetable)")
+        self.assertIn("compressed", tags_party)
+        self.assertNotIn("holiday", tags_party)
+        self.assertNotIn("exam", _classify_event_tags("Timetable Example Notice"))
+        self.assertIn("holiday", _classify_event_tags("Christmas Holiday"))
+        self.assertIn("exam", _classify_event_tags("First Term Exam"))
+
+        # #12c: Improved Simplified Chinese phrase dictionary
+        self.assertEqual(
+            to_zh_hans("瀏覽器儲存格陣列連接埠逾時重新導向位址回傳"),
+            "浏览器单元格数组端口超时重定向地址返回",
+        )
+
+        # #36: HK subject metadata order (CES before ECON) + literature/LWL
+        self.assertIn("Citizenship", lookup_subject_meta("公民、經濟與社會", lang="en")["name"])
+        self.assertEqual(lookup_subject_meta("中國文學", lang="en")["name"], "Chinese Lit.")
+        self.assertEqual(lookup_subject_meta("英國文學", lang="en")["name"], "Eng. Lit.")
+        self.assertEqual(lookup_subject_meta("全方位學習", lang="en")["name"], "Life-wide Learning")
+
+        # #1, #19, #26, #27b, #35: DB isolation, unbind, source URL, microsecond backups, community snapshot protection
+        self.db.upsert_school(
+            school_key="user-private-ics",
+            name="Private Submitted School",
+            short_name="PSS",
+            calendar_mode="ics",
+            cycle_ics_url="https://example.edu.hk/p.ics",
+            offline_config={"user_submitted_ics": True},
+        )
+        self.db.upsert_school(
+            school_key="demo-example-school",
+            name="Example Secondary School",
+            short_name="ESS",
+            calendar_mode="offline",
+        )
+        self.assertEqual(self.db.search_directory_schools("Private Submitted"), [])
+        self.assertEqual(self.db.search_directory_schools("Example Secondary"), [])
+        self.assertEqual(self.db.count_ics_schools(), 0)
+
+        self.db.upsert_user("u_unbind", school_key="user-private-ics", class_name="4A")
+        self.assertEqual(self.db.get_user("u_unbind")["school_key"], "user-private-ics")
+        self.db.upsert_user("u_unbind", school_key="")
+        self.assertIsNone(self.db.get_user("u_unbind")["school_key"])
+
+        self.assertEqual(
+            self.db.normalize_source_url("www.example.edu.hk/cal/")[0],
+            "https://www.example.edu.hk/cal",
+        )
+
+        bk_dir = Path(self.tmpdir.name) / "bk_collision"
+        b1 = self.db.backup_to(bk_dir)
+        b2 = self.db.backup_to(bk_dir)
+        self.assertNotEqual(b1, b2)
+        self.assertTrue(b1.exists() and b2.exists())
+
+        snap = self.db.create_calendar_snapshot(
+            school_name="Shared Community College",
+            academic_year="2026-27",
+            calendar_payload={"cycle_days": {"2026-09-02": 1}, "event_ranges": []},
+            creator_user_id="u_creator",
+        )
+        self.db.adopt_calendar_snapshot("u_creator", snap["snapshot_id"])
+        self.db.adopt_calendar_snapshot("u_peer", snap["snapshot_id"])
+        self.db.delete_user_data("u_creator")
+        kept = self.db.get_calendar_snapshot(snap["snapshot_id"])
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept["creator_user_id"], "")
+
+        # #5a: PRIVACY.md matches 180-day share code TTL
+        privacy_txt = (Path(__file__).resolve().parent.parent / "PRIVACY.md").read_text(encoding="utf-8")
+        self.assertIn("180", privacy_txt)
+
+    def test_round5_schedule_engine_and_calendar_parser_fixes(self) -> None:
+        import json
+        from datetime import date
+        from calendar_parser import validate_calendar_json_with_weekday_crosscheck
+        from hk_holidays import get_default_bell_schedule
+        from schedule_engine import (
+            build_user_schedule_payload,
+            compute_live_lesson_status,
+            compute_odd_even_day,
+            find_next_school_day,
+            get_day_info,
+            parse_date_ranges_text,
+            sync_school_calendar,
+        )
+        from ssrf_guard import FetchBlockedError
+
+        hkt = timezone(timedelta(hours=8))
+
+        # #7: Calibrated .ics and snapshot schools honor HK public holidays
+        self.db.upsert_school(
+            school_key="cal-hk-hol",
+            name="Example Cal School",
+            short_name="ECS",
+            calendar_mode="ics",
+            cycle_ics_url="https://example.edu.hk/cal.ics",
+            cycle_length=6,
+        )
+        self.db.upsert_user(
+            "u_cal_hol",
+            school_key="cal-hk-hol",
+            class_name="4A",
+            cycle_days={"1": [{"period": 1, "subject": "ENG"}]},
+        )
+        self.db.update_user_calibration("u_cal_hol", {"anchor_date": "2026-12-24", "anchor_day": 1, "cycle_length": 6})
+        p_xmas, _ = build_user_schedule_payload(
+            self.db,
+            "u_cal_hol",
+            mode="next_school",
+            custom="2026-12-25",
+            now_dt=datetime(2026, 12, 24, 9, 0, tzinfo=hkt),
+        )
+        self.assertIsNone(p_xmas["info"]["cycle_day"])
+        self.assertTrue(p_xmas["info"]["is_holiday"])
+
+        # #8: Uncalibrated .ics clears cycle_day on holiday/exam; sync saves cycle_days if events_url fails
+        self.db.upsert_school(
+            school_key="ics-partial",
+            name="Partial ICS School",
+            short_name="PIS",
+            calendar_mode="ics",
+            cycle_ics_url="https://example.edu.hk/cycle.ics",
+            events_ics_url="https://example.edu.hk/events.ics",
+            cycle_length=6,
+        )
+        ics_ok = (
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n"
+            "DTSTART;VALUE=DATE:20261207\r\nDTEND;VALUE=DATE:20261208\r\nSUMMARY:Day 2\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+
+        def _fake_fetch(url: str, **kwargs):
+            if "events" in url:
+                raise FetchBlockedError("network_error", "timeout")
+            return types.SimpleNamespace(body=ics_ok)
+
+        with patch("schedule_engine.safe_fetch_text", side_effect=_fake_fetch):
+            sync_res = sync_school_calendar(self.db, "ics-partial", force=True)
+        self.assertTrue(sync_res["live_ok"])
+        self.assertEqual(sync_res["cycle_days_count"], 1)
+        sch_after = self.db.get_school("ics-partial")
+        self.assertEqual(sch_after["cache_cycle_days"].get("2026-12-07"), 2)
+
+        # #8 holiday/exam overrides cycle_day in uncalibrated .ics
+        cfg_hol_override = {
+            "school": {"calendar_mode": "ics", "cycle_length": 6, "offline_config": {}},
+            "cycle_days": {"2": [{"period": 1, "subject": "ENG"}]},
+            "bell_schedule": get_default_bell_schedule("hk_7p"),
+        }
+        cal_hol_override = {
+            "cycle_days": {"2026-12-07": 2},
+            "event_ranges": [{"start": "2026-12-07", "end": "2026-12-07", "summary": "First Term Exam", "tags": ["exam"]}],
+        }
+        info_ex = get_day_info(cfg_hol_override, date(2026, 12, 7), cal_hol_override)
+        self.assertIsNone(info_ex["cycle_day"])
+        self.assertTrue(info_ex["is_exam"])
+
+        # #16: Expanded queries (week:YYYY-MM-DD, Week B (Wed), 單週 週一, Cycle Day 3, 第3日, Day III, Day B)
+        self.db.upsert_school(
+            school_key="oe-query-sch",
+            name="Example OE School",
+            short_name="EOS",
+            calendar_mode="odd_even",
+            cycle_length=10,
+            offline_config={"anchor_date": "2026-12-06", "anchor_week": "A", "use_hk_holidays": True},
+        )
+        self.db.upsert_user(
+            "u_oe_q",
+            school_key="oe-query-sch",
+            class_name="4A",
+            cycle_days={str(i): [{"period": 1, "subject": f"S{i}"}] for i in range(1, 11)},
+        )
+        now_mon = datetime(2026, 12, 7, 9, 0, tzinfo=hkt)
+        p_wk, _ = build_user_schedule_payload(self.db, "u_oe_q", mode="next_school", custom="week:2026-12-14", now_dt=now_mon)
+        self.assertEqual(p_wk["kind"], "week")
+        self.assertEqual(p_wk["start_date"], "2026-12-14")
+        self.assertEqual(p_wk["today_iso"], "2026-12-07")
+
+        for q_txt, exp_day in (
+            ("Week B (Wed)", 8),
+            ("單週 週一", 1),
+            ("Cycle Day 3", 3),
+            ("第3日", 3),
+            ("Day III", 3),
+            ("Day B", 2),
+        ):
+            pq, _ = build_user_schedule_payload(self.db, "u_oe_q", mode="next_school", custom=q_txt, now_dt=now_mon)
+            self.assertEqual(pq["kind"], "cycle", f"Query failed: {q_txt} -> {pq}")
+            self.assertEqual(pq["cycle_day"], exp_day, f"Query wrong day: {q_txt}")
+
+        # #29: Weekend anchor_date (Sunday 2026-12-06) aligns FORWARD to Monday 2026-12-07 = Week A (slot 1)
+        slot_mon, _, _ = compute_odd_even_day(
+            date(2026, 12, 7),
+            {"anchor_date": "2026-12-06", "anchor_week": "A"},
+        )
+        self.assertEqual(slot_mon, 1)
+
+        # #20: Non-zero-padded dates in offline_config never crash
+        slot_np, _, _ = compute_odd_even_day(date(2026, 9, 2), {"anchor_date": "2026-9-1", "anchor_week": "A"})
+        self.assertEqual(slot_np, 3)
+
+        # #31: Full-width Chinese punctuation splits date ranges cleanly
+        ranges_zh = parse_date_ranges_text("2026-12-21 聖誕，2026-12-22 假期；2026-12-23 活動", strict=True)
+        self.assertEqual(len(ranges_zh), 3)
+
+        # #32b & #10b: calendar_parser accepts "Day 1"/"D2" and redirects pasted Timetable JSON
+        cal_json_str = json.dumps(
+            {
+                "school_name": "Example Secondary",
+                "academic_year": "2026-27",
+                "calendar_mode": "offline",
+                "cycle_length": 6,
+                "anchor_date": "2026-09-02",
+                "anchor_day": "D2",
+                "cycle_days": {"2026-09-02": "Day 2"},
+                "weekday_checks": [{"date": "2026-09-02", "weekday": "Wed"}],
+            }
+        )
+        cal_ok = validate_calendar_json_with_weekday_crosscheck(cal_json_str)
+        self.assertTrue(cal_ok["ok"], cal_ok.get("error"))
+        self.assertEqual(cal_ok["draft"]["calendar_payload"]["cycle_days"]["2026-09-02"], 2)
+
+        wrong_tt = validate_calendar_json_with_weekday_crosscheck('{"class_name":"4A","grid":{"1":[{"period":1,"subject":"ENG"}]}}')
+        self.assertFalse(wrong_tt["ok"])
+        self.assertIn("貼課表 JSON", wrong_tt["error"])
+
+        # #42b & #43c: zh-Hans deduplication in live status & string dismissal_hm safety
+        live_sc = compute_live_lesson_status(
+            [{"period": 1, "time": "08:30-09:15", "subject": "視覺藝術", "room": "ART"}],
+            "2026-12-07",
+            datetime(2026, 12, 7, 8, 45, tzinfo=hkt),
+            lang="zh-Hans",
+        )
+        self.assertIsNotNone(live_sc)
+        self.assertIn("视觉艺术", live_sc["banner"])
+        self.assertNotIn("視覺藝術", live_sc["banner"])
+        self.assertEqual(live_sc["banner"].count("视觉艺术"), 1)
+
+        cfg_str_hm = {
+            "school": {"calendar_mode": "weekly", "cycle_length": 5, "offline_config": {"use_hk_holidays": True}},
+            "cycle_days": {"1": [{"period": 1, "subject": "ENG"}]},
+            "bell_schedule": {"regular": {"dismissal_hm": ["15", "35"], "periods": {"1": "08:30-09:15"}}},
+        }
+        nxt_res = find_next_school_day(cfg_str_hm, datetime(2026, 12, 7, 16, 0, tzinfo=hkt), {"cycle_days": {}, "event_ranges": []})
+        self.assertEqual(nxt_res["info"]["date"], "2026-12-08")
+
+    def test_round5_timetable_parser_fixes(self) -> None:
+        from timetable_parser import (
+            _normalize_group_key,
+            _parse_elective_legend_table,
+            _parse_lesson_cell,
+            format_bell_periods_text,
+            parse_ai_json_timetable,
+            parse_bell_periods_text,
+            parse_period_and_time,
+            parse_timetable_tables,
+        )
+
+        # #41: Simplified elective group keys; E1 English / E101 not swallowed as empty elective slots
+        self.assertEqual(_normalize_group_key("选修组1"), "elective1")
+        e1_eng = _parse_lesson_cell("E1 English\nT02\nR301", elective_group_keys={"elective1"})
+        self.assertIsNotNone(e1_eng)
+        self.assertEqual(e1_eng["teacher"], "T02")
+        self.assertEqual(e1_eng["room"], "R301")
+        self.assertNotEqual(e1_eng["subject"], "Elective 1")
+        e101 = _parse_lesson_cell("E101\nT02\nR301", elective_group_keys=set())
+        self.assertEqual(e101["subject"], "E101")
+
+        # #15 & #43a: Period cap 16, trailing break note never misread as Period 10, gapped bells round-trip
+        self.assertEqual(parse_period_and_time("P14 16:00-16:40"), (14, "16:00-16:40"))
+        bells_note = parse_bell_periods_text("08:30-09:15 (10 min break)\n09:25-10:10")
+        self.assertEqual(bells_note, {"1": "08:30-09:15", "2": "09:25-10:10"})
+        gapped_txt = format_bell_periods_text({"1": "08:30-09:15", "3": "10:00-10:45"})
+        self.assertEqual(gapped_txt, "P1 08:30-09:15\nP3 10:00-10:45")
+        self.assertEqual(parse_bell_periods_text(gapped_txt), {"1": "08:30-09:15", "3": "10:00-10:45"})
+
+        # #2: Multi-word English subjects + Chinese teachers & special rooms
+        va_cell = _parse_lesson_cell("Visual Arts\nMs Wong\nArt Room", elective_group_keys=set())
+        self.assertEqual((va_cell["subject"], va_cell["teacher"], va_cell["room"]), ("VA", "Ms Wong", "Art Room"))
+        chis_cell = _parse_lesson_cell("Chinese History Mr Chan R301", elective_group_keys=set())
+        self.assertEqual((chis_cell["subject"], chis_cell["teacher"], chis_cell["room"]), ("CHIS", "Mr Chan", "R301"))
+        zh_cell = _parse_lesson_cell("中文 陳老師 操場", elective_group_keys=set())
+        self.assertEqual((zh_cell["subject"], zh_cell["teacher"], zh_cell["room"]), ("中文", "陳老師", "操場"))
+
+        # #25: Compact elective legend with spaces around slash parses room cleanly
+        legend = _parse_elective_legend_table([["Elective 1: CHEM (T05 / C.LAB), PHY (T08 / P.LAB)"]])
+        self.assertEqual(
+            legend["Elective 1"],
+            [
+                {"subject": "CHEM", "teacher": "T05", "room": "C.LAB"},
+                {"subject": "PHY", "teacher": "T08", "room": "P.LAB"},
+            ],
+        )
+
+        # #6 & #32a: Blank-period RECESS row never deletes Period 2; duplicate periods deduplicated
+        tbl_recess = [
+            ["Period", "Day 1", "Day 2", "Day 3"],
+            ["1\n08:30-09:15", "ENG\nT01\nR301", "MATH\nT02\nR301", "CHIN\nT03\nR301"],
+            ["2\n09:15-10:00", "SCI\nT04\nR301", "PE\nT05\nGYM", "VA\nT06\nART"],
+            ["", "RECESS", "RECESS", "RECESS"],
+            ["2\n09:15-10:00", "DUP\nT99\nR999", "DUP\nT99\nR999", "DUP\nT99\nR999"],
+            ["3\n10:15-11:00", "ICT\nT07\nCOMP1", "HIST\nT08\nR301", "GEOG\nT09\nR301"],
+        ]
+        res_tbl = parse_timetable_tables([tbl_recess])
+        self.assertTrue(res_tbl["ok"], res_tbl.get("error"))
+        day1_periods = [x["period"] for x in res_tbl["template"]["grid"]["1"]]
+        self.assertEqual(day1_periods, [1, 2, 3])
+        self.assertEqual(res_tbl["template"]["grid"]["1"][1]["subject"], "SCI")
+
+        # #32a & #10b in parse_ai_json_timetable
+        dup_json = parse_ai_json_timetable(
+            '{"cycle_days":{"1":[{"period":1,"subject":"ENG"},{"period":1,"subject":"MATH"}]}}'
+        )
+        self.assertTrue(dup_json["ok"])
+        self.assertEqual(len(dup_json["template"]["grid"]["1"]), 1)
+
+        cal_paste = parse_ai_json_timetable(
+            '{"school_name":"Example School","academic_year":"2026-27","holidays":[{"start":"2026-12-25","end":"2026-12-25","label":"Christmas"}]}'
+        )
+        self.assertFalse(cal_paste["ok"])
+        self.assertIn("貼校曆 JSON", cal_paste["error"])
+
+    def test_round5_ui_embeds_setup_and_bot_fixes(self) -> None:
+        import json
+        from datetime import date
+        from bot import _extract_card_cursor, _resolve_interaction_lang
+        from hk_holidays import get_default_bell_schedule
+        from schedule_engine import build_user_schedule_payload
+        from ui_embeds import _enforce_embed_budget, _format_lesson_row
+        from ui_setup import (
+            CalibrationModal,
+            DmPushSettingsView,
+            ElectivePickerView,
+            MoreMenuView,
+            OfflineCalendarModal,
+            SetupDashboardView,
+            UploadCalendarJsonModal,
+            WebsiteIcsModal,
+            apply_template_to_user,
+        )
+        from ui_setup_common import handle_ui_error
+        from ui_setup_editors import AddLessonModal, EditLessonDetailModal, EditTimetableView
+        from ui_setup_library import SnapshotPreviewConfirmView
+
+        hkt = timezone(timedelta(hours=8))
+
+        class _MockResp:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+                self.edits: list[dict] = []
+                self.deferred = False
+
+            def is_done(self) -> bool:
+                return self.deferred or bool(self.sent) or bool(self.edits)
+
+            async def defer(self, **kwargs) -> None:
+                self.deferred = True
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.sent.append({"content": content, **kwargs})
+
+            async def edit_message(self, **kwargs) -> None:
+                self.edits.append(kwargs)
+
+        class _MockInter:
+            def __init__(self, uid: str, *, guild: object | None = object(), message: object = None, locale: str = "zh-TW") -> None:
+                self.user = types.SimpleNamespace(id=uid)
+                self.guild = guild
+                self.message = message
+                self.locale = locale
+                self.type = discord.InteractionType.component
+                self.data: dict = {}
+                self.response = _MockResp()
+                self.followup_sent: list[dict] = []
+                self.followup = types.SimpleNamespace(send=self._followup_send)
+                self.orig_edits: list[dict] = []
+
+            async def _followup_send(self, content: str = "", **kwargs) -> None:
+                self.followup_sent.append({"content": content, **kwargs})
+
+            async def edit_original_response(self, **kwargs) -> None:
+                self.orig_edits.append(kwargs)
+
+        async def _run() -> None:
+            # #34: Embed 6000-char safety budget
+            big_emb = discord.Embed(title="T" * 200, description="D" * 3400)
+            for i in range(6):
+                big_emb.add_field(name=f"F{i}", value="V" * 900, inline=False)
+            self.assertGreater(len(big_emb), 6000)
+            _enforce_embed_budget(big_emb, max_total=5900)
+            self.assertLessEqual(len(big_emb), 5900)
+
+            # #42b: _format_lesson_row zh-Hans deduplication
+            row_sc = _format_lesson_row({"period": 1, "subject": "視覺藝術", "room": "ART"}, {"student": {"homeroom": "R301"}}, lang="zh-Hans")
+            self.assertIn("视觉艺术", row_sc)
+            self.assertNotIn("視覺藝術", row_sc)
+            self.assertEqual(row_sc.count("视觉艺术"), 1)
+
+            # #9: Uncalibrated directory offline school shows calibration hint
+            self.db.upsert_school(
+                school_key="dir-uncal-off",
+                name="Uncalibrated College",
+                short_name="UC",
+                calendar_mode="offline",
+                cycle_length=6,
+                offline_config={"directory_source": "hk_official"},
+            )
+            self.db.upsert_user("u_uncal", school_key="dir-uncal-off", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+            p_unc, cfg_unc = build_user_schedule_payload(self.db, "u_uncal", mode="next_school", now_dt=datetime(2026, 12, 7, 8, 0, tzinfo=hkt))
+            emb_unc = build_timetable_embed(p_unc, cfg_unc)
+            self.assertIn("🌀", emb_unc.description or "")
+
+            # #28 & #11c: Week card cursor + ±7d stepping + en compact chain + accurate Today badge
+            self.db.upsert_school(
+                school_key="wk-step-sch",
+                name="Week Step School",
+                short_name="WSS",
+                calendar_mode="weekly",
+                cycle_length=5,
+                offline_config={"use_hk_holidays": True},
+            )
+            self.db.upsert_user(
+                "u_wkstep",
+                school_key="wk-step-sch",
+                class_name="P4A",
+                cycle_days={str(i): [{"period": 1, "subject": "MATH"}] for i in range(1, 6)},
+                language="en",
+            )
+            p_w1, cfg_w1 = build_user_schedule_payload(self.db, "u_wkstep", mode="week", now_dt=datetime(2026, 12, 7, 8, 0, tzinfo=hkt))
+            emb_w1 = build_timetable_embed(p_w1, cfg_w1)
+            self.assertIn("📆 2026-12-07", emb_w1.footer.text or "")
+            self.assertIn("`MATH`", emb_w1.fields[0].value)
+            self.assertNotIn("數學", emb_w1.fields[0].value)
+            self.assertEqual(_extract_card_cursor(types.SimpleNamespace(embeds=[emb_w1])), ("week", date(2026, 12, 7)))
+
+            view_tt = PersistentTimetableView(db=self.db, cooldowns=self.cooldowns, owner_id="u_wkstep", active_mode="week", lang="en")
+            msg_w1 = types.SimpleNamespace(
+                embeds=[emb_w1],
+                flags=types.SimpleNamespace(ephemeral=True),
+                interaction_metadata=types.SimpleNamespace(user=types.SimpleNamespace(id="u_wkstep")),
+            )
+            inter_wstep = _MockInter("u_wkstep", message=msg_w1)
+            with patch("bot.get_local_now", return_value=datetime(2026, 12, 7, 8, 0, tzinfo=hkt)):
+                await view_tt._step_day(inter_wstep, 1)
+            next_wk_emb = inter_wstep.orig_edits[0]["embed"]
+            self.assertIn("📆 2026-12-14", next_wk_emb.footer.text or "")
+            self.assertNotIn("Today", next_wk_emb.fields[0].name)
+
+            # #24: publish_card_btn strips footer prompt & enforces 15s cooldown
+            inter_pub1 = _MockInter("u_wkstep", message=msg_w1)
+            await view_tt.publish_card_btn.callback(inter_pub1)
+            self.assertEqual(len(inter_pub1.response.sent), 1)
+            pub_footer = inter_pub1.response.sent[0]["embed"].footer.text or ""
+            self.assertNotIn("Use menu below", pub_footer)
+            inter_pub2 = _MockInter("u_wkstep", message=msg_w1)
+            await view_tt.publish_card_btn.callback(inter_pub2)
+            self.assertTrue(inter_pub2.response.sent[0]["ephemeral"])
+
+            # #27a, #43b, #32a: Delete last lesson removes empty key; AddLesson accepts 节; EditTimetable deduplicates periods
+            self.db.upsert_user(
+                "u_ed5",
+                school_key="wk-step-sch",
+                class_name="4A",
+                cycle_days={
+                    "1": [{"period": 1, "subject": "ENG"}, {"period": 1, "subject": "ENG"}],
+                    "2": [{"period": 1, "subject": "MATH"}],
+                },
+            )
+            ed_view = EditTimetableView(self.db, self.cooldowns, "u_ed5", day_num=1)
+            period_sel = [c for c in ed_view.children if isinstance(c, discord.ui.Select)][1]
+            self.assertEqual([o.value for o in period_sel.options], ["p:1", "add"])
+
+            del_modal = EditLessonDetailModal(self.db, self.cooldowns, "u_ed5", day_num=2, period_num=1)
+            del_modal.subject_input._value = ""
+            await del_modal.on_submit(_MockInter("u_ed5"))
+            self.assertNotIn("2", self.db.get_user("u_ed5")["cycle_days"])
+
+            add_modal = AddLessonModal(self.db, self.cooldowns, "u_ed5", day_num=1)
+            add_modal.period_input._value = "第3节"
+            add_modal.subject_input._value = "PE"
+            await add_modal.on_submit(_MockInter("u_ed5"))
+            self.assertTrue(any(it["period"] == 3 for it in self.db.get_user("u_ed5")["cycle_days"]["1"]))
+
+            # #3: apply_template_to_user preserves prior selected_electives & custom day_tips
+            tpl_e = {
+                "class_name": "4A",
+                "homeroom": "R301",
+                "cycle_length": 6,
+                "elective_groups": {
+                    "Elective 1": [{"subject": "CHEM"}, {"subject": "PHY"}],
+                },
+                "grid": {"1": [{"period": 1, "subject": "Elective 1"}]},
+            }
+            apply_template_to_user(self.db, "u_pres", tpl_e, school_key="wk-step-sch")
+            self.db.upsert_user(
+                "u_pres",
+                electives_summary="PHY",
+                raw_class_template={**tpl_e, "selected_electives": {"Elective 1": "PHY"}},
+                day_tips={"1": "Bring lab coat"},
+            )
+            rec_after, _ = apply_template_to_user(self.db, "u_pres", tpl_e)
+            self.assertEqual(rec_after["electives_summary"], "PHY")
+            self.assertEqual(rec_after["day_tips"].get("1"), "Bring lab coat")
+
+            # #18: MoreMenuView._on_create_share strips personal day_tips & selected_electives
+            more_v = MoreMenuView(self.db, self.cooldowns, "u_pres")
+            inter_sh = _MockInter("u_pres")
+            await more_v._on_create_share(inter_sh)
+            code_created = inter_sh.response.sent[0]["content"]
+            redeemed = self.db.redeem_share_code(code_created)
+            self.assertEqual(redeemed["payload"]["template"].get("day_tips"), {})
+            self.assertNotIn("selected_electives", redeemed["payload"]["template"])
+            self.assertNotIn("electives_summary", redeemed["payload"]["template"])
+
+            # #11a,b: ElectivePickerView populates > 4 groups and clamps long names
+            tpl_5g = {
+                "class_name": "4A",
+                "elective_groups": {f"Elective {i}": [{"subject": f"SUBJ{i}_" + "X" * 110}] for i in range(1, 6)},
+                "grid": {"1": [{"period": i, "subject": f"Elective {i}"} for i in range(1, 6)]},
+            }
+            ep_v = ElectivePickerView(self.db, "u_pres", tpl_5g, self.cooldowns)
+            self.assertEqual(len(ep_v.selected), 5)
+            selects = [c for c in ep_v.children if isinstance(c, discord.ui.Select)]
+            self.assertEqual(len(selects), 4)
+            self.assertLessEqual(len(selects[0].options[0].label), 100)
+
+            # #40: OfflineCalendarModal never overwrites a school shared with another user
+            off_m1 = OfflineCalendarModal(self.db, self.cooldowns, "u_owner_sh")
+            off_m1.school_name._value = "Shared Academy"
+            off_m1.cycle_len._value = "6"
+            off_m1.anchor_info._value = "2026-12-07 Day 1"
+            off_m1.hk_holidays._value = "是"
+            off_m1.custom_holidays._value = ""
+            await off_m1.on_submit(_MockInter("u_owner_sh"))
+            k_orig = self.db.get_user("u_owner_sh")["school_key"]
+            self.db.upsert_user("u_classmate_sh", school_key=k_orig, class_name="4A")
+            off_m2 = OfflineCalendarModal(self.db, self.cooldowns, "u_owner_sh")
+            off_m2.school_name._value = "Shared Academy"
+            off_m2.cycle_len._value = "7"
+            off_m2.anchor_info._value = "2026-12-07 Day 1"
+            off_m2.hk_holidays._value = "是"
+            off_m2.custom_holidays._value = ""
+            await off_m2.on_submit(_MockInter("u_owner_sh"))
+            k_new = self.db.get_user("u_owner_sh")["school_key"]
+            self.assertNotEqual(k_new, k_orig)
+            self.assertEqual(self.db.get_school(k_orig)["cycle_length"], 6)
+
+            # #10b: UploadCalendarJsonModal parses .json file via Type 6 defer()
+            cal_file_bytes = json.dumps(
+                {
+                    "school_name": "Upload File College",
+                    "academic_year": "2026-27",
+                    "calendar_mode": "offline",
+                    "cycle_length": 6,
+                    "cycle_days": {"2026-09-02": 1},
+                    "weekday_checks": [{"date": "2026-09-02", "weekday": "Wed"}],
+                }
+            ).encode("utf-8")
+
+            class _FakeCalAtt:
+                filename = "calendar.json"
+                content_type = "application/json"
+                size = len(cal_file_bytes)
+
+                async def read(self) -> bytes:
+                    return cal_file_bytes
+
+            up_cal = UploadCalendarJsonModal(self.db, self.cooldowns, "u_pres")
+            up_cal.file_upload._values = [_FakeCalAtt()]
+            inter_upcal = _MockInter("u_pres")
+            await up_cal.on_submit(inter_upcal)
+            self.assertTrue(inter_upcal.response.deferred)
+            self.assertIsInstance(inter_upcal.orig_edits[0]["view"], SnapshotPreviewConfirmView)
+
+            # #32b: CalibrationModal accepts "Day 3"
+            cal_m = CalibrationModal(self.db, "u_owner_sh", from_setup=True)
+            cal_m.actual_day._value = "Day 3"
+            cal_m.anchor_date._value = "2026-12-08"
+            cal_m.suspended_dates._value = ""
+            await cal_m.on_submit(_MockInter("u_owner_sh"))
+            self.assertEqual(self.db.get_user("u_owner_sh")["calibration"]["anchor_day"], 3)
+
+            # #4a,b: DmPushSettingsView warns when no school & clears dm_last_push_date when moving later
+            self.db.upsert_user("u_dm5", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+            dm_v = DmPushSettingsView(self.db, self.cooldowns, "u_dm5")
+            inter_dmt = _MockInter("u_dm5")
+            with patch("ui_setup.get_local_now", return_value=datetime(2026, 12, 7, 21, 5, tzinfo=hkt)):
+                await dm_v._on_toggle(inter_dmt)
+            self.assertIn("尚未綁定學校校曆", inter_dmt.response.edits[0]["content"])
+            inter_dms = _MockInter("u_dm5")
+            inter_dms.data = {"values": ["22:00"]}
+            with patch("ui_setup.get_local_now", return_value=datetime(2026, 12, 7, 21, 5, tzinfo=hkt)):
+                await dm_v._on_select_time(inter_dms)
+            self.assertEqual(self.db.get_user("u_dm5")["dm_last_pushed_date"], "")
+
+            # #4c & #17: dispatch_due_dm_pushes sends tomorrow even with late evening bell & isolates exceptions
+            self.db.upsert_user(
+                "9001",
+                school_key="wk-step-sch",
+                class_name="4A",
+                bell_schedule={"regular": {"dismissal_hm": [22, 30], "periods": {"1": "08:30-22:30"}}},
+                cycle_days={str(i): [{"period": 1, "subject": "ENG"}] for i in range(1, 6)},
+            )
+            self.db.upsert_user(
+                "9002",
+                school_key="wk-step-sch",
+                class_name="4A",
+                cycle_days={str(i): [{"period": 1, "subject": "MATH"}] for i in range(1, 6)},
+            )
+            self.db.update_user_dm_push("9001", enabled=True, push_time="21:00")
+            self.db.update_user_dm_push("9002", enabled=True, push_time="21:00")
+            dm_sent_ids: list[int] = []
+
+            class _FakeDMTarget:
+                def __init__(self, uid_i: int) -> None:
+                    self.uid_i = uid_i
+
+                async def send(self, content: str = "", *, embed: discord.Embed) -> None:
+                    dm_sent_ids.append(self.uid_i)
+
+            client = TimetableBotClient(db=self.db, cooldowns=self.cooldowns)
+            real_build = build_user_schedule_payload
+
+            def _boom_first(db_arg, uid_arg, **kwargs):
+                if str(uid_arg) == "9002":
+                    raise RuntimeError("corrupt_user_state")
+                return real_build(db_arg, uid_arg, **kwargs)
+
+            with patch("bot.build_user_schedule_payload", side_effect=_boom_first):
+                with patch.object(client, "get_user", side_effect=lambda x: _FakeDMTarget(x)):
+                    st = await client.dispatch_due_dm_pushes(now_dt=datetime(2026, 12, 7, 21, 5, tzinfo=hkt))
+            self.assertEqual(st["sent"], 1)
+            self.assertEqual(st["errors"], 1)
+            self.assertEqual(dm_sent_ids, [9001])
+
+            # #21: Expired /setup button auto-revives via on_interaction
+            inter_exp_owner = _MockInter(
+                "u_pres",
+                guild=object(),
+                message=types.SimpleNamespace(id=12345, flags=types.SimpleNamespace(ephemeral=True), interaction_metadata=None),
+            )
+            inter_exp_owner.data = {"custom_id": "expired_setup_btn_xyz", "component_type": 2}
+            await client.on_interaction(inter_exp_owner)
+            self.assertEqual(len(inter_exp_owner.response.edits), 1)
+            self.assertIsInstance(inter_exp_owner.response.edits[0]["view"], SetupDashboardView)
+
+            inter_exp_other = _MockInter(
+                "u_stranger",
+                guild=object(),
+                message=types.SimpleNamespace(
+                    id=12346,
+                    flags=types.SimpleNamespace(ephemeral=False),
+                    interaction_metadata=types.SimpleNamespace(user=types.SimpleNamespace(id="u_pres")),
+                ),
+            )
+            inter_exp_other.data = {"custom_id": "expired_public_btn", "component_type": 2}
+            await client.on_interaction(inter_exp_other)
+            self.assertEqual(len(inter_exp_other.response.sent), 1)
+            self.assertTrue(inter_exp_other.response.sent[0]["ephemeral"])
+
+            # #23: handle_ui_error sanitizes raw Python exception text
+            inter_err = _MockInter("u_pres", locale="en-US")
+            err_code = await handle_ui_error(self.db, inter_err, RuntimeError("secret_sql_column_leak"), source="Test")
+            self.assertTrue(err_code.startswith("ERR-"))
+            self.assertNotIn("secret_sql_column_leak", inter_err.response.sent[0]["content"])
+            self.assertIn(err_code, inter_err.response.sent[0]["content"])
+
+            # #42a: _resolve_interaction_lang follows Discord locale for new users
+            self.assertEqual(_resolve_interaction_lang(self.db, _MockInter("brand_new_en", locale="en-US")), "en")
+            self.assertEqual(_resolve_interaction_lang(self.db, _MockInter("brand_new_sc", locale="zh-CN")), "zh-Hans")
+            self.assertEqual(_resolve_interaction_lang(self.db, _MockInter("brand_new_tc", locale="zh-TW")), "zh-Hant")
+
+            # #38: UnconfiguredView.open_setup_btn on public guild message replies ephemerally
+            slash_tt = client.tree.get_command("timetable")
+            self.assertIsNotNone(slash_tt)
+            # Invoke via slash_timetable for an unconfigured user to obtain UnconfiguredView
+            inter_new = _MockInter("brand_new_en", guild=object(), locale="en-US")
+            await slash_tt.callback(inter_new)
+            unconf_view = inter_new.followup_sent[0]["view"]
+            inter_pub_click = _MockInter(
+                "brand_new_en",
+                guild=object(),
+                message=types.SimpleNamespace(flags=types.SimpleNamespace(ephemeral=False)),
+                locale="en-US",
+            )
+            await unconf_view.open_setup_btn.callback(inter_pub_click)
+            self.assertEqual(len(inter_pub_click.response.edits), 0)
+            self.assertEqual(len(inter_pub_click.response.sent), 1)
+            self.assertTrue(inter_pub_click.response.sent[0]["ephemeral"])
+            self.assertIn("Setup Wizard", inter_pub_click.response.sent[0]["embed"].title)
 
         asyncio.run(_run())
 

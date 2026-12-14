@@ -13,7 +13,7 @@ When you actively configure the Bot via `/setup`, `/timetable`, or `/calibrate`,
 - Your numeric **Discord User ID** (used solely to isolate your personal timetable from other users).
 - Your selected **school calendar binding** (public school calendar URL / offline cycle settings / calibration anchor).
 - Your **timetable configuration** (period times, subject codes, rooms, teachers if entered, optional day reminders, UI language preference, and optional nightly DM push preference).
-- Optional **classmate share codes** (`HK-XXXXXX`, auto-expiring after 30 days) or **community school calendar snapshots** (`CAL-XXXXXX`) that you explicitly choose to publish.
+- Optional **classmate share codes** (`HK-XXXXXX`, auto-expiring after 180 days) or **community school calendar snapshots** (`CAL-XXXXXX`) that you explicitly choose to publish.
 
 ## 2. Data We NEVER Collect / 我們絕不收集的資料
 

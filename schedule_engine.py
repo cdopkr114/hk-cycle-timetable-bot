@@ -589,8 +589,14 @@ def sync_school_calendar(
 
         event_ranges = cached_events
         if events_url:
-            ev_res = safe_fetch_text(events_url, max_bytes=MAX_ICS_BYTES)
-            event_ranges = _build_event_ranges(parse_ics_events(ev_res.body))
+            try:
+                ev_res = safe_fetch_text(events_url, max_bytes=MAX_ICS_BYTES)
+                parsed_ev = _build_event_ranges(parse_ics_events(ev_res.body))
+                if parsed_ev or not cached_events:
+                    event_ranges = parsed_ev
+            except Exception:
+                # Keep cached events while still saving freshly fetched cycle_days
+                event_ranges = cached_events
 
         synced_local = get_local_now().strftime("%Y-%m-%d %H:%M HKT")
         db.update_school_cache(
@@ -647,6 +653,18 @@ def parse_flexible_date(raw: str) -> date:
     return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
+def _safe_parse_date(raw: Any) -> date | None:
+    if isinstance(raw, date) and not isinstance(raw, datetime):
+        return raw
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        return parse_flexible_date(s)
+    except ValueError:
+        return None
+
+
 def parse_date_ranges_text(
     raw_text: str,
     default_label: str = "學校假期",
@@ -663,7 +681,7 @@ def parse_date_ranges_text(
     if not text:
         return []
     items: list[dict[str, str]] = []
-    tokens = [t.strip() for t in re.split(r"[,;\n]+", text) if t.strip()]
+    tokens = [t.strip() for t in re.split(r"[,，、;；\n]+", text) if t.strip()]
     for tok in tokens:
         m = re.match(
             r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:\.\.|~|至|to|-)\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:\s+(.*))?$",
@@ -836,16 +854,21 @@ def compute_offline_cycle_day(
     anchor_str = offline_cfg.get("anchor_date")
     anchor_day = offline_cfg.get("anchor_day")
     if calibration and calibration.get("anchor_date") and calibration.get("anchor_day"):
-        cal_anchor_d = date.fromisoformat(calibration["anchor_date"])
-        if target_date >= cal_anchor_d or not anchor_str:
+        cal_anchor_d = _safe_parse_date(calibration["anchor_date"])
+        if cal_anchor_d is not None and (target_date >= cal_anchor_d or not anchor_str):
             anchor_str = calibration["anchor_date"]
             anchor_day = calibration["anchor_day"]
 
     if not anchor_str or not anchor_day:
         return None, events, tags
 
-    anchor_d = date.fromisoformat(str(anchor_str))
-    anchor_day_int = int(anchor_day)
+    anchor_d = _safe_parse_date(anchor_str)
+    if anchor_d is None:
+        return None, events, tags
+    try:
+        anchor_day_int = int(anchor_day)
+    except (TypeError, ValueError):
+        return None, events, tags
 
     # Guard excessive lookback/lookahead > 420 days
     if abs((target_date - anchor_d).days) > 420:
@@ -910,8 +933,8 @@ def compute_odd_even_day(
         anchor_week = "A" if d_int <= 5 else "B"
 
     if calibration and calibration.get("anchor_date"):
-        cal_anchor_d = date.fromisoformat(str(calibration["anchor_date"]))
-        if target_date >= cal_anchor_d or not anchor_str:
+        cal_anchor_d = _safe_parse_date(calibration["anchor_date"])
+        if cal_anchor_d is not None and (target_date >= cal_anchor_d or not anchor_str):
             anchor_str = calibration["anchor_date"]
             if calibration.get("anchor_week"):
                 anchor_week = calibration["anchor_week"]
@@ -921,12 +944,16 @@ def compute_odd_even_day(
     if not anchor_str or not anchor_week:
         return None, events, tags
 
-    anchor_d = date.fromisoformat(str(anchor_str))
-    if abs((target_date - anchor_d).days) > 420:
+    anchor_d = _safe_parse_date(anchor_str)
+    if anchor_d is None or abs((target_date - anchor_d).days) > 420:
         return None, events, tags
 
     parity = normalize_week_parity(str(anchor_week))
-    anchor_monday = anchor_d - timedelta(days=anchor_d.weekday())
+    # Align weekend anchors (Sat/Sun) forward to the upcoming Monday so setting Week A/B on a weekend never inverts the year
+    if anchor_d.weekday() >= 5:
+        anchor_monday = anchor_d + timedelta(days=7 - anchor_d.weekday())
+    else:
+        anchor_monday = anchor_d - timedelta(days=anchor_d.weekday())
     target_monday = target_date - timedelta(days=target_date.weekday())
     week_diff = (target_monday - anchor_monday).days // 7
     cur_week_idx = ((0 if parity == "A" else 1) + week_diff) % 2
@@ -1087,11 +1114,8 @@ def get_day_info(
 
     cal_suspended = set((calibration or {}).get("suspended_dates") or [])
     is_cal_suspended = iso in cal_suspended
-    is_cal_active = bool(
-        calibration
-        and calibration.get("anchor_date")
-        and d >= date.fromisoformat(str(calibration["anchor_date"]))
-    )
+    cal_anchor_parsed = _safe_parse_date((calibration or {}).get("anchor_date"))
+    is_cal_active = bool(cal_anchor_parsed is not None and d >= cal_anchor_parsed)
 
     calibration_applied = False
     if calendar_mode == "weekly":
@@ -1132,7 +1156,7 @@ def get_day_info(
                     d,
                     {
                         "cycle_length": school_cfg.get("cycle_length") or len(config.get("cycle_days") or {}) or 6,
-                        "use_hk_holidays": not bool(event_ranges),
+                        "use_hk_holidays": True,
                         "school_weekdays": [0, 1, 2, 3, 4],
                         "holidays": offline_cfg.get("holidays") or [],
                         "exams": offline_cfg.get("exams") or [],
@@ -1152,6 +1176,8 @@ def get_day_info(
                     if ev["start"] <= iso <= ev["end"]:
                         events.append(ev["summary"])
                         tags.update(ev.get("tags") or [])
+                if "holiday" in tags or "exam" in tags:
+                    cycle_day = None
             elif offline_cfg.get("anchor_week"):
                 cycle_day, events, tags = compute_odd_even_day(
                     d,
@@ -1172,7 +1198,7 @@ def get_day_info(
             d,
             {
                 "cycle_length": school_cfg.get("cycle_length") or len(config.get("cycle_days") or {}) or 6,
-                "use_hk_holidays": not bool(event_ranges),
+                "use_hk_holidays": True,
                 "school_weekdays": [0, 1, 2, 3, 4],
             },
             calibration=calibration,
@@ -1188,6 +1214,8 @@ def get_day_info(
             if ev["start"] <= iso <= ev["end"]:
                 events.append(ev["summary"])
                 tags.update(ev.get("tags") or [])
+        if "holiday" in tags or "exam" in tags:
+            cycle_day = None
 
     lang = normalize_lang(config.get("language"))
     is_weekend = d.weekday() >= 5
@@ -1230,10 +1258,18 @@ def find_next_school_day(
     cal_data = cal if cal is not None else sync_calendar(config, force=False)
     today_info = get_day_info(config, today, cal=cal_data)
 
+    def _coerce_hm(raw_hm: Any, default_hm: tuple[int, int] = (15, 35)) -> tuple[int, int]:
+        if isinstance(raw_hm, (list, tuple)) and len(raw_hm) >= 2:
+            try:
+                return int(raw_hm[0]), int(raw_hm[1])
+            except (TypeError, ValueError):
+                return default_hm
+        return default_hm
+
     bell = config.get("bell_schedule") or {}
-    reg_hm = tuple((bell.get("regular") or {}).get("dismissal_hm") or [15, 35])
+    reg_hm = _coerce_hm((bell.get("regular") or {}).get("dismissal_hm"), (15, 35))
     cmp_cfg = bell.get("compressed") or {}
-    cmp_hm = tuple(cmp_cfg["dismissal_hm"]) if cmp_cfg.get("dismissal_hm") else reg_hm
+    cmp_hm = _coerce_hm(cmp_cfg.get("dismissal_hm"), reg_hm) if cmp_cfg.get("dismissal_hm") else reg_hm
     cutoff_hm = cmp_hm if today_info["is_compressed"] else reg_hm
 
     if today_info["cycle_day"] and (current.hour, current.minute) < cutoff_hm:
@@ -1275,10 +1311,16 @@ def find_next_school_day(
     }
 
 
-def compact_lesson_chain(lessons: list[dict[str, Any]], subjects_cfg: dict[str, Any]) -> str:
+def compact_lesson_chain(
+    lessons: list[dict[str, Any]],
+    subjects_cfg: dict[str, Any],
+    *,
+    lang: str = "zh-Hant",
+) -> str:
     """Merge consecutive identical subjects into clean backtick pills for mobile-friendly Embeds."""
     if not lessons:
         return ""
+    norm_lang = normalize_lang(lang)
     grouped: list[tuple[str, int]] = []
     for item in lessons:
         subj = item["subject"]
@@ -1289,9 +1331,16 @@ def compact_lesson_chain(lessons: list[dict[str, Any]], subjects_cfg: dict[str, 
 
     tokens: list[str] = []
     for subj, cnt in grouped:
-        label = f"{subj}×{cnt}" if cnt > 1 else subj
+        meta = lookup_subject_meta(subj, subjects_cfg, lang=norm_lang)
+        if norm_lang == "zh-Hans":
+            disp_subj = to_zh_hans(subj)
+        elif norm_lang == "en" and re.search(r"[\u4e00-\u9fff]", subj):
+            disp_subj = meta.get("name") or subj
+        else:
+            disp_subj = subj
+        label = f"{disp_subj}×{cnt}" if cnt > 1 else disp_subj
         base_code = normalize_subject_code_base(subj)
-        emoji = lookup_subject_meta(subj, subjects_cfg).get("emoji", "")
+        emoji = meta.get("emoji", "")
         if base_code in HIGHLIGHT_CHAIN_CODES and emoji:
             tokens.append(f"`{label} {emoji}`")
         else:
@@ -1350,11 +1399,15 @@ def compute_live_lesson_status(
     now_min = now_dt.hour * 60 + now_dt.minute
     subj_map = subjects_cfg or {}
 
+    norm_lang = normalize_lang(lang)
+
     def _brief(item: dict[str, Any]) -> str:
         subj = str(item.get("subject") or "")
-        meta = lookup_subject_meta(subj, subj_map, lang=lang)
+        disp_subj = to_zh_hans(subj) if norm_lang == "zh-Hans" else subj
+        meta = lookup_subject_meta(subj, subj_map, lang=norm_lang)
         zh = str(meta.get("name") or "")
-        label = f"P{item['period']} {subj}" + (f" {zh}" if zh and zh.upper() != subj.upper() else "")
+        same_name = to_zh_hans(zh).upper() == to_zh_hans(disp_subj).upper()
+        label = f"P{item['period']} {disp_subj}" + (f" {zh}" if zh and not same_name else "")
         room = str(item.get("room") or "").strip()
         if room:
             badge = f" 📍`{room}`" if (homeroom and room != homeroom) else f" `{room}`"
@@ -1436,6 +1489,23 @@ def _build_payload_with_cal(
         q_low = custom_q.lower()
         cal_mode = (config.get("school") or {}).get("calendar_mode", "offline")
 
+        # Support shifted 7-day week stepping ('week:YYYY-MM-DD') from ◀️ / ▶️ on week overview cards
+        m_wk_range = re.fullmatch(r"week\s*:\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})", q_low)
+        if m_wk_range:
+            wk_start = _safe_parse_date(m_wk_range.group(1))
+            if wk_start is not None:
+                return {
+                    "kind": "week",
+                    "mode": "week",
+                    "start_date": wk_start.isoformat(),
+                    "end_date": (wk_start + timedelta(days=6)).isoformat(),
+                    "today_iso": today.isoformat(),
+                    "days": [get_day_info(config, wk_start + timedelta(days=i), cal=cal) for i in range(7)],
+                    "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
+                    "sync_banner": sync_banner,
+                    "language": lang,
+                }
+
         # Weekday queries (Mon..Sun / 週一..週日):
         # - In Fixed Weekly (Primary) mode, Mon..Fri jump directly to slots 1..5.
         # - In Cycle Day / Odd-Even / Live .ics modes, resolve to the nearest upcoming calendar date for that weekday!
@@ -1470,21 +1540,24 @@ def _build_payload_with_cal(
             day_offset = (wd_idx - today.weekday()) % 7
             target = today + timedelta(days=day_offset)
 
-        # Support Odd/Even Week queries such as 'Week A Mon', 'Week B 週三', 'A1'..'B5'
+        # Support Odd/Even Week queries such as 'Week A Mon', 'Week B (Wed)', 'Week A Monday', '單週 週一', 'A1'..'B5'
         m_wk = re.fullmatch(
-            r"(?:week|wk|周|週)?\s*([ab])\s*[-:/ ]?\s*(mon|tue|tues|wed|thu|thur|thurs|fri|[週周]?[一二三四五]|星期[一二三四五]|[1-5])",
+            r"(?:(?:week|wk|周|週)\s*([ab])|([ab])|([單单])[週周]?|([雙双])[週周]?)\s*[-:/（(\s]*\s*"
+            r"(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|[週周]?[一二三四五]|星期[一二三四五]|[禮礼]拜[一二三四五]|[1-5])"
+            r"\s*[）)]?",
             q_low,
             re.I,
         )
         if m_wk:
-            wk_idx = 0 if m_wk.group(1).upper() == "A" else 1
-            wd_tok = m_wk.group(2).lower()
+            wk_tok = (m_wk.group(1) or m_wk.group(2) or m_wk.group(3) or m_wk.group(4) or "").upper()
+            wk_idx = 1 if wk_tok in ("B", "雙", "双") else 0
+            wd_tok = m_wk.group(5).lower()
             wd_map = {
-                "mon": 1, "週一": 1, "周一": 1, "一": 1, "星期一": 1, "1": 1,
-                "tue": 2, "tues": 2, "週二": 2, "周二": 2, "二": 2, "星期二": 2, "2": 2,
-                "wed": 3, "週三": 3, "周三": 3, "三": 3, "星期三": 3, "3": 3,
-                "thu": 4, "thur": 4, "thurs": 4, "週四": 4, "周四": 4, "四": 4, "星期四": 4, "4": 4,
-                "fri": 5, "週五": 5, "周五": 5, "五": 5, "星期五": 5, "5": 5,
+                "mon": 1, "monday": 1, "週一": 1, "周一": 1, "一": 1, "星期一": 1, "禮拜一": 1, "礼拜一": 1, "1": 1,
+                "tue": 2, "tues": 2, "tuesday": 2, "週二": 2, "周二": 2, "二": 2, "星期二": 2, "禮拜二": 2, "礼拜二": 2, "2": 2,
+                "wed": 3, "wednesday": 3, "週三": 3, "周三": 3, "三": 3, "星期三": 3, "禮拜三": 3, "礼拜三": 3, "3": 3,
+                "thu": 4, "thur": 4, "thurs": 4, "thursday": 4, "週四": 4, "周四": 4, "四": 4, "星期四": 4, "禮拜四": 4, "礼拜四": 4, "4": 4,
+                "fri": 5, "friday": 5, "週五": 5, "周五": 5, "五": 5, "星期五": 5, "禮拜五": 5, "礼拜五": 5, "5": 5,
             }
             wd_num = wd_map.get(wd_tok)
             if wd_num is not None:
@@ -1512,14 +1585,33 @@ def _build_payload_with_cal(
                     "language": lang,
                 }
 
-        m_day = re.fullmatch(r"(?:day\s*|d\s*)([1-9]\d?)", q_low)
+        day_num_q: int | None = None
+        m_day = re.fullmatch(r"(?:cycle\s*day\s*|day\s*|d\s*)([1-9]\d?)", q_low)
         if m_day:
-            day_num = int(m_day.group(1))
+            day_num_q = int(m_day.group(1))
+        else:
+            m_zh_d = re.fullmatch(r"第\s*([1-9]\d?|[一二三四五六七八九十])\s*[日天]", custom_q)
+            if m_zh_d:
+                tok_z = m_zh_d.group(1)
+                zh_num_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+                day_num_q = int(tok_z) if tok_z.isdigit() else zh_num_map.get(tok_z)
+            else:
+                m_rom_d = re.fullmatch(r"(?:cycle\s*day\s*|day\s*)(viii|vii|vi|iv|ix|iii|ii|i|v|x)", q_low)
+                if m_rom_d:
+                    day_num_q = ROMAN_DAY_MAP.get(m_rom_d.group(1).upper())
+                else:
+                    m_let_d = re.fullmatch(r"(?:cycle\s*day\s*|day\s*)([a-h])", q_low)
+                    if m_let_d:
+                        day_num_q = LETTER_DAY_MAP.get(m_let_d.group(1).upper())
+
+        if day_num_q is not None:
+            day_num = day_num_q
             if str(day_num) not in (config.get("cycle_days") or {}):
+                miss_lbl = format_cycle_slot_label(day_num, cal_mode, lang=lang) or f"Day {day_num}"
                 return {
                     "kind": "error",
                     "mode": "custom",
-                    "message": tr(lang, f"你的課表裡找不到 `Day {day_num}` 哦。", f"`Day {day_num}` was not found in your timetable."),
+                    "message": tr(lang, f"你的課表裡找不到 `{miss_lbl}` 哦。", f"`{miss_lbl}` was not found in your timetable."),
                     "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
                     "language": lang,
                 }
@@ -1609,6 +1701,7 @@ def _build_payload_with_cal(
             "mode": "week",
             "start_date": today.isoformat(),
             "end_date": (today + timedelta(days=6)).isoformat(),
+            "today_iso": today.isoformat(),
             "days": [get_day_info(config, today + timedelta(days=i), cal=cal) for i in range(7)],
             "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
             "sync_banner": sync_banner,

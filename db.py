@@ -107,10 +107,16 @@ class TimetableDB:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
-        try:
-            os.chmod(self.db_path, 0o600)
-        except OSError:
-            pass
+        for p_item in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        ):
+            try:
+                if p_item.exists():
+                    os.chmod(p_item, 0o600)
+            except OSError:
+                pass
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -414,9 +420,10 @@ class TimetableDB:
     def count_ics_schools(self) -> int:
         with self._lock:
             row = self._conn.execute(
-                """
+                f"""
                 SELECT COUNT(*) FROM schools
-                WHERE calendar_mode IN ('ics', 'hybrid')
+                WHERE {self._DIR_EXCLUDE_SQL}
+                  AND calendar_mode IN ('ics', 'hybrid')
                   AND cycle_ics_url != ''
                 """
             ).fetchone()
@@ -427,7 +434,9 @@ class TimetableDB:
         "AND school_key NOT LIKE 'snap-%' "
         "AND school_key NOT LIKE 'offline-%' "
         "AND school_key NOT LIKE 'weekly-%' "
-        "AND school_key NOT LIKE 'oddeven-%'"
+        "AND school_key NOT LIKE 'oddeven-%' "
+        "AND school_key != 'demo-example-school' "
+        "AND offline_config_json NOT LIKE '%\"user_submitted_ics\":true%'"
     )
 
     def count_directory_schools(self) -> dict[str, int]:
@@ -590,10 +599,12 @@ class TimetableDB:
         now = _utc_now_iso()
         norm_lang = normalize_lang(language) if language is not None else None
         with self._lock:
-            if school_key is not None:
-                school_key = school_key.strip() or None
-                if school_key is not None and self.get_school(school_key) is None:
-                    school_key = None
+            school_key_supplied = school_key is not None
+            resolved_school_key: str | None = None
+            if school_key_supplied:
+                cleaned_sk = str(school_key or "").strip()
+                if cleaned_sk and self.get_school(cleaned_sk) is not None:
+                    resolved_school_key = cleaned_sk
             existing = self.get_user(uid)
             if existing is None:
                 self._conn.execute(
@@ -607,7 +618,7 @@ class TimetableDB:
                     """,
                     (
                         uid,
-                        school_key,
+                        resolved_school_key,
                         class_name or "",
                         homeroom or "",
                         electives_summary or "",
@@ -628,6 +639,7 @@ class TimetableDB:
                     if clear_calibration
                     else (_json_dumps(calibration) if calibration is not None else (_json_dumps(existing["calibration"]) if existing["calibration"] is not None else ""))
                 )
+                next_school_key = resolved_school_key if school_key_supplied else existing["school_key"]
                 self._conn.execute(
                     """
                     UPDATE users
@@ -646,7 +658,7 @@ class TimetableDB:
                     WHERE discord_user_id = ?
                     """,
                     (
-                        school_key if school_key is not None else existing["school_key"],
+                        next_school_key,
                         class_name if class_name is not None else existing["class_name"],
                         homeroom if homeroom is not None else existing["homeroom"],
                         electives_summary if electives_summary is not None else existing["electives_summary"],
@@ -771,13 +783,16 @@ class TimetableDB:
 
     @staticmethod
     def normalize_source_url(url: str) -> tuple[str, str]:
-        """Strip whitespace and fragment from a source URL; return (normalized_url, lower_hostname)."""
+        """Normalize source URL (auto-prepending https:// for bare domains & stripping fragment); return (url, lower_host)."""
         raw = (url or "").strip()
         if not raw:
             return "", ""
+        if "://" not in raw and re.match(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/.*)?$", raw):
+            raw = "https://" + raw
         parsed = urllib.parse.urlsplit(raw)
+        clean_path = parsed.path.rstrip("/") if parsed.path and parsed.path != "/" else parsed.path
         clean_url = urllib.parse.urlunsplit(
-            (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, parsed.query, "")
+            (parsed.scheme.lower(), parsed.netloc.lower(), clean_path, parsed.query, "")
         )
         host = (parsed.hostname or "").strip().lower()
         return clean_url, host
@@ -1091,21 +1106,27 @@ class TimetableDB:
             if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'").fetchone():
                 cur.execute("DELETE FROM ai_usage_log WHERE discord_user_id = ?", (uid,))
 
-            # Preserve snapshots still used by other students (anonymize creator),
+            # Preserve snapshots still used/adopted by other students or active share codes (anonymize creator),
             # otherwise remove unreferenced snapshots created by the deleted user.
             snap_rows = cur.execute(
-                "SELECT snapshot_id FROM calendar_snapshots WHERE creator_user_id = ?",
+                "SELECT snapshot_id, adopt_count FROM calendar_snapshots WHERE creator_user_id = ?",
                 (uid,),
             ).fetchall()
             deleted_snapshots = 0
+            now_utc = datetime.now(timezone.utc)
             for sr in snap_rows:
                 sid = sr["snapshot_id"]
+                adopt_cnt = int(sr["adopt_count"] or 0)
                 expected_skey = f"snap-{sid.lower()}"
                 ref = cur.execute(
                     "SELECT 1 FROM users WHERE school_key = ? LIMIT 1",
                     (expected_skey,),
                 ).fetchone()
-                if ref is not None:
+                sc_ref = cur.execute(
+                    "SELECT 1 FROM share_codes WHERE school_key = ? AND expires_at >= ? LIMIT 1",
+                    (expected_skey, now_utc.isoformat()),
+                ).fetchone()
+                if ref is not None or sc_ref is not None or adopt_cnt > 1:
                     cur.execute(
                         "UPDATE calendar_snapshots SET creator_user_id = '' WHERE snapshot_id = ?",
                         (sid,),
@@ -1118,7 +1139,6 @@ class TimetableDB:
                     deleted_snapshots += cur.rowcount
 
             # Prune expired share codes first so they never pin orphaned school rows
-            now_utc = datetime.now(timezone.utc)
             sc_rows = cur.execute("SELECT code, expires_at FROM share_codes").fetchall()
             for sr in sc_rows:
                 try:
@@ -1167,8 +1187,12 @@ class TimetableDB:
         """Create a consistent online SQLite backup snapshot and prune old backups."""
         target_dir = Path(dest_dir) if dest_dir is not None else (self.db_path.parent / "backups")
         target_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         backup_path = target_dir / f"timetable-{stamp}.db"
+        suffix_idx = 1
+        while backup_path.exists():
+            backup_path = target_dir / f"timetable-{stamp}-{suffix_idx}.db"
+            suffix_idx += 1
         with self._lock:
             dst_conn = sqlite3.connect(str(backup_path))
             try:

@@ -26,7 +26,7 @@ from timetable_parser import (
     format_bell_periods_text,
     parse_bell_periods_text,
 )
-from ui_setup_common import _OwnerScopedSubMenu, _dashboard_for_user, _user_lang
+from ui_setup_common import _OwnerScopedSubMenu, _dashboard_for_user, _user_lang, handle_ui_error
 
 
 def _editor_day_list_and_mode(db: TimetableDB, user: dict[str, Any] | None) -> tuple[list[int], str]:
@@ -67,16 +67,17 @@ def _build_day_editor_embed(
         p = int(item.get("period", 0))
         t_str = str(bell_reg.get(str(p)) or item.get("time") or "")
         subj = str(item.get("subject") or "")
+        disp_subj = to_zh_hans(subj) if lang == "zh-Hans" else subj
         meta = lookup_subject_meta(subj, subjects_cfg, lang=lang)
         zh = str(meta.get("name") or "")
         emoji = str(meta.get("emoji") or "📘")
         room = str(item.get("room") or "")
         teacher = str(item.get("teacher") or "")
         p_badge = f"P{p} {t_str}" if t_str else f"P{p}"
-        zh_part = f" {zh}" if zh and zh.upper() != subj.upper() else ""
+        zh_part = f" {zh}" if zh and to_zh_hans(zh).upper() != to_zh_hans(disp_subj).upper() else ""
         room_badge = f" · **`📍{room}`**" if (room and homeroom and room != homeroom) else (f" · `{room}`" if room else "")
         teacher_part = f" · {teacher}" if teacher else ""
-        lines.append(f"`{p_badge}` {emoji} **{subj}**{zh_part}{room_badge}{teacher_part}")
+        lines.append(f"`{p_badge}` {emoji} **{disp_subj}**{zh_part}{room_badge}{teacher_part}")
 
     tip_txt = str(((user or {}).get("day_tips") or {}).get(str(day_num)) or "").strip()
     auto_hant = build_auto_day_reminders(lessons, lang="zh-Hant")
@@ -203,7 +204,10 @@ class EditLessonDetailModal(discord.ui.Modal):
         if not subj_raw:
             if existing_idx is not None:
                 day_list.pop(existing_idx)
-                cycle_days[day_key] = day_list
+                if day_list:
+                    cycle_days[day_key] = day_list
+                else:
+                    cycle_days.pop(day_key, None)
                 if was_auto_tip:
                     day_tips.pop(day_key, None)
                     self.db.upsert_user(self.user_id, cycle_days=cycle_days, day_tips=day_tips)
@@ -268,6 +272,9 @@ class EditLessonDetailModal(discord.ui.Modal):
             embed=embed,
             view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=self.day_num),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="EditLessonDetailModal")
 
 
 class AddLessonModal(discord.ui.Modal):
@@ -336,7 +343,7 @@ class AddLessonModal(discord.ui.Modal):
             )
             return
 
-        raw_p = re.sub(r"^[pP第]\s*|\s*節$", "", self.period_input.value.strip())
+        raw_p = re.sub(r"^[pP第]\s*|\s*[節节]$", "", self.period_input.value.strip())
         if not raw_p.isdigit() or not (1 <= int(raw_p) <= 16):
             await interaction.response.send_message(
                 tr(lang, "⚠️ 節次編號請填 1 到 16 之間的數字哦。", "⚠️ Period number must be between 1 and 16."),
@@ -397,6 +404,9 @@ class AddLessonModal(discord.ui.Modal):
             embed=embed,
             view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=self.day_num),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="AddLessonModal")
 
 
 class EditDayTipModal(discord.ui.Modal):
@@ -479,6 +489,9 @@ class EditDayTipModal(discord.ui.Modal):
             embed=embed,
             view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=self.day_num),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="EditDayTipModal")
 
 
 def build_user_backup_json(user: dict[str, Any]) -> str:
@@ -599,6 +612,9 @@ class CustomBellModal(discord.ui.Modal):
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="CustomBellModal")
+
 
 class EditTimetableView(_OwnerScopedSubMenu):
     """Visual interactive day/period editor with pre-filled modals and live in-place preview."""
@@ -654,20 +670,28 @@ class EditTimetableView(_OwnerScopedSubMenu):
             key=lambda x: int(x.get("period", 0)),
         )
         period_opts: list[discord.SelectOption] = []
-        for item in cur_lessons[:24]:
+        seen_periods: set[int] = set()
+        for item in cur_lessons:
             p = int(item.get("period", 0))
+            if p in seen_periods:
+                continue
+            seen_periods.add(p)
+            if len(period_opts) >= 24:
+                break
             subj = str(item.get("subject") or "")
+            disp_subj = to_zh_hans(subj) if lang == "zh-Hans" else subj
             meta = lookup_subject_meta(subj, subjects_cfg, lang=lang)
             zh = str(meta.get("name") or "")
+            diff_zh = bool(zh and to_zh_hans(zh).upper() != to_zh_hans(disp_subj).upper())
             if lang == "en":
-                zh_s = f" ({zh})" if zh and zh.upper() != subj.upper() else ""
+                zh_s = f" ({zh})" if diff_zh else ""
             else:
-                zh_s = f"（{zh}）" if zh and zh.upper() != subj.upper() else ""
+                zh_s = f"（{zh}）" if diff_zh else ""
             t_str = str(bell_reg.get(str(p)) or item.get("time") or "")
             desc_parts = [x for x in (t_str, str(item.get("teacher") or ""), str(item.get("room") or "")) if x]
             period_opts.append(
                 discord.SelectOption(
-                    label=f"P{p} · {subj}{zh_s}"[:100],
+                    label=f"P{p} · {disp_subj}{zh_s}"[:100],
                     value=f"p:{p}",
                     description=(
                         " · ".join(desc_parts)
@@ -755,8 +779,15 @@ class EditTimetableView(_OwnerScopedSubMenu):
         user = self.db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
         has_school = bool(user and user.get("school_key") and self.db.get_school(user["school_key"]))
+        has_timetable = bool(
+            user
+            and (
+                any((user.get("cycle_days") or {}).values())
+                or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
+            )
+        )
         await interaction.response.edit_message(
-            content=_timetable_hub_content(lang, has_timetable=True, has_school=has_school),
+            content=_timetable_hub_content(lang, has_timetable=has_timetable, has_school=has_school),
             embed=None,
             view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
         )

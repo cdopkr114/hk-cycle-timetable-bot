@@ -551,7 +551,7 @@ class TestV21Features(unittest.TestCase):
                 v_lib_empty = CalendarLibraryView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
                 [c.label for c in v_lib_empty.children if isinstance(c, discord.ui.Button)],
-                ["📥 貼校曆 JSON", "📋 校曆 Prompt", "⬅️ 返回主頁"],
+                ["📥 貼校曆 JSON", "📄 傳校曆檔", "📋 校曆 Prompt", "⬅️ 返回主頁"],
             )
             preview_txt = build_snapshot_preview_text(draft, warnings=["測試警告"], checked_weekdays=2)
             self.assertIn("JSON 驗證", preview_txt)
@@ -559,7 +559,7 @@ class TestV21Features(unittest.TestCase):
             v_lib_no_prompt = CalendarLibraryView(self.db, self.cooldowns, "u_ui", show_prompt_btn=False)
             self.assertEqual(
                 [c.label for c in v_lib_no_prompt.children if isinstance(c, discord.ui.Button)],
-                ["📥 貼校曆 JSON", "⬅️ 返回主頁"],
+                ["📥 貼校曆 JSON", "📄 傳校曆檔", "⬅️ 返回主頁"],
             )
             self.db.create_calendar_snapshot(
                 school_name="Example Secondary School",
@@ -570,7 +570,7 @@ class TestV21Features(unittest.TestCase):
             v_lib_nonempty = CalendarLibraryView(self.db, self.cooldowns, "u_ui")
             self.assertEqual(
                 [c.label for c in v_lib_nonempty.children if isinstance(c, discord.ui.Button)],
-                ["🔎 搜尋校曆庫", "📥 貼校曆 JSON", "📋 校曆 Prompt", "⬅️ 返回主頁"],
+                ["🔎 搜尋校曆庫", "📥 貼校曆 JSON", "📄 傳校曆檔", "📋 校曆 Prompt", "⬅️ 返回主頁"],
             )
 
             # 6. CalibrationView hides reset when no override exists and adapts labels by calendar_mode

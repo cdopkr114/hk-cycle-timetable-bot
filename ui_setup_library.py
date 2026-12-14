@@ -18,7 +18,9 @@ from calendar_parser import (
 )
 from db import CooldownManager, TimetableDB, infer_academic_year
 from i18n import to_zh_hans, tr
-from ui_setup_common import _OwnerScopedSubMenu, _dashboard_for_user, _user_lang
+from ui_setup_common import _OwnerScopedSubMenu, _dashboard_for_user, _user_lang, handle_ui_error
+
+MAX_CALENDAR_JSON_BYTES = 512 * 1024  # 512 KB
 
 
 def build_snapshot_preview_text(
@@ -148,6 +150,9 @@ class CalendarSearchModal(discord.ui.Modal):
             ),
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="CalendarSearchModal")
+
 
 class PasteCalendarJsonModal(discord.ui.Modal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
@@ -194,9 +199,13 @@ class PasteCalendarJsonModal(discord.ui.Modal):
                 err_msg += tr(
                     lang,
                     "\n\n⚠️ **偵測到貼入內容已達 Discord 彈窗 4000 字上限（極可能已被截斷）！**\n"
-                    "👉 請叫 AI 重新輸出成 **「單行緊湊 JSON（無換行無縮進）」** 再貼上。",
+                    "👉 請二選一解決：\n"
+                    "1️⃣ 請 AI 重新輸出成 **「單行緊湊 JSON（無換行無縮進）」** 再貼上；\n"
+                    "2️⃣ 存成 `.json` 檔改點 **「📄 傳校曆檔」** 直接上傳（無 4000 字上限）！",
                     "\n\n⚠️ **Input reached Discord's 4000-character modal limit (likely truncated)!**\n"
-                    "👉 Ask the AI to output **minified single-line JSON (no spaces/newlines)** and paste again.",
+                    "👉 Two fixes:\n"
+                    "1️⃣ Ask the AI to output **minified single-line JSON** and paste again; or\n"
+                    "2️⃣ Save it as a `.json` file and upload via **`📄 Upload JSON`** (no char limit)!",
                 )
             await interaction.response.send_message(err_msg, ephemeral=True)
             return
@@ -223,6 +232,111 @@ class PasteCalendarJsonModal(discord.ui.Modal):
                 existing_match=existing,
             ),
         )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="PasteCalendarJsonModal")
+
+
+class UploadCalendarJsonModal(discord.ui.Modal):
+    """File upload modal for large school calendar JSON files (> 4000 chars)."""
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        lang = _user_lang(db, user_id)
+        super().__init__(title=tr(lang, "📄 上傳學校校曆 JSON 檔案", "📄 Upload School Calendar JSON")[:45])
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.lang = lang
+        self.file_upload = discord.ui.FileUpload(min_values=1, max_values=1, required=True)
+        self.source_url_input = discord.ui.TextInput(
+            placeholder="https://www.yourschool.edu.hk/school-calendar.pdf",
+            required=False,
+            max_length=400,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=tr(lang, "選擇校曆 .json 檔案（無 4000 字上限）", "Select Calendar .json File (No 4000-char limit)")[:45],
+                description=tr(lang, "上限 512 KB；匯入前同樣執行日期＋星期交叉指紋校驗", "Max 512 KB; runs date + weekday cross-check before saving")[:100],
+                component=self.file_upload,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=tr(lang, "學校官網校曆頁／PDF 連結（選填）", "School Calendar Page / PDF URL (Optional)")[:45],
+                component=self.source_url_input,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        files = self.file_upload.values
+        if not files:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 請先選擇一個校曆 `.json` 檔案再送出哦！", "⚠️ Please select a `.json` calendar file first!"),
+                ephemeral=True,
+            )
+            return
+        att = files[0]
+        fname = (getattr(att, "filename", "") or "").lower()
+        ctype = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
+        size = int(getattr(att, "size", 0) or 0)
+        if not (fname.endswith((".json", ".txt")) or ctype in ("application/json", "text/plain")):
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 請上傳 `.json`（或含純 JSON 的 `.txt`）校曆檔案哦！", "⚠️ Please upload a `.json` (or JSON `.txt`) file!"),
+                ephemeral=True,
+            )
+            return
+        if size > MAX_CALENDAR_JSON_BYTES:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 校曆 JSON 檔案超過 `512 KB` 上限。", "⚠️ Calendar JSON file exceeds the `512 KB` limit."),
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer()
+        raw_txt = (await att.read()).decode("utf-8", errors="replace")
+        res = validate_calendar_json_with_weekday_crosscheck(
+            raw_txt,
+            default_source_url=self.source_url_input.value,
+        )
+        is_ephemeral = getattr(interaction, "guild", None) is not None
+        if not res["ok"]:
+            err_msg = to_zh_hans(res["error"]) if lang == "zh-Hans" else res["error"]
+            try:
+                await interaction.edit_original_response(
+                    content=err_msg,
+                    embed=None,
+                    view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+                )
+            except discord.HTTPException:
+                await interaction.followup.send(err_msg, ephemeral=is_ephemeral)
+            return
+
+        draft = res["draft"]
+        existing = self.db.find_snapshot_by_exact_source(
+            source_url=draft["source_url"],
+            academic_year=draft["academic_year"],
+        )
+        preview = build_snapshot_preview_text(
+            draft,
+            warnings=res["warnings"],
+            checked_weekdays=res["checked_weekdays"],
+            lang=lang,
+        )
+        confirm_view = SnapshotPreviewConfirmView(
+            self.db,
+            self.cooldowns,
+            self.user_id,
+            draft,
+            existing_match=existing,
+        )
+        try:
+            await interaction.edit_original_response(content=preview, embed=None, view=confirm_view)
+        except discord.HTTPException:
+            await interaction.followup.send(preview, view=confirm_view, ephemeral=is_ephemeral)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="UploadCalendarJsonModal")
 
 
 class CalendarSnapshotPickerView(discord.ui.View):
@@ -428,6 +542,9 @@ class CalendarSnapshotPickerView(discord.ui.View):
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="CalendarSnapshotPickerView")
+
 
 class SnapshotPreviewConfirmView(discord.ui.View):
     def __init__(
@@ -530,6 +647,9 @@ class SnapshotPreviewConfirmView(discord.ui.View):
             view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="SnapshotPreviewConfirmView")
+
 
 class CalendarLibraryView(_OwnerScopedSubMenu):
     def __init__(
@@ -555,6 +675,10 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
         paste_btn.callback = self._on_paste_cal_json  # type: ignore[method-assign]
         self.add_item(paste_btn)
 
+        upload_btn = discord.ui.Button(label=tr(lang, "📄 傳校曆檔", "📄 Upload JSON"), style=discord.ButtonStyle.success, row=0)
+        upload_btn.callback = self._on_upload_cal_json  # type: ignore[method-assign]
+        self.add_item(upload_btn)
+
         if show_prompt_btn:
             prompt_btn = discord.ui.Button(label=tr(lang, "📋 校曆 Prompt", "📋 Cal Prompt"), style=discord.ButtonStyle.secondary, row=1)
             prompt_btn.callback = self._on_prompt  # type: ignore[method-assign]
@@ -569,6 +693,9 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
 
     async def _on_paste_cal_json(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(PasteCalendarJsonModal(self.db, self.cooldowns, self.user_id))
+
+    async def _on_upload_cal_json(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(UploadCalendarJsonModal(self.db, self.cooldowns, self.user_id))
 
     async def _on_prompt(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)

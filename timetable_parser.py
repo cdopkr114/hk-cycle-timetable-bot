@@ -173,7 +173,7 @@ def _normalize_group_key(name: str) -> str:
     zh_map = {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5"}
     for k, v in zh_map.items():
         s = s.replace(k, v)
-    m = re.fullmatch(r"(?:elective|elec|block|opt|x|e|選修組|選修科|選修)(\d+)", s)
+    m = re.fullmatch(r"(?:elective|elec|block|opt|x|e|選修組|选修组|選修科|选修科|選修|选修)(\d+)", s)
     if m:
         return f"elective{m.group(1)}"
     return s
@@ -225,7 +225,9 @@ def _split_time_range_minutes(rng: str) -> tuple[int, int, str, str] | None:
 def parse_bell_periods_text(raw_text: str) -> dict[str, str]:
     """
     Parse user-entered bell period lines/items into normalized {'1': '08:30-09:15', ...}.
-    Supports newline, comma, or semicolon delimiters and optional 'P1' / '1:' prefixes.
+    Supports newline, comma, or semicolon delimiters and optional leading 'P1' / '1:' prefixes.
+    Only accepts explicit period numbers positioned BEFORE the time range so trailing notes
+    like '08:30-09:15 (10 min break)' are never misread as Period 10.
     """
     cleaned = (raw_text or "").replace("，", "\n").replace(",", "\n").replace("；", "\n").replace(";", "\n")
     periods: dict[str, str] = {}
@@ -234,17 +236,43 @@ def parse_bell_periods_text(raw_text: str) -> dict[str, str]:
         line = raw_line.strip()
         if not line:
             continue
-        p_num, tm = parse_period_and_time(line)
+
+        p_num: int | None = None
+        tm = ""
+        m_glued = re.match(r"^\s*P?(\d{1,2})(\d{2}:\d{2}.*)$", line, re.I)
+        if m_glued and int(m_glued.group(2)[:2]) <= 23:
+            cand_p = int(m_glued.group(1))
+            if 1 <= cand_p <= 16:
+                p_num = cand_p
+                tm = normalize_time_range(m_glued.group(2))
+        if not tm:
+            m_first_t = re.search(r"\d{1,2}[:.]\d{2}", line)
+            prefix = line[:m_first_t.start()].strip() if m_first_t else line
+            if NON_LESSON_RE.search(prefix):
+                raise ValueError(f"無法辨識時段「{line}」，請用 `08:30-09:15` 格式且確保結束時間晚於開始時間。")
+            tm = normalize_time_range(line)
+            if prefix:
+                m_pref = re.fullmatch(r"(?:P|Period|第)?\s*(\d{1,2})\s*(?:[節节]|:|：|\.|、|\)|\]|-)?", prefix, re.I)
+                if m_pref:
+                    cand_p = int(m_pref.group(1))
+                    if 1 <= cand_p <= 16:
+                        p_num = cand_p
+
         if not tm or _split_time_range_minutes(tm) is None:
             raise ValueError(f"無法辨識時段「{line}」，請用 `08:30-09:15` 格式且確保結束時間晚於開始時間。")
         assigned_p = p_num if p_num is not None else next_p
+        if not (1 <= assigned_p <= 16):
+            raise ValueError(f"節次編號「{assigned_p}」超出合理範圍（最多支援 16 節）。")
         periods[str(assigned_p)] = tm
         next_p = max(next_p + 1, assigned_p + 1)
     return periods
 
 
 def format_bell_periods_text(periods: dict[str, str] | None) -> str:
-    """Format {'1': '08:30-09:15', ...} sorted by period as clean multi-line text for Modal editing."""
+    """
+    Format {'1': '08:30-09:15', ...} sorted by period as clean multi-line text for Modal editing.
+    Preserves explicit 'P{n}' prefixes whenever period numbers are not strictly contiguous from 1.
+    """
     if not isinstance(periods, dict):
         return ""
     items: list[tuple[int, str]] = []
@@ -252,7 +280,11 @@ def format_bell_periods_text(periods: dict[str, str] | None) -> str:
         if str(k).strip().isdigit() and str(v or "").strip():
             items.append((int(str(k).strip()), str(v).strip()))
     items.sort(key=lambda x: x[0])
-    return "\n".join(rng for _, rng in items)
+    if not items:
+        return ""
+    if all(p == idx + 1 for idx, (p, _) in enumerate(items)):
+        return "\n".join(rng for _, rng in items)
+    return "\n".join(f"P{p} {rng}" for p, rng in items)
 
 
 def _normalize_periods_dict(raw_periods: Any) -> list[tuple[int, str, int, int, str, str]]:
@@ -389,33 +421,172 @@ def parse_period_and_time(cell_text: str) -> tuple[int | None, str]:
 
     # Separate glued period digit + HH:MM (e.g. '108:30-09:15' -> '1' and '08:30-09:15')
     # Careful: '10:15' has ':' right after two digits, whereas '108:30' has 3 digits before ':'!
-    m_glued_p = re.match(r"^\s*P?(\d)(\d{2}:\d{2}.*)$", txt, re.I | re.S)
-    if m_glued_p:
+    m_glued_p = re.match(r"^\s*P?(\d{1,2})(\d{2}:\d{2}.*)$", txt, re.I | re.S)
+    if m_glued_p and int(m_glued_p.group(2)[:2]) <= 23:
         p_num = int(m_glued_p.group(1))
         tm = normalize_time_range(m_glued_p.group(2))
-        return (p_num if 1 <= p_num <= 12 else None), tm
+        return (p_num if 1 <= p_num <= 16 else None), tm
 
     tm = normalize_time_range(txt)
     cleaned_no_time = re.sub(r"\d{1,2}[:.]\d{2}(?:\s*[-–—~至]?\s*\d{1,2}[:.]\d{2})?", " ", txt)
-    m_p = re.search(r"(?:^|\b)(?:P|Period|第)?\s*(\d{1,2})\s*節?\b", cleaned_no_time, re.I)
+    m_p = re.search(r"(?:^|\b)(?:P|Period|第)?\s*(\d{1,2})\s*[節节]?(?:\b|$)", cleaned_no_time, re.I)
     if m_p:
         p_num = int(m_p.group(1))
-        if 1 <= p_num <= 12:
+        if 1 <= p_num <= 16:
             return p_num, tm
 
     m_plain = re.search(r"\b(\d{1,2})\b", cleaned_no_time)
     if m_plain:
         p_num = int(m_plain.group(1))
-        if 1 <= p_num <= 12:
+        if 1 <= p_num <= 16:
             return p_num, tm
 
     return None, tm
 
 
 ELECTIVE_SLOT_RE = re.compile(
-    r"^(?:Elective|Block|Opt|X|E)\s*\d+|選修組?\s*[一二三四五1-5]$",
+    r"^(?:(?:Elective|Elec|Block|Opt)\s*\d{1,2}|[XE]\s*[1-9]|(?:選修|选修)[組组科]?\s*[一二三四五1-9])$",
     re.I,
 )
+_LEGEND_GROUP_PREFIX = r"(?:(?:Elective|Elec|Block|Opt)\s*\d{1,2}|[XE]\s*[1-9]|(?:選修|选修)[組组科]?\s*[一二三四五1-9])"
+
+MULTI_WORD_SUBJECT_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("business, accounting and financial studies", "BAFS"),
+    ("business accounting and financial studies", "BAFS"),
+    ("information and communication technology", "ICT"),
+    ("information & communication technology", "ICT"),
+    ("citizenship, economics and society", "CES"),
+    ("citizenship economics and society", "CES"),
+    ("citizenship and social development", "CS"),
+    ("citizenship & social development", "CS"),
+    ("ethics and religious studies", "ERS"),
+    ("ethics & religious studies", "ERS"),
+    ("design and technology", "DAT"),
+    ("design & technology", "DAT"),
+    ("technology and living", "T&L"),
+    ("integrated humanities", "IH"),
+    ("physical education", "PE"),
+    ("primary humanities", "PH"),
+    ("chinese literature", "CHIL"),
+    ("english literature", "ELIT"),
+    ("integrated science", "IS"),
+    ("life-wide learning", "LWL"),
+    ("life wide learning", "LWL"),
+    ("computer literacy", "CL"),
+    ("religious studies", "RS"),
+    ("religious education", "RME"),
+    ("chinese language", "CHIN"),
+    ("english language", "ENG"),
+    ("chinese history", "CHIS"),
+    ("general studies", "GS"),
+    ("primary science", "PS"),
+    ("life and society", "L&S"),
+    ("life & society", "L&S"),
+    ("home economics", "HE"),
+    ("civic education", "CIV"),
+    ("moral education", "MCE"),
+    ("reading period", "READ"),
+    ("life education", "LP"),
+    ("world history", "HIST"),
+    ("class teacher", "CT"),
+    ("form teacher", "CT"),
+    ("english oral", "ENGO"),
+    ("visual arts", "VA"),
+    ("visual art", "VA"),
+)
+
+ENG_MULTIWORD_ROOM_RE = re.compile(
+    r"\b(?:Covered\s+Playground|Multi-?Purpose\s+Room|Activity\s+Room|Lecture\s+Theatre|"
+    r"Computer\s+Room|Comp\.?\s*Room|Art\s+Room|Music\s+Room|Science\s+Lab|Chem\.?\s*Lab|"
+    r"Phys\.?\s*Lab|Bio\.?\s*Lab|Sports\s+Hall|School\s+Hall|Playground|Gymnasium|Library)\b",
+    re.I,
+)
+ZH_SPECIAL_ROOM_RE = re.compile(
+    r"[\u4e00-\u9fff]{0,2}(?:雨天操場|雨天操场|多用途室|實驗室|实验室|電腦室|电脑室|音樂室|音乐室|"
+    r"視藝室|视艺室|美術室|美术室|圖書館|图书馆|體育館|体育馆|活動室|活动室|醫療室|医疗室|"
+    r"演講廳|演讲厅|語言室|语言室|科學室|科学室|家政室|地理室|舞蹈室|操場|操场|禮堂|礼堂|"
+    r"課室|课室|球場|球场)(?:\s*[A-Z0-9-]+)?",
+    re.I,
+)
+ENG_TITLED_TEACHER_RE = re.compile(
+    r"\b(?:Mr|Ms|Mrs|Miss|Dr)\.?\s+(?:[A-Z]\.\s*)*[A-Z][A-Za-z'’-]+",
+)
+ZH_TEACHER_RE = re.compile(
+    r"[\u4e00-\u9fff]{1,3}(?:老師|老师|姑娘|主任|先生|小姐|Sir|Miss|Ms\.?)",
+    re.I,
+)
+
+
+def _extract_subject_and_remainder(first_line: str) -> tuple[str, str]:
+    """Recognize multi-word English subject prefixes before falling back to first-token splitting."""
+    s = (first_line or "").strip()
+    if not s:
+        return "", ""
+    low = s.lower()
+    for phrase, code in MULTI_WORD_SUBJECT_PREFIXES:
+        if low == phrase:
+            return code, ""
+        if low.startswith(phrase) and len(s) > len(phrase) and s[len(phrase)] in " \t,/|(":
+            return code, s[len(phrase):].strip(" \t,|")
+    parts = s.split(None, 1)
+    subj = parts[0].upper()
+    rem = parts[1].strip() if len(parts) > 1 else ""
+    return subj, rem
+
+
+def _extract_teacher_room_from_segment(
+    seg: str,
+    *,
+    teacher: str,
+    room: str,
+    collect_notes: bool = False,
+) -> tuple[str, str, list[str]]:
+    """Extract English/Chinese titled teachers and special rooms, plus standard code tokens."""
+    working = (seg or "").strip()
+    notes: list[str] = []
+    if not working:
+        return teacher, room, notes
+
+    if not room:
+        m_er = ENG_MULTIWORD_ROOM_RE.search(working)
+        if m_er:
+            room = re.sub(r"\s+", " ", m_er.group(0)).strip()
+            working = (working[:m_er.start()] + " " + working[m_er.end():]).strip()
+
+    if not room:
+        m_zr = ZH_SPECIAL_ROOM_RE.search(working)
+        if m_zr:
+            room = m_zr.group(0).strip()
+            working = (working[:m_zr.start()] + " " + working[m_zr.end():]).strip()
+
+    if not teacher:
+        m_et = ENG_TITLED_TEACHER_RE.search(working)
+        if m_et:
+            teacher = re.sub(r"\s+", " ", m_et.group(0)).strip()
+            working = (working[:m_et.start()] + " " + working[m_et.end():]).strip()
+
+    if not teacher:
+        m_zt = ZH_TEACHER_RE.search(working)
+        if m_zt:
+            teacher = m_zt.group(0).strip()
+            working = (working[:m_zt.start()] + " " + working[m_zt.end():]).strip()
+
+    for tok in working.replace("|", " ").split():
+        up = tok.strip("()[]").upper()
+        if not up or up in KNOWN_TEACHER_SKIP:
+            continue
+        if COMMON_ROOM_RE.match(up) and not room:
+            room = up
+        elif not teacher and re.fullmatch(r"[A-Z][A-Z0-9]{1,5}(?:/[A-Z][A-Z0-9]{1,5})*", up):
+            teacher = up
+        elif "/" in up and any(ch.isdigit() for ch in up) and not room:
+            room = up
+        elif not room and re.fullmatch(r"[A-Z0-9./-]{2,14}", up) and any(ch.isdigit() for ch in up):
+            room = up
+        elif collect_notes:
+            notes.append(tok)
+
+    return teacher, room, notes
 
 
 def _extract_inline_room_overrides(
@@ -486,9 +657,10 @@ def _parse_lesson_cell(
 
     raw_lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw.splitlines() if ln.strip()]
     first_raw = raw_lines[0] if raw_lines else ""
+    first_raw_base = re.sub(r"\s*[\(\[（][^()\[\]（）]*[\)\]）]\s*$", "", first_raw).strip()
     looks_like_elective = (
-        _normalize_group_key(first_raw) in elective_group_keys
-        or bool(ELECTIVE_SLOT_RE.match(first_raw))
+        _normalize_group_key(first_raw_base) in elective_group_keys
+        or bool(ELECTIVE_SLOT_RE.fullmatch(first_raw_base))
     )
 
     cleaned_txt, overrides = _extract_inline_room_overrides(
@@ -503,7 +675,7 @@ def _parse_lesson_cell(
     norm_first = _normalize_group_key(first)
     is_elective_slot = (
         norm_first in elective_group_keys
-        or bool(ELECTIVE_SLOT_RE.match(first))
+        or bool(ELECTIVE_SLOT_RE.fullmatch(first))
     )
 
     if is_elective_slot:
@@ -515,24 +687,18 @@ def _parse_lesson_cell(
             "room_override": overrides,
         }
 
-    # Check single-line token format like 'ENG T02 R301' or 'ENGO T02/T09 R301/R501'
+    subj, first_rem = _extract_subject_and_remainder(first)
+    teacher = ""
+    room = ""
+    extra_notes: list[str] = []
+
     if len(lines) == 1:
-        parts = first.split()
-        subj = parts[0].upper()
-        teacher = ""
-        room = ""
-        for tok in parts[1:]:
-            up = tok.strip("()[]").upper()
-            if not up or up in KNOWN_TEACHER_SKIP:
-                continue
-            if COMMON_ROOM_RE.match(up) and not room:
-                room = up
-            elif not teacher and re.fullmatch(r"[A-Z][A-Z0-9]{1,5}(?:/[A-Z][A-Z0-9]{1,5})*", up):
-                teacher = up
-            elif "/" in up and any(ch.isdigit() for ch in up) and not room:
-                room = up
-            elif not room and re.fullmatch(r"[A-Z0-9./-]{2,14}", up) and any(ch.isdigit() for ch in up):
-                room = up
+        teacher, room, _ = _extract_teacher_room_from_segment(
+            first_rem,
+            teacher=teacher,
+            room=room,
+            collect_notes=False,
+        )
         return {
             "subject": subj,
             "teacher": teacher,
@@ -541,28 +707,24 @@ def _parse_lesson_cell(
             "room_override": overrides,
         }
 
-    # Multi-line cell: usually [Subject, Teacher, Room] or [Subject, Room, Teacher] or [Subject, Teacher/Room]
-    subj = lines[0].split()[0].upper()
-    teacher = ""
-    room = ""
-    extra_notes: list[str] = []
+    # Multi-line cell: parse optional remainder on line 0 plus subsequent teacher/room lines
+    if first_rem:
+        teacher, room, rem_notes = _extract_teacher_room_from_segment(
+            first_rem,
+            teacher=teacher,
+            room=room,
+            collect_notes=True,
+        )
+        extra_notes.extend(rem_notes)
 
     for tok_line in lines[1:]:
-        sub_tokens = tok_line.replace("|", " ").split()
-        for tok in sub_tokens:
-            up = tok.strip("()[]").upper()
-            if not up or up in KNOWN_TEACHER_SKIP:
-                continue
-            if COMMON_ROOM_RE.match(up) and not room:
-                room = up
-            elif not teacher and re.fullmatch(r"[A-Z][A-Z0-9]{1,5}(?:/[A-Z][A-Z0-9]{1,5})*", up):
-                teacher = up
-            elif "/" in up and any(ch.isdigit() for ch in up) and not room:
-                room = up
-            elif not room and re.fullmatch(r"[A-Z0-9./-]{2,14}", up) and any(ch.isdigit() for ch in up):
-                room = up
-            else:
-                extra_notes.append(tok)
+        teacher, room, ln_notes = _extract_teacher_room_from_segment(
+            tok_line,
+            teacher=teacher,
+            room=room,
+            collect_notes=True,
+        )
+        extra_notes.extend(ln_notes)
 
     return {
         "subject": subj,
@@ -586,7 +748,7 @@ def _parse_horizontal_elective_columns(table: list[list[str | None]]) -> dict[st
         cand: dict[int, str] = {}
         for col_idx, cell in enumerate(row):
             txt = re.sub(r"\s+", " ", (cell or "")).strip()
-            if txt and ELECTIVE_SLOT_RE.match(txt):
+            if txt and ELECTIVE_SLOT_RE.fullmatch(txt):
                 cand[col_idx] = _canonical_group_label(txt)
         if len(cand) >= 2:
             header_idx = idx
@@ -654,33 +816,71 @@ def _parse_elective_legend_table(table: list[list[str | None]]) -> dict[str, lis
         if not non_empty:
             continue
         joined_low = " ".join(non_empty).lower()
-        if ("subject" in joined_low or "科目" in joined_low) and ("group" in joined_low or "block" in joined_low or "選修" in joined_low):
+        if ("subject" in joined_low or "科目" in joined_low) and (
+            "group" in joined_low or "block" in joined_low or "選修" in joined_low or "选修" in joined_low
+        ):
             continue
 
         # Detect group name in first non-empty column if it looks like Elective N / Block N / X1
         first = non_empty[0]
-        if re.match(r"^(?:Elective|Block|Opt|X|E)\s*\d+|選修組?\s*[一二三四五1-5]", first, re.I):
-            m_colon = re.match(
-                r"^((?:Elective|Block|Opt|X|E)\s*\d+|選修組?\s*[一二三四五1-5])\s*[:：]\s*(.+)$",
-                first,
-                re.I,
-            )
-            if m_colon:
-                grp_label = _canonical_group_label(m_colon.group(1))
-                rest = " ".join([m_colon.group(2)] + non_empty[1:])
-                for item_str in re.split(r"[,;、]+", rest):
-                    toks = re.findall(r"[A-Za-z0-9./-]+", item_str)
+        m_colon = re.match(
+            rf"^({_LEGEND_GROUP_PREFIX})\s*[:：]\s*(.+)$",
+            first,
+            re.I,
+        )
+        if m_colon:
+            grp_label = _canonical_group_label(m_colon.group(1))
+            rest = " ".join([m_colon.group(2)] + non_empty[1:])
+            for raw_item in re.split(r"[,，;；、]+", rest):
+                item_str = raw_item.strip()
+                if not item_str:
+                    continue
+                subj = ""
+                teacher = ""
+                room = ""
+                m_paren = re.match(r"^(.+?)\s*[\(（\[]([^()（）\[\]]+)[\)）\]]\s*$", item_str)
+                if m_paren:
+                    subj_raw = m_paren.group(1).strip()
+                    subj, _ = _extract_subject_and_remainder(subj_raw)
+                    inner = m_paren.group(2).strip()
+                    if re.search(r"\s+/\s+|\s*\|\s*", inner):
+                        meta_parts = [p.strip() for p in re.split(r"\s+/\s+|\s*\|\s*", inner) if p.strip()]
+                    elif "/" in inner:
+                        meta_parts = [p.strip() for p in inner.split("/", 1) if p.strip()]
+                    else:
+                        meta_parts = [p.strip() for p in inner.split() if p.strip()]
+                    if len(meta_parts) >= 2:
+                        teacher = meta_parts[0].upper() if meta_parts[0].isascii() and not ENG_TITLED_TEACHER_RE.match(meta_parts[0]) else meta_parts[0]
+                        room = meta_parts[1].upper() if meta_parts[1].isascii() and not ENG_MULTIWORD_ROOM_RE.match(meta_parts[1]) else meta_parts[1]
+                    elif len(meta_parts) == 1:
+                        tok0 = meta_parts[0]
+                        if COMMON_ROOM_RE.match(tok0.upper()) or ZH_SPECIAL_ROOM_RE.search(tok0):
+                            room = tok0.upper() if tok0.isascii() else tok0
+                        else:
+                            teacher = tok0.upper() if tok0.isascii() and not ENG_TITLED_TEACHER_RE.match(tok0) else tok0
+                else:
+                    clean_item = re.sub(r"[()（）\[\]|]+|\s+/\s+", " ", item_str)
+                    toks = [t.strip("/·•") for t in clean_item.split() if t.strip("/·•")]
                     if toks:
-                        groups.setdefault(grp_label, []).append(
-                            {
-                                "subject": toks[0].upper(),
-                                "teacher": toks[1].upper() if len(toks) > 1 else "",
-                                "room": toks[2].upper() if len(toks) > 2 else "",
-                            }
-                        )
-                current_group = grp_label
-                continue
+                        subj = toks[0].upper() if toks[0].isascii() else toks[0]
+                        if len(toks) == 2 and "/" in toks[1]:
+                            t_part, r_part = [p.strip() for p in toks[1].split("/", 1)]
+                            teacher = t_part.upper() if t_part.isascii() else t_part
+                            room = r_part.upper() if r_part.isascii() else r_part
+                        else:
+                            if len(toks) > 1:
+                                teacher = toks[1].upper() if toks[1].isascii() else toks[1]
+                            if len(toks) > 2:
+                                room = toks[2].upper() if toks[2].isascii() else toks[2]
+                if subj:
+                    cand_opt = {"subject": subj, "teacher": teacher, "room": room}
+                    groups.setdefault(grp_label, [])
+                    if cand_opt not in groups[grp_label]:
+                        groups[grp_label].append(cand_opt)
+            current_group = grp_label
+            continue
 
+        if ELECTIVE_SLOT_RE.fullmatch(first):
             current_group = _canonical_group_label(first)
             rem = non_empty[1:]
         else:
@@ -832,15 +1032,19 @@ def parse_timetable_tables(
             regular_periods[str(auto_p)] = p_time
             stitched_rows.append((auto_p, p_time, cell_map))
         elif stitched_rows and not meta_text:
+            # Never stitch blank-period Recess/Break/Lunch/Assembly rows onto the previous period!
+            if not cell_map or all(NON_LESSON_RE.search(val) for val in cell_map.values()):
+                continue
             # Continuation sub-row (e.g. subject on row A, teacher/room on row B)
             _, _, prev_cells = stitched_rows[-1]
             for day_num, extra in cell_map.items():
+                if NON_LESSON_RE.search(extra):
+                    continue
                 prev_cells[day_num] = (prev_cells.get(day_num, "") + "\n" + extra).strip()
 
-    # 3. Parse every lesson cell
+    # 3. Parse every lesson cell (deduplicating repeated period numbers per day)
     elective_keys = {_normalize_group_key(k) for k in elective_groups.keys()}
-    grid: dict[str, list[dict[str, Any]]] = {}
-    total_lessons = 0
+    grid_by_day_period: dict[str, dict[int, dict[str, Any]]] = {}
 
     for p_num, p_time, cell_map in stitched_rows:
         for day_num, raw_cell in sorted(cell_map.items()):
@@ -852,9 +1056,9 @@ def parse_timetable_tables(
             if parsed_cell is None:
                 continue
             day_key = str(day_num)
-            grid.setdefault(day_key, [])
-            grid[day_key].append(
-                {
+            day_bucket = grid_by_day_period.setdefault(day_key, {})
+            if p_num not in day_bucket:
+                day_bucket[p_num] = {
                     "period": p_num,
                     "time": p_time,
                     "subject": parsed_cell["subject"],
@@ -863,8 +1067,13 @@ def parse_timetable_tables(
                     "note": parsed_cell["note"],
                     "room_override": parsed_cell["room_override"],
                 }
-            )
-            total_lessons += 1
+
+    grid: dict[str, list[dict[str, Any]]] = {
+        dk: [bucket[p] for p in sorted(bucket.keys())]
+        for dk, bucket in grid_by_day_period.items()
+        if bucket
+    }
+    total_lessons = sum(len(items) for items in grid.values())
 
     if len(grid) < 3 or total_lessons < 6:
         return {
@@ -1236,6 +1445,29 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {"ok": False, "error": "JSON 最外層必須是一個物件 `{...}`。", "template": {}}
 
+    looks_like_calendar_json = bool(
+        data.get("school_name")
+        and "grid" not in data
+        and (
+            isinstance(data.get("holidays"), list)
+            or data.get("academic_year")
+            or isinstance(data.get("weekday_checks"), list)
+            or (
+                isinstance(data.get("cycle_days"), dict)
+                and any(re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(k)) for k in data["cycle_days"].keys())
+            )
+        )
+    )
+    if looks_like_calendar_json:
+        return {
+            "ok": False,
+            "error": (
+                "你貼上的看起來是「學校校曆 JSON」（含 `school_name` / `holidays`），不是「班別課表 JSON」喔！\n"
+                "👉 請改去 **「📅 校曆設定」→「🏫 校曆庫」→「📥 貼校曆 JSON」** 貼上這份資料。"
+            ),
+            "template": {},
+        }
+
     raw_days = data.get("grid") if isinstance(data.get("grid"), dict) else data.get("cycle_days")
     if not isinstance(raw_days, dict) or not raw_days:
         return {
@@ -1255,7 +1487,7 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
             }
         if not (1 <= day_num <= 14):
             return {"ok": False, "error": f"循環日 `{k}` 超出範圍（需介於 1 到 14）。", "template": {}}
-        day_items: list[dict[str, Any]] = []
+        day_by_period: dict[int, dict[str, Any]] = {}
         for idx, item in enumerate(lessons):
             if not isinstance(item, dict) or not item.get("subject"):
                 return {"ok": False, "error": f"Day {day_num} 第 {idx + 1} 項缺少 `subject` 欄位。", "template": {}}
@@ -1266,19 +1498,16 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
             if not (1 <= period <= 16):
                 return {"ok": False, "error": f"Day {day_num} 的節次編號 `{period}` 超出合理範圍（需介於 1 到 16）。", "template": {}}
             overrides = item.get("room_override") if isinstance(item.get("room_override"), dict) else {}
-            day_items.append(
-                {
-                    "period": period,
-                    "time": str(item.get("time", "")),
-                    "subject": str(item["subject"]).strip(),
-                    "teacher": str(item.get("teacher", "")).strip(),
-                    "room": str(item.get("room", "")).strip(),
-                    "note": str(item.get("note", "")).strip(),
-                    "room_override": {str(ok).upper(): str(ov).upper() for ok, ov in overrides.items()},
-                }
-            )
-        day_items.sort(key=lambda x: x["period"])
-        normalized_grid[str(day_num)] = day_items
+            day_by_period[period] = {
+                "period": period,
+                "time": str(item.get("time", "")),
+                "subject": str(item["subject"]).strip(),
+                "teacher": str(item.get("teacher", "")).strip(),
+                "room": str(item.get("room", "")).strip(),
+                "note": str(item.get("note", "")).strip(),
+                "room_override": {str(ok).upper(): str(ov).upper() for ok, ov in overrides.items()},
+            }
+        normalized_grid[str(day_num)] = [day_by_period[p] for p in sorted(day_by_period.keys())]
 
     raw_groups = data.get("elective_groups") or {}
     normalized_groups: dict[str, list[dict[str, str]]] = {}

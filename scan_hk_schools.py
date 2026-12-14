@@ -26,7 +26,7 @@ from typing import Any
 
 from db import TimetableDB
 from schedule_engine import discover_school_ics, get_local_now
-from ssrf_guard import FetchBlockedError, SSRFBlockedError
+from ssrf_guard import FetchBlockedError, SSRFBlockedError, safe_fetch_text
 
 EDB_OPEN_DATA_URL = (
     "https://www.edb.gov.hk/attachment/en/student-parents/sch-info/"
@@ -36,17 +36,8 @@ EDB_OPEN_DATA_URL = (
 
 def fetch_edb_school_entries(level_filter: str = "all") -> list[dict[str, str]]:
     """Fetch and deduplicate official HK Primary/Secondary school websites from EDB open data."""
-    req = urllib.request.Request(
-        EDB_OPEN_DATA_URL,
-        headers={
-            "User-Agent": (
-                "HKCycleTimetableBot/1.0 "
-                "(+https://github.com/cdopkr114/hk-cycle-timetable-bot)"
-            )
-        },
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        rows = json.loads(resp.read().decode("utf-8-sig"))
+    res = safe_fetch_text(EDB_OPEN_DATA_URL, timeout=30, max_bytes=12 * 1024 * 1024)
+    rows = json.loads(res.body.lstrip("\ufeff"))
 
     allowed_levels = {
         "all": {"SECONDARY", "PRIMARY"},

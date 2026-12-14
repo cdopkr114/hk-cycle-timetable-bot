@@ -6,7 +6,9 @@ Shared lightweight UI helpers and owner-scoped base view for the /setup wizard s
 
 from __future__ import annotations
 
+import logging
 import os
+import secrets
 import urllib.parse
 from typing import Any
 
@@ -15,6 +17,65 @@ import discord
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, tr
 from ui_embeds import build_setup_dashboard_embed
+
+_UI_LOGGER = logging.getLogger(__name__)
+
+
+def resolve_locale_lang(interaction: Any) -> str:
+    """Map Discord interaction.locale (e.g. 'en-US', 'zh-CN', 'zh-TW') to zh-Hant / zh-Hans / en."""
+    raw = str(getattr(interaction, "locale", "") or "").strip().lower()
+    if raw.startswith("en"):
+        return "en"
+    if raw in ("zh-cn", "zh_cn", "zh-sg", "zh_sg", "zh-hans"):
+        return "zh-Hans"
+    return "zh-Hant"
+
+
+async def handle_ui_error(
+    db: TimetableDB | None,
+    interaction: discord.Interaction | Any,
+    error: Exception,
+    *,
+    source: str = "UI",
+) -> str:
+    """
+    Sanitized UI error handler: logs traceback with a short tracking ID to stderr/logging
+    and sends a friendly localized error message without leaking raw Python details.
+    """
+    err_id = f"ERR-{secrets.token_hex(2).upper()}"
+    _UI_LOGGER.error(
+        "[%s] %s failed (%s): %s",
+        err_id,
+        source,
+        type(error).__name__,
+        error,
+        exc_info=(type(error), error, error.__traceback__),
+    )
+    lang = "zh-Hant"
+    try:
+        uid = str(getattr(getattr(interaction, "user", None), "id", "") or "")
+        user = db.get_user(uid) if (db is not None and uid) else None
+        if user and user.get("language"):
+            lang = normalize_lang(user["language"])
+        else:
+            lang = resolve_locale_lang(interaction)
+    except Exception:
+        lang = resolve_locale_lang(interaction)
+
+    msg = tr(
+        lang,
+        f"⚠️ 操作時發生暫時性錯誤（追蹤碼 `{err_id}`），請稍後重試或重新輸入 `/setup`／`/timetable`！",
+        f"⚠️ Something went wrong (Ref `{err_id}`). Please try again or run `/setup` / `/timetable`!",
+    )
+    is_ephemeral = getattr(interaction, "guild", None) is not None
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=is_ephemeral)
+        else:
+            await interaction.response.send_message(msg, ephemeral=is_ephemeral)
+    except discord.HTTPException:
+        pass
+    return err_id
 
 
 def _sanitize_share_url(raw_url: str) -> str:
@@ -152,15 +213,20 @@ def build_share_bot_payload(
     return ("" if public_card else copy_text), embed, links
 
 
-def _user_lang(db: TimetableDB, user_id: str) -> str:
+def _user_lang(db: TimetableDB, user_id: str, *, fallback_lang: str | None = None) -> str:
     user = db.get_user(str(user_id))
-    return normalize_lang((user or {}).get("language"))
+    return normalize_lang((user or {}).get("language") or fallback_lang)
 
 
-def _dashboard_for_user(db: TimetableDB, user_id: str) -> tuple[discord.Embed, dict[str, Any] | None]:
+def _dashboard_for_user(
+    db: TimetableDB,
+    user_id: str,
+    *,
+    lang_override: str | None = None,
+) -> tuple[discord.Embed, dict[str, Any] | None]:
     user = db.get_user(user_id)
     school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-    return build_setup_dashboard_embed(user, school), user
+    return build_setup_dashboard_embed(user, school, lang_override=lang_override), user
 
 
 class _OwnerScopedSubMenu(discord.ui.View):
@@ -188,6 +254,9 @@ class _OwnerScopedSubMenu(discord.ui.View):
             )
             return False
         return True
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source=type(self).__name__)
 
     async def _go_home(self, interaction: discord.Interaction) -> None:
         from ui_setup import SetupDashboardView

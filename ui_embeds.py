@@ -34,6 +34,58 @@ def _add_clamped_field(embed: discord.Embed, *, name: str, value: str, inline: b
     embed.add_field(name=safe_name, value=safe_val, inline=inline)
 
 
+def _enforce_embed_budget(embed: discord.Embed, max_total: int = 5900) -> discord.Embed:
+    """Guarantee total Embed character count never exceeds Discord's 6000-char limit."""
+    if len(embed) <= max_total:
+        return embed
+
+    # 1. Trim description first if it's long
+    if embed.description and len(embed.description) > 200:
+        excess = len(embed) - max_total
+        target_desc = max(200, len(embed.description) - excess)
+        embed.description = _clamp(embed.description, target_desc)
+    if len(embed) <= max_total:
+        return embed
+
+    # 2. Shrink field values proportionally while keeping at least 60 chars per field
+    if embed.fields:
+        for _ in range(4):
+            if len(embed) <= max_total:
+                break
+            excess = len(embed) - max_total
+            val_lens = [len(f.value or "") for f in embed.fields]
+            reducible = sum(max(0, ln - 60) for ln in val_lens)
+            if reducible <= 0:
+                break
+            for idx, f in enumerate(list(embed.fields)):
+                cur_len = len(f.value or "")
+                avail = max(0, cur_len - 60)
+                if avail <= 0:
+                    continue
+                cut = max(1, int((excess * avail) / reducible) + 1)
+                new_len = max(60, cur_len - cut)
+                embed.set_field_at(idx, name=f.name, value=_clamp(f.value or "", new_len), inline=f.inline)
+    if len(embed) <= max_total:
+        return embed
+
+    # 3. Last-resort fallback: drop trailing fields until safely within budget
+    while len(embed) > max_total and len(embed.fields) > 1:
+        embed.remove_field(len(embed.fields) - 1)
+    if len(embed) > max_total and embed.description:
+        excess = len(embed) - max_total
+        embed.description = _clamp(embed.description, max(0, len(embed.description) - excess))
+    if len(embed) > max_total and embed.fields:
+        excess = len(embed) - max_total
+        last = embed.fields[-1]
+        embed.set_field_at(
+            len(embed.fields) - 1,
+            name=last.name,
+            value=_clamp(last.value or "", max(1, len(last.value or "") - excess)),
+            inline=last.inline,
+        )
+    return embed
+
+
 def _format_lesson_row(
     lesson: dict[str, Any],
     config: dict[str, Any],
@@ -41,13 +93,15 @@ def _format_lesson_row(
     live_status: dict[str, Any] | None = None,
     lang: str = "zh-Hant",
 ) -> str:
+    norm = normalize_lang(lang)
     subjects_cfg = config.get("subjects") or {}
     homeroom = (config.get("student") or {}).get("homeroom", "")
-    subj = lesson["subject"]
-    meta = lookup_subject_meta(subj, subjects_cfg, lang=lang)
-    zh = meta.get("name", subj)
+    subj = str(lesson["subject"] or "")
+    disp_subj = to_zh_hans(subj) if norm == "zh-Hans" else subj
+    meta = lookup_subject_meta(subj, subjects_cfg, lang=norm)
+    zh = meta.get("name", disp_subj)
     emoji = meta.get("emoji", "📘")
-    zh_part = f" {zh}" if zh and zh.upper() != subj.upper() else ""
+    zh_part = f" {zh}" if zh and to_zh_hans(zh).upper() != to_zh_hans(disp_subj).upper() else ""
     room = lesson.get("room", "")
     teacher = lesson.get("teacher", "")
     room_badge = f"**`📍{room}`**" if room and room != homeroom else (f"`{room}`" if room else "")
@@ -65,7 +119,7 @@ def _format_lesson_row(
             and (live_status.get("wait_min") or 999) <= 90
         ):
             live_prefix = "⏭️ "
-    return f"{live_prefix}`{p_badge}` {emoji} **{subj}**{zh_part}{room_part}{teacher_part}"
+    return f"{live_prefix}`{p_badge}` {emoji} **{disp_subj}**{zh_part}{room_part}{teacher_part}"
 
 
 def _localize_bell_label(raw_label: str, fallback_zh: str, fallback_en: str, lang: str) -> str:
@@ -168,10 +222,12 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         )
         embed.set_author(name=author_line)
 
+        today_iso = str(payload.get("today_iso") or "")
         for idx, info in enumerate(days_list[:10]):
             short_d = info["date"][5:]
             wd = info["weekday"]
-            today_mark = tr(lang, " · 今天", " · Today") if idx == 0 else ""
+            is_today = (info["date"] == today_iso) if today_iso else (idx == 0)
+            today_mark = tr(lang, " · 今天", " · Today") if is_today else ""
 
             if info["cycle_day"]:
                 has_pe = any(is_pe_subject(x["subject"]) for x in info["lessons"])
@@ -198,24 +254,26 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
 
             val_lines: list[str] = [f"📌 {_clamp(ev, 160)}" for ev in info["events"][:2]]
             if info["lessons"]:
-                val_lines.append(f"📚 {compact_lesson_chain(info['lessons'], subjects_cfg)}")
+                val_lines.append(f"📚 {compact_lesson_chain(info['lessons'], subjects_cfg, lang=lang)}")
             if not val_lines:
                 val_lines.append(tr(lang, "🛏️ 休息日", "🛏️ Rest Day"))
 
             hdr = f"{icon} {short_d} ({wd}{today_mark}) | {tag_txt}" if lang == "en" else f"{icon} {short_d}（{wd}{today_mark}）｜ {tag_txt}"
             _add_clamped_field(embed, name=hdr, value="\n".join(val_lines), inline=False)
 
+        start_iso = str(payload.get("start_date") or "")
+        week_cursor = f"📆 {start_iso} · " if start_iso else ""
         embed.set_footer(
             text=_clamp(
                 tr(
                     lang,
-                    f"🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換",
-                    f"🌐 {payload.get('synced_at_local', 'Unknown')} · Use menu below to switch",
+                    f"{week_cursor}🌐 {payload.get('synced_at_local', '未知')} · 下方拉表可隨時切換",
+                    f"{week_cursor}🌐 {payload.get('synced_at_local', 'Unknown')} · Use menu below to switch",
                 ),
                 512,
             )
         )
-        return embed
+        return _enforce_embed_budget(embed)
 
     if kind == "cycle":
         day_num = int(payload["cycle_day"])
@@ -269,7 +327,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
                 512,
             )
         )
-        return embed
+        return _enforce_embed_budget(embed)
 
     # Single-day card
     info = payload["info"]
@@ -366,14 +424,31 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     if isinstance(live_status, dict) and live_status.get("banner"):
         desc_parts.append(str(live_status["banner"]))
 
+    off_cfg = school_cfg.get("offline_config") or {}
+    cal_mode_cfg = school_cfg.get("calendar_mode", "")
+    needs_calibration = bool(
+        (school_cfg.get("school_key") or school_cfg.get("name"))
+        and cal_mode_cfg in ("offline", "odd_even")
+        and not off_cfg.get("anchor_date")
+        and not cfg.get("calibration")
+    )
     if payload.get("not_found"):
-        desc_parts.append(
-            tr(
-                lang,
-                "🌴 未來 60 天內暫無常規循環上課日（或尚未設定學校校曆，可輸入 `/setup` 設定）。",
-                "🌴 No regular school days found in the next 60 days (or calendar not set yet — run `/setup`).",
+        if needs_calibration:
+            desc_parts.append(
+                tr(
+                    lang,
+                    "🌀 **尚未校準基準循環日！** 你已綁定循環周／單雙周校曆，只需點下方 **「🌀 校準」** 設定一次今天是 `Day X`（或 `Week A/B`），即可自動推算全年課表！",
+                    "🌀 **Calibration needed!** Tap **`🌀 Calibrate`** below once to set today's `Day X` (or `Week A/B`) and unlock automatic cycle calculation!",
+                )
             )
-        )
+        else:
+            desc_parts.append(
+                tr(
+                    lang,
+                    "🌴 未來 60 天內暫無常規循環上課日（或尚未設定學校校曆，可輸入 `/setup` 設定）。",
+                    "🌴 No regular school days found in the next 60 days (or calendar not set yet — run `/setup`).",
+                )
+            )
 
     if info["events"]:
         desc_parts.append("\n".join(f"> 📌 **{_clamp(ev, 200)}**" for ev in info["events"][:8]))
@@ -481,7 +556,13 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             )
         else:
             cal_mode = (cfg.get("school") or {}).get("calendar_mode", "offline")
-            if cal_mode == "ics":
+            if needs_calibration:
+                rest_msg = tr(
+                    lang,
+                    "請點下方 **「🌀 校準」** 設定今天是 Day 幾（或 Week A/B），馬上開始自動推算；也可點 `🔎 查日期` 輸入 `Day 1` 先預覽課表。",
+                    "Tap **`🌀 Calibrate`** below to set today's Day X (or Week A/B), or tap `🔎 Lookup` and enter `Day 1` to preview.",
+                )
+            elif cal_mode == "ics":
                 rest_msg = tr(
                     lang,
                     "暫無常規課表，可在下方拉表「🔄 刷新官網校曆」、點 `🔎 查日期` 輸入 `Day 1`，或用 `🌀 校準` 設定基準日。",
@@ -505,17 +586,26 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             512,
         )
     )
-    return embed
+    return _enforce_embed_budget(embed)
 
 
 def build_setup_dashboard_embed(
     user: dict[str, Any] | None,
     school: dict[str, Any] | None,
+    *,
+    lang_override: str | None = None,
 ) -> discord.Embed:
     """Build the private /setup dashboard checklist embed in zh-Hant / zh-Hans / en."""
-    lang = normalize_lang((user or {}).get("language"))
+    lang = normalize_lang((user or {}).get("language") or lang_override)
     has_school = school is not None
-    has_timetable = bool(user and (user.get("cycle_days") or (user.get("raw_class_template") or {}).get("grid")))
+    non_empty_days = sum(1 for v in ((user or {}).get("cycle_days") or {}).values() if v)
+    has_timetable = bool(
+        user
+        and (
+            non_empty_days > 0
+            or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
+        )
+    )
     has_electives = bool(
         has_timetable
         and user
@@ -569,8 +659,8 @@ def build_setup_dashboard_embed(
         + (
             tr(
                 lang,
-                f"{_clamp(user['class_name'] or '已匯入', 30)}（班房 `{_clamp(user['homeroom'] or '未指定', 20)}` · 共 {len(user.get('cycle_days') or {})} 天{bell_part}）",
-                f"{_clamp(user['class_name'] or 'Imported', 30)} (Room `{_clamp(user['homeroom'] or 'N/A', 20)}` · {len(user.get('cycle_days') or {})} days{bell_part})",
+                f"{_clamp(user['class_name'] or '已匯入', 30)}（班房 `{_clamp(user['homeroom'] or '未指定', 20)}` · 共 {non_empty_days} 天{bell_part}）",
+                f"{_clamp(user['class_name'] or 'Imported', 30)} (Room `{_clamp(user['homeroom'] or 'N/A', 20)}` · {non_empty_days} days{bell_part})",
             )
             if has_timetable
             else tr(
@@ -660,4 +750,4 @@ def build_setup_dashboard_embed(
             "🔒 Zero chat logging · HK Primary & Secondary · 繁體 / 简体 / English",
         )
     )
-    return embed
+    return _enforce_embed_budget(embed)
