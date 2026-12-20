@@ -33,7 +33,8 @@ from schedule_engine import (
     get_local_now,
     sync_school_calendar,
 )
-from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
+from ui_class_admin import ClassAdminDashboardView, resolve_class_console_state
+from ui_embeds import build_class_admin_embed, build_setup_dashboard_embed, build_timetable_embed
 from ui_setup import (
     CalibrationModal,
     CalibrationView,
@@ -60,6 +61,7 @@ SLASH_EN_TRANSLATIONS: dict[str, str] = {
     "timetable_desc": "Live school calendar & timetable card (next school day by default; private in servers)",
     "calibrate_desc": "🌀 Calibrate Cycle Day / Week A-B after typhoon, rainstorm, or special suspension",
     "share_desc": "📣 Share this HK school timetable bot with classmates (1-tap User Install & server invite)",
+    "class_desc": "🏫 B2C2B Class Sync Console: manage once, sync timetable & typhoon calibration to all classmates",
     # /timetable parameter names (must be lowercase, <= 32 chars, no spaces)
     "param_option_name": "option",
     "param_custom_name": "date",
@@ -960,6 +962,33 @@ class TimetableBotClient(discord.Client):
                     public_card=False,
                     lang_override=lang,
                 ),
+                ephemeral=(not is_bot_dm(interaction)),
+            )
+
+        @self.tree.command(
+            name="class",
+            description=app_commands.locale_str(
+                "🏫 B2C2B 班別同步控制台：一次設定全班同步、停課校準廣播與部署統計",
+                key="class_desc",
+            ),
+        )
+        @app_commands.allowed_installs(guilds=True, users=True)
+        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+        async def slash_class(interaction: discord.Interaction) -> None:
+            uid = str(interaction.user.id)
+            lang = _resolve_interaction_lang(db, interaction)
+            if not self._is_channel_allowed(interaction):
+                await interaction.response.send_message(
+                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
+                    ephemeral=True,
+                )
+                return
+            role, metrics = resolve_class_console_state(db, uid)
+            embed = build_class_admin_embed(metrics, role=role, lang=lang)
+            view = ClassAdminDashboardView(db, cooldowns, uid)
+            await interaction.response.send_message(
+                embed=embed,
+                view=view,
                 ephemeral=(not is_bot_dm(interaction)),
             )
 

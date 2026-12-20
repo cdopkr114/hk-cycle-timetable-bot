@@ -2019,6 +2019,17 @@ def build_user_schedule_payload(
     if user is None or (not user.get("school_key") and not has_lessons):
         return {"kind": "unconfigured", "language": normalize_lang((user or {}).get("language"))}, None
 
+    # Lazy self-healing sync if the user belongs to a managed class with a newer published version
+    managed_cls: dict[str, Any] | None = None
+    mc_id = str(user.get("managed_class_id") or "").strip()
+    if mc_id:
+        managed_cls = db.get_managed_class(mc_id)
+        if managed_cls is not None and int(user.get("synced_class_version") or 0) < int(managed_cls["version"]):
+            from class_sync_service import sync_member_to_class
+
+            sync_member_to_class(db, discord_user_id, managed_cls)
+            user = db.get_user(discord_user_id) or user
+
     school = db.get_school(user["school_key"]) if user.get("school_key") else None
     runtime_cfg = build_runtime_user_config(user, school)
     lang = runtime_cfg["language"]
@@ -2066,4 +2077,17 @@ def build_user_schedule_payload(
         else ("timetable_only" if has_lessons else "unconfigured")
     )
     payload["has_live_ics"] = has_live_ics
+    if managed_cls is not None:
+        if payload.get("kind") != "error":
+            db.increment_managed_class_query_count(managed_cls["class_id"])
+        payload["class_sync"] = {
+            "class_id": managed_cls["class_id"],
+            "class_name": managed_cls.get("class_name") or "",
+            "version": int(managed_cls["version"]),
+            "last_change_note": managed_cls.get("last_change_note") or "",
+            "updated_at": managed_cls.get("updated_at") or "",
+            "calibration_from_class": bool(
+                user.get("calibration_source") == "class" and user.get("calibration")
+            ),
+        }
     return payload, runtime_cfg

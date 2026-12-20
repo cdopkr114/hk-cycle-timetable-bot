@@ -1046,7 +1046,7 @@ class ShareCodeRedeemModal(discord.ui.Modal):
         self.lang = lang
 
         self.code_input = discord.ui.TextInput(
-            placeholder=tr(lang, "例如：HK-7F3K9A", "e.g. HK-7F3K9A"),
+            placeholder=tr(lang, "例如：HK-7F3K9A 或 CLS-7F3K9A", "e.g. HK-7F3K9A or CLS-7F3K9A"),
             required=True,
             max_length=20,
         )
@@ -1059,7 +1059,48 @@ class ShareCodeRedeemModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        redeemed = self.db.redeem_share_code(self.code_input.value)
+        raw_code = self.code_input.value.strip()
+        if raw_code.upper().startswith("CLS-"):
+            from class_sync_service import join_managed_class
+
+            joined = join_managed_class(self.db, self.user_id, raw_code)
+            if joined is None:
+                await interaction.response.send_message(
+                    tr(
+                        lang,
+                        "⚠️ 找不到這個班別同步代碼，或該代碼已輪換／班別已解散。",
+                        "⚠️ Class join code not found, rotated, or class disbanded.",
+                    ),
+                    ephemeral=True,
+                )
+                return
+            cls = joined["class"]
+            if joined["needs_elective_picker"]:
+                await interaction.response.edit_message(
+                    content=tr(
+                        lang,
+                        f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！**\n"
+                        "👇 請點選**你自己的選修科目**，日後班別更新會自動保留你的選擇：",
+                        f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!**\n"
+                        "👇 Pick **your own electives** (preserved automatically across future updates):",
+                    ),
+                    embed=None,
+                    view=ElectivePickerView(self.db, self.user_id, joined["template"], self.cooldowns),
+                )
+            else:
+                embed, _ = _dashboard_for_user(self.db, self.user_id)
+                await interaction.response.edit_message(
+                    content=tr(
+                        lang,
+                        f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！** 日後課表與停課校準會自動同步，隨時敲 `/timetable` 查課表！",
+                        f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!** Future timetable & calibration updates sync automatically.",
+                    ),
+                    embed=embed,
+                    view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+                )
+            return
+
+        redeemed = self.db.redeem_share_code(raw_code)
         if redeemed is None:
             await interaction.response.send_message(
                 tr(
@@ -3010,9 +3051,11 @@ class MoreMenuView(_OwnerScopedSubMenu):
             description=tr(
                 lang,
                 "**長按本訊息 → 點「複製文字」**，即可只複製上方純分享碼傳給同班同學（**不含你個人的選修或隱私**）！\n"
-                f"同學收到後敲 `/setup` → 點 **「🔗 輸分享碼」** 貼上 `{code}` 即可 10 秒套用。",
+                f"同學收到後敲 `/setup` → 點 **「🔗 輸分享碼」** 貼上 `{code}` 即可 10 秒套用。\n"
+                "💡 想之後改課表或颱風校準自動同步給全班？改用 **`/class`** 發布託管班別加入碼（`CLS-XXXXXX`）！",
                 "**Long-press this message → Copy Text** to copy ONLY the code above for your classmates (**never includes your personal electives or private info**).\n"
-                f"They can run `/setup` → **`🔗 Share Code`** and paste `{code}` to apply in 10 seconds!",
+                f"They can run `/setup` → **`🔗 Share Code`** and paste `{code}` to apply in 10 seconds!\n"
+                "💡 Want future timetable or typhoon calibration updates to auto-sync? Use **`/class`** to publish a managed class (`CLS-XXXXXX`)!",
             ),
             color=0x22C55E,
         )

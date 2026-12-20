@@ -160,6 +160,34 @@ def _format_lesson_row(
     return f"{live_prefix}`{p_badge}` {emoji} **{disp_subj}**{zh_part}{room_part}{teacher_part}"
 
 
+def _localize_class_note(raw_note: str, lang: str) -> str:
+    """Dynamically localize system-generated B2C2B class change notes across zh-Hant/zh-Hans/en."""
+    s = str(raw_note or "").strip()
+    if not s:
+        return ""
+    norm = normalize_lang(lang)
+    if norm == "en":
+        if s == "初始班別課表已發布":
+            return "Initial class timetable published"
+        if s == "全班已恢復跟隨學校原校曆":
+            return "Reset to original school calendar"
+        if s == "由班別部署包匯入建立":
+            return "Deployed from class pack"
+        if s == "全班停課標記已更新":
+            return "Class suspension dates updated"
+        m_upd = re.fullmatch(r"班別課表已更新至\s*v(\d+)", s)
+        if m_upd:
+            return f"Class timetable updated to v{m_upd.group(1)}"
+        m_cal = re.fullmatch(r"全班統一校準[：:]\s*(\d{4}-\d{2}-\d{2})\s*起為\s*(.+)", s)
+        if m_cal:
+            return f"Class-wide calibration: {m_cal.group(2).strip()} from {m_cal.group(1)}"
+        m_susp = re.fullmatch(r"全班特別停課標記[：:]\s*(.+)", s)
+        if m_susp:
+            return f"Class suspended date(s): {m_susp.group(1).strip()}"
+        return s
+    return to_zh_hans(s) if norm == "zh-Hans" else s
+
+
 def _localize_bell_label(raw_label: str, fallback_zh: str, fallback_en: str, lang: str) -> str:
     norm = normalize_lang(lang)
     if norm == "en":
@@ -459,12 +487,18 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             desc_parts.append(tr(lang, "🗓️ **當前使用固定單雙周引擎**（Week A / Week B · 假期不順延）", "🗓️ **Using Odd/Even Week Engine** (Week A / B · fixed weekdays)"))
 
     meta_badges: list[str] = []
+    cls_sync = payload.get("class_sync") if isinstance(payload.get("class_sync"), dict) else None
     if rel_label and rel_label not in prefix:
         meta_badges.append(f"🕒 **{rel_label}**")
     if info["cycle_day"]:
         meta_badges.append(f"🏷️ `{slot_label}`")
+    if cls_sync:
+        meta_badges.append(f"🏫 `v{cls_sync['version']}`")
     if info.get("calibration_applied"):
-        meta_badges.append(tr(lang, "🌀 **已套用颱風/手動校準**", "🌀 **Typhoon / Manual Calibration**"))
+        if cls_sync and cls_sync.get("calibration_from_class"):
+            meta_badges.append(tr(lang, "🌀 **已套用班別統一校準**", "🌀 **Class-Wide Calibration**"))
+        else:
+            meta_badges.append(tr(lang, "🌀 **已套用颱風/手動校準**", "🌀 **Typhoon / Manual Calibration**"))
     if info["is_compressed"]:
         meta_badges.append(tr(lang, "⏱️ **壓縮時間表**", "⏱️ **Compressed Timetable**"))
     if info["is_exam"]:
@@ -473,6 +507,15 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         meta_badges.append(tr(lang, "🛏️ **假期**", "🛏️ **Holiday**"))
     if meta_badges:
         desc_parts.append((" | " if lang == "en" else " ｜ ").join(meta_badges))
+    if cls_sync and cls_sync.get("last_change_note"):
+        note_loc = _localize_class_note(str(cls_sync["last_change_note"]), lang)
+        desc_parts.append(
+            tr(
+                lang,
+                f"> 📢 **班別同步更新 (v{cls_sync['version']})**：{_clamp(note_loc, 160)}",
+                f"> 📢 **Class Sync Update (v{cls_sync['version']})**: {_clamp(note_loc, 160)}",
+            )
+        )
 
     live_status = payload.get("live_status")
     if isinstance(live_status, dict) and live_status.get("banner"):
@@ -775,6 +818,16 @@ def build_setup_dashboard_embed(
                     f"🌀 **Calibration active**: `{cal_val}` from `{cal.get('anchor_date')}`",
                 )
             )
+    if user and user.get("managed_class_id"):
+        mc_id = str(user["managed_class_id"])
+        mc_ver = int(user.get("synced_class_version") or 0)
+        lines.append(
+            tr(
+                lang,
+                f"🏫 **班別同步**：`{mc_id}`（`v{mc_ver}` · 可用 `/class` 管理或退出）",
+                f"🏫 **Class Sync**: `{mc_id}` (`v{mc_ver}` · run `/class` to manage or leave)",
+            )
+        )
 
     if user is None:
         hint_line = tr(
@@ -810,6 +863,158 @@ def build_setup_dashboard_embed(
             lang,
             "🔒 僅儲存必要課表設定 · 支援小學／中學 · 繁體／简体／English",
             "🔒 Zero chat logging · HK Primary & Secondary · 繁體 / 简体 / English",
+        )
+    )
+    return _enforce_embed_budget(embed)
+
+
+def build_class_admin_embed(
+    metrics: dict[str, Any] | None,
+    *,
+    role: str,
+    lang: str = "zh-Hant",
+) -> discord.Embed:
+    """Build the trilingual B2C2B /class management & sync console embed (zero student PII)."""
+    norm = normalize_lang(lang)
+
+    def _cal_summary(cal_obj: dict[str, Any] | None) -> str:
+        if not cal_obj:
+            return tr(norm, "無（跟隨原校曆）", "None (following school calendar)")
+        if cal_obj.get("anchor_week"):
+            return tr(
+                norm,
+                f"自 `{cal_obj.get('anchor_date')}` 起為 `Week {cal_obj['anchor_week']}`",
+                f"`Week {cal_obj['anchor_week']}` from `{cal_obj.get('anchor_date')}`",
+            )
+        if cal_obj.get("anchor_day"):
+            return tr(
+                norm,
+                f"自 `{cal_obj.get('anchor_date')}` 起為 `Day {cal_obj['anchor_day']}`",
+                f"`Day {cal_obj['anchor_day']}` from `{cal_obj.get('anchor_date')}`",
+            )
+        susp = list(cal_obj.get("suspended_dates") or [])
+        span = f"{susp[0]}..{susp[-1]}" if len(susp) > 1 else (susp[0] if susp else "—")
+        return tr(norm, f"停課標記 `{span}`", f"Suspended `{span}`")
+
+    if role == "manager" and metrics is not None:
+        cls_name = metrics.get("class_name") or metrics["class_id"]
+        sch_name = metrics.get("school_name") or tr(norm, "未綁定學校", "No School Bound")
+        note_raw = str(metrics.get("last_change_note") or "").strip()
+        note_loc = _localize_class_note(note_raw, norm) if note_raw else "—"
+        mode_map = {
+            "ics": tr(norm, "官網 .ics", "Live .ics"),
+            "hybrid": tr(norm, "混合 .ics", "Hybrid .ics"),
+            "offline": tr(norm, "離線循環周", "Offline Cycle"),
+            "odd_even": tr(norm, "單雙周 A/B", "Odd/Even A/B"),
+            "weekly": tr(norm, "固定星期一至五", "Fixed Mon–Fri"),
+            "snapshot": tr(norm, "校曆快照", "Snapshot"),
+        }
+        mode_txt = mode_map.get(str(metrics.get("calendar_mode") or "offline"), str(metrics.get("calendar_mode") or "offline"))
+        embed = discord.Embed(
+            title=_clamp(
+                tr(norm, f"🏫 B2C2B 班別同步控制台 — {cls_name}", f"🏫 B2C2B Class Sync Console — {cls_name}"),
+                256,
+            ),
+            description=_clamp(
+                tr(
+                    norm,
+                    f"管理者只需維護一份校曆與班別課表，全班輸入加入碼即可同步更新，**並保留各人個人選修科與提醒**！\n\n"
+                    f"• 🔑 加入碼：`{metrics['join_code']}`　｜　版本：`v{metrics['version']}`\n"
+                    f"• 🏫 學校／模式：**{_clamp(sch_name, 60)}**（{mode_txt}）\n"
+                    f"• 🌀 全班統一校準：{_cal_summary(metrics.get('class_calibration'))}\n"
+                    f"• 📢 最新變更說明：{_clamp(note_loc, 160)}",
+                    f"Maintain one school calendar & class timetable — classmates join once and stay synced while **keeping their own electives and reminders**!\n\n"
+                    f"• 🔑 Join Code: `{metrics['join_code']}` | Version: `v{metrics['version']}`\n"
+                    f"• 🏫 School / Mode: **{_clamp(sch_name, 60)}** ({mode_txt})\n"
+                    f"• 🌀 Class Calibration: {_cal_summary(metrics.get('class_calibration'))}\n"
+                    f"• 📢 Latest Update: {_clamp(note_loc, 160)}",
+                ),
+                3500,
+            ),
+            color=0x22C55E,
+        )
+        _add_clamped_field(
+            embed,
+            name=tr(norm, "📊 B 端部署效益（匿名聚合統計）", "📊 Aggregate Deployment Metrics"),
+            value=tr(
+                norm,
+                f"• 目前同步人數：**`{metrics['active_members']}`** 人\n"
+                f"• 已省去重複設定：**`{metrics['avoided_duplicate_setups']}`** 次\n"
+                f"• 累計加入／推送：`{metrics['total_joins']}` 次加入 · `{metrics['sync_push_count']}` 次同步推送\n"
+                f"• 累計課表查詢：`{metrics['query_count']}` 次",
+                f"• Active synced students: **`{metrics['active_members']}`**\n"
+                f"• Avoided duplicate setups: **`{metrics['avoided_duplicate_setups']}`**\n"
+                f"• Total joins / sync pushes: `{metrics['total_joins']}` joins · `{metrics['sync_push_count']}` pushes\n"
+                f"• Anonymous timetable queries: `{metrics['query_count']}`",
+            ),
+            inline=False,
+        )
+        embed.set_footer(
+            text=tr(
+                norm,
+                "🔒 僅顯示匿名聚合統計，絕不暴露學生名單或個人選修 · MIT 開源核心",
+                "🔒 Aggregate stats only — never exposes student identities or electives · MIT Open Source",
+            )
+        )
+        return _enforce_embed_budget(embed)
+
+    if role == "member" and metrics is not None:
+        cls_name = metrics.get("class_name") or metrics["class_id"]
+        sch_name = metrics.get("school_name") or tr(norm, "未綁定學校", "No School Bound")
+        note_raw = str(metrics.get("last_change_note") or "").strip()
+        note_loc = _localize_class_note(note_raw, norm) if note_raw else "—"
+        embed = discord.Embed(
+            title=_clamp(
+                tr(norm, f"🏫 已連結班別同步 — {cls_name}", f"🏫 Synced Class — {cls_name}"),
+                256,
+            ),
+            description=_clamp(
+                tr(
+                    norm,
+                    f"你的課表會隨班別管理者發布的更新自動同步，同時**完全保留你自己的選修科、自訂提醒與語言偏好**！\n\n"
+                    f"• 🔑 班別代碼：`{metrics['class_id']}`　｜　版本：`v{metrics['version']}`\n"
+                    f"• 🏫 學校：**{_clamp(sch_name, 60)}**\n"
+                    f"• 🌀 全班校準：{_cal_summary(metrics.get('class_calibration'))}\n"
+                    f"• 📢 最新變更：{_clamp(note_loc, 160)}",
+                    f"Your core timetable stays synced automatically with your class manager while **preserving your own electives, reminders, and language**!\n\n"
+                    f"• 🔑 Class ID: `{metrics['class_id']}` | Version: `v{metrics['version']}`\n"
+                    f"• 🏫 School: **{_clamp(sch_name, 60)}**\n"
+                    f"• 🌀 Class Calibration: {_cal_summary(metrics.get('class_calibration'))}\n"
+                    f"• 📢 Latest Update: {_clamp(note_loc, 160)}",
+                ),
+                3500,
+            ),
+            color=0x5865F2,
+        )
+        embed.set_footer(
+            text=tr(
+                norm,
+                "💡 退出同步後仍會完整保留你的個人課表 · 零個人私隱外洩",
+                "💡 Leaving sync keeps your full personal timetable intact · Privacy-first",
+            )
+        )
+        return _enforce_embed_budget(embed)
+
+    embed = discord.Embed(
+        title=tr(norm, "🏫 B2C2B 班別同步控制台", "🏫 B2C2B Class Sync Console"),
+        description=tr(
+            norm,
+            "「**一次設定、全班同步**」——把重複設定和群組人手提醒交給平台統一處理：\n\n"
+            "1️⃣ **班別／學校管理者**：先用 `/setup` 設好校曆與課表，再點下方 **「🚀 發布託管班別」** 生成 `CLS-XXXXXX` 加入碼；日後改課表或颱風停課校準可一鍵推送給全班。\n"
+            "2️⃣ **同學加入**：輸入 `CLS-XXXXXX` 即可自動跟隨最新課表，並**保留各自的選修科與提醒**。\n"
+            "3️⃣ **學校自建部署**：支援匯出／匯入零個人資料的 `b2c2b_class_pack_v1` 部署包，搭配 MIT 開源核心自由審查。",
+            "**Set up once, sync the whole class** — remove duplicate setup and manual group reminders:\n\n"
+            "1️⃣ **Class / School Manager**: Set up your calendar & timetable in `/setup`, then tap **`🚀 Publish Class`** to create a `CLS-XXXXXX` join code and broadcast updates or typhoon calibrations.\n"
+            "2️⃣ **Students**: Enter `CLS-XXXXXX` to stay synced automatically while **keeping personal electives and reminders**.\n"
+            "3️⃣ **Self-Hosted Schools**: Export/import zero-PII `b2c2b_class_pack_v1` bundles on the MIT-licensed open core.",
+        ),
+        color=0x5865F2,
+    )
+    embed.set_footer(
+        text=tr(
+            norm,
+            "🔒 僅儲存必要聚合統計，管理者永遠看不到學生名單或個人選修",
+            "🔒 Aggregate stats only — managers never see student lists or electives",
         )
     )
     return _enforce_embed_budget(embed)

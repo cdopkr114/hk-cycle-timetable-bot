@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""
+ui_class_admin.py
+Discord delivery adapter for the B2C2B /class management console:
+- Manager: publish v1 / push vN+1 updates, broadcast class-wide typhoon calibration,
+  rotate CLS-XXXXXX join code, export/import zero-PII b2c2b_class_pack_v1 bundles,
+  view anonymous aggregate metrics, or safely disband without deleting members' data.
+- Member: inspect synced version & latest change note, force refresh sync, or leave cleanly.
+- New / unbound: publish own setup as a managed class, join by CLS-XXXXXX code, or import pack.
+"""
+
+from __future__ import annotations
+
+import io
+import re
+from typing import Any
+
+import discord
+
+from class_sync_service import (
+    export_class_pack_json,
+    get_class_deployment_metrics,
+    import_class_pack_json,
+    join_managed_class,
+    leave_managed_class_keep_personal,
+    publish_class_calibration,
+    publish_class_from_manager,
+    sync_member_to_class,
+)
+from db import CooldownManager, TimetableDB
+from i18n import normalize_lang, to_zh_hans, tr
+from schedule_engine import (
+    get_local_now,
+    normalize_week_parity,
+    parse_date_ranges_text,
+    expand_date_ranges,
+    parse_flexible_date,
+)
+from ui_embeds import build_class_admin_embed
+from ui_setup_common import (
+    _OwnerScopedSubMenu,
+    _user_lang,
+    clamp_content,
+    edit_or_send_modal_response,
+    handle_ui_error,
+    is_bot_dm,
+)
+
+MAX_CLASS_PACK_BYTES = 512 * 1024
+
+
+def resolve_class_console_state(
+    db: TimetableDB,
+    user_id: str | int,
+) -> tuple[str, dict[str, Any] | None]:
+    """Return (role, aggregate_metrics) where role is 'manager', 'member', or 'none'."""
+    uid = str(user_id)
+    managed_list = db.list_managed_classes_by_manager(uid)
+    if managed_list:
+        metrics = get_class_deployment_metrics(db, managed_list[0]["class_id"])
+        return "manager", metrics
+    user = db.get_user(uid)
+    if user and user.get("managed_class_id"):
+        metrics = get_class_deployment_metrics(db, str(user["managed_class_id"]))
+        if metrics is not None:
+            return "member", metrics
+    return "none", None
+
+
+class ClassPublishNoteModal(discord.ui.Modal):
+    """Publish v1 or push vN+1 class timetable update with optional change note."""
+
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        user_id: str,
+        *,
+        class_id: str | None = None,
+    ) -> None:
+        lang = _user_lang(db, user_id)
+        title = (
+            tr(lang, "📢 推送班別課表更新給全班", "📢 Push Class Timetable Update")
+            if class_id
+            else tr(lang, "🚀 發布託管班別（一次設定全班同步）", "🚀 Publish Managed Class")
+        )
+        super().__init__(title=title[:45])
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.class_id = class_id
+        self.lang = lang
+
+        self.note_input = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            placeholder=tr(
+                lang,
+                "例如：Day 3 第 4 節調換為 MATH（選填；最多 120 字）",
+                "e.g. Updated Day 3 P4 to MATH (optional; max 120 chars)",
+            ),
+            required=False,
+            max_length=120,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=tr(lang, "變更說明（將顯示於全班課表頂部）", "Change Note (Shown to Classmates)")[:45],
+                component=self.note_input,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        try:
+            res = publish_class_from_manager(
+                self.db,
+                self.user_id,
+                class_id=self.class_id,
+                change_note=self.note_input.value.strip(),
+            )
+        except (ValueError, PermissionError) as err:
+            err_s = to_zh_hans(str(err)) if lang == "zh-Hans" else str(err)
+            await interaction.response.send_message(
+                tr(lang, f"⚠️ {err_s}", f"⚠️ {err_s}"),
+                ephemeral=True,
+            )
+            return
+
+        cls = res["class"]
+        if res["created"]:
+            msg = tr(
+                lang,
+                f"🎉 **已發布託管班別 `{cls['join_code']}`（`v{cls['version']}`）！**\n"
+                "把加入碼傳給同班同學，對方在 `/setup` → `🔗 輸分享碼` 或 `/class` 輸入即可同步更新並保留個人選修！",
+                f"🎉 **Managed class `{cls['join_code']}` (`v{cls['version']}`) published!**\n"
+                "Share this code with classmates — they can redeem it via `/setup` or `/class` and keep their own electives!",
+            )
+        else:
+            pres_note = (
+                tr(lang, f"（保留 {res['preserved_personal_cal']} 位同學的個人校準覆蓋）", f" ({res['preserved_personal_cal']} personal override(s) preserved)")
+                if res["preserved_personal_cal"] > 0
+                else ""
+            )
+            msg = tr(
+                lang,
+                f"✅ **已推送 `v{cls['version']}` 並即時同步給 `{res['synced_members']}` 位同學！**{pres_note}",
+                f"✅ **Pushed `v{cls['version']}` and synced `{res['synced_members']}` student(s)!**{pres_note}",
+            )
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await edit_or_send_modal_response(
+            interaction,
+            content=clamp_content(msg),
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ClassPublishNoteModal")
+
+
+class ClassCalibrationModal(discord.ui.Modal):
+    """Broadcast a class-wide typhoon/rainstorm calibration (or leave blank to reset)."""
+
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        user_id: str,
+        class_id: str,
+    ) -> None:
+        lang = _user_lang(db, user_id)
+        super().__init__(
+            title=tr(lang, "🌀 發布全班統一停課校準", "🌀 Broadcast Class Calibration")[:45]
+        )
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.class_id = class_id
+        self.lang = lang
+
+        cls = db.get_managed_class(class_id)
+        school = db.get_school(cls["school_key"]) if (cls and cls.get("school_key")) else None
+        self.cal_mode = (school or {}).get("calendar_mode", "offline")
+        self.is_odd_even = (self.cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
+        today_iso = get_local_now().date().isoformat()
+
+        if self.cal_mode == "weekly":
+            self.actual_input = discord.ui.TextInput(required=False, max_length=12)
+            self.anchor_date = discord.ui.TextInput(default=today_iso, required=False, max_length=10)
+            self.suspended_input = discord.ui.TextInput(
+                placeholder=tr(lang, "例如：2026-09-02（留空＝清除全班停課標記）", "e.g. 2026-09-02 (blank = clear)"),
+                required=False,
+                max_length=120,
+            )
+            self.add_item(
+                discord.ui.Label(
+                    text=tr(lang, "全班停課／八號風球日期（留空＝清除）", "Suspended Dates (Blank = Clear)")[:45],
+                    component=self.suspended_input,
+                )
+            )
+        else:
+            lbl = (
+                tr(lang, "實際週次 Week A / B（留空＝恢復原校曆）", "Actual Week A/B (Blank = Reset)")
+                if self.is_odd_even
+                else tr(lang, "實際 Day X（留空＝恢復原校曆）", "Actual Day X (Blank = Reset)")
+            )
+            self.actual_input = discord.ui.TextInput(
+                placeholder=tr(lang, "例如：Week A / B", "e.g. Week A or B") if self.is_odd_even else tr(lang, "例如：3 或 Day 3", "e.g. 3 or Day 3"),
+                required=False,
+                max_length=12,
+            )
+            self.anchor_date = discord.ui.TextInput(
+                default=today_iso,
+                placeholder="YYYY-MM-DD",
+                required=False,
+                max_length=10,
+            )
+            self.suspended_input = discord.ui.TextInput(
+                placeholder=tr(lang, "例如：2026-09-02（選填）", "e.g. 2026-09-02 (optional)"),
+                required=False,
+                max_length=120,
+            )
+            self.add_item(discord.ui.Label(text=lbl[:45], component=self.actual_input))
+            self.add_item(
+                discord.ui.Label(
+                    text=tr(lang, "生效日期（YYYY-MM-DD）", "Effective Date (YYYY-MM-DD)")[:45],
+                    component=self.anchor_date,
+                )
+            )
+            self.add_item(
+                discord.ui.Label(
+                    text=tr(lang, "停課日期（選填，支援區間）", "Suspended Dates (Optional)")[:45],
+                    component=self.suspended_input,
+                )
+            )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        cls = self.db.get_managed_class(self.class_id)
+        if cls is None:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 找不到該託管班別。", "⚠️ Managed class not found."),
+                ephemeral=True,
+            )
+            return
+        school = self.db.get_school(cls["school_key"]) if cls.get("school_key") else None
+        cal_mode = (school or {}).get("calendar_mode", "offline")
+        cycle_len = int((school or {}).get("cycle_length") or (cls.get("template") or {}).get("cycle_length") or 6)
+
+        calibration: dict[str, Any] | None = None
+        try:
+            if cal_mode == "weekly":
+                raw_susp = self.suspended_input.value.strip()
+                if raw_susp:
+                    susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
+                    if susp_dates:
+                        calibration = {
+                            "anchor_date": "",
+                            "anchor_day": None,
+                            "cycle_length": 5,
+                            "suspended_dates": susp_dates,
+                            "note": "class_weekly_suspension",
+                        }
+            else:
+                raw_val = self.actual_input.value.strip()
+                if raw_val:
+                    a_date = parse_flexible_date((self.anchor_date.value or "").strip() or get_local_now().date().isoformat()).isoformat()
+                    susp_dates = expand_date_ranges(parse_date_ranges_text(self.suspended_input.value, strict=True))
+                    if a_date in susp_dates:
+                        raise ValueError(
+                            tr(
+                                lang,
+                                f"生效日 {a_date} 不可同時列為停課日（請填復課當天）。",
+                                f"Effective date {a_date} cannot also be a suspended date.",
+                            )
+                        )
+                    anchor_week = ""
+                    is_oe = (cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
+                    if is_oe:
+                        anchor_week = normalize_week_parity(raw_val)
+                        d_val = 1 if anchor_week == "A" else 6
+                    else:
+                        m_day = re.fullmatch(r"(?:cycle\s*day|day|d|第)?\s*(\d{1,2})\s*[日天]?", raw_val, re.I)
+                        if not m_day:
+                            raise ValueError(
+                                tr(lang, f"請填 1 到 {cycle_len} 的數字或 `Day X`。", f"Enter a number 1–{cycle_len} or `Day X`.")
+                            )
+                        d_val = int(m_day.group(1))
+                        if not (1 <= d_val <= cycle_len):
+                            raise ValueError(
+                                tr(lang, f"Day 必須介於 1 到 {cycle_len}。", f"Day must be between 1 and {cycle_len}.")
+                            )
+                    calibration = {
+                        "anchor_date": a_date,
+                        "anchor_day": d_val,
+                        "cycle_length": cycle_len,
+                        "suspended_dates": susp_dates,
+                        "note": "class_calibration",
+                    }
+                    if anchor_week:
+                        calibration["anchor_week"] = anchor_week
+        except ValueError as err:
+            await interaction.response.send_message(
+                tr(lang, f"⚠️ 格式有誤：{err}", f"⚠️ Invalid format: {err}"),
+                ephemeral=True,
+            )
+            return
+
+        try:
+            res = publish_class_calibration(self.db, self.user_id, self.class_id, calibration)
+        except (ValueError, PermissionError) as err:
+            err_s = to_zh_hans(str(err)) if lang == "zh-Hans" else str(err)
+            await interaction.response.send_message(f"⚠️ {err_s}", ephemeral=True)
+            return
+
+        updated_cls = res["class"]
+        pres_note = (
+            tr(lang, f"（保留 {res['preserved_personal_cal']} 位同學的個人校準）", f" ({res['preserved_personal_cal']} personal override(s) preserved)")
+            if res["preserved_personal_cal"] > 0
+            else ""
+        )
+        msg = (
+            tr(
+                lang,
+                f"🌀 **已發布全班校準 `v{updated_cls['version']}`，即時同步 `{res['synced_members']}` 位同學！**{pres_note}",
+                f"🌀 **Class calibration `v{updated_cls['version']}` broadcast to `{res['synced_members']}` student(s)!**{pres_note}",
+            )
+            if calibration is not None
+            else tr(
+                lang,
+                f"🔄 **已清除全班校準（`v{updated_cls['version']}`），恢復跟隨學校原校曆！**",
+                f"🔄 **Cleared class calibration (`v{updated_cls['version']}`) — back to school calendar!**",
+            )
+        )
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await edit_or_send_modal_response(
+            interaction,
+            content=clamp_content(msg),
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ClassCalibrationModal")
+
+
+class JoinClassCodeModal(discord.ui.Modal):
+    """Redeem a CLS-XXXXXX join code directly from the /class console."""
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        lang = _user_lang(db, user_id)
+        super().__init__(title=tr(lang, "🔑 輸入班別同步代碼 (CLS-XXXXXX)", "🔑 Join Managed Class")[:45])
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.lang = lang
+        self.code_input = discord.ui.TextInput(
+            placeholder="CLS-7F3K9A",
+            required=True,
+            max_length=20,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=tr(lang, "班別加入碼（由管理者發布）", "Class Join Code from Manager")[:45],
+                component=self.code_input,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        from ui_setup import ElectivePickerView, SetupDashboardView
+
+        lang = _user_lang(self.db, self.user_id)
+        res = join_managed_class(self.db, self.user_id, self.code_input.value)
+        if res is None:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 找不到該班別加入碼，或該加入碼已輪換／班別已解散。", "⚠️ Join code not found, rotated, or class disbanded."),
+                ephemeral=True,
+            )
+            return
+        cls = res["class"]
+        if res["needs_elective_picker"]:
+            await edit_or_send_modal_response(
+                interaction,
+                content=tr(
+                    lang,
+                    f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！**\n👇 請點選你的個人選修科（日後管理者更新課表會自動保留你的選擇）：",
+                    f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!**\n👇 Pick your own electives (preserved automatically across future updates):",
+                ),
+                embed=None,
+                view=ElectivePickerView(self.db, self.user_id, res["template"], self.cooldowns),
+            )
+            return
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await edit_or_send_modal_response(
+            interaction,
+            content=tr(
+                lang,
+                f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！** 隨時敲 `/timetable` 查看最新同步課表。",
+                f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!** Run `/timetable` anytime for synced schedules.",
+            ),
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="JoinClassCodeModal")
+
+
+class ImportClassPackModal(discord.ui.Modal):
+    """Upload a zero-PII b2c2b_class_pack_v1 .json file to deploy a managed class immediately."""
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        lang = _user_lang(db, user_id)
+        super().__init__(title=tr(lang, "📦 匯入班別部署包 (.json)", "📦 Import Class Pack (.json)")[:45])
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.lang = lang
+        self.file_upload = discord.ui.FileUpload(min_values=1, max_values=1, required=True)
+        self.add_item(
+            discord.ui.Label(
+                text=tr(lang, "選擇 b2c2b_class_pack_v1 .json 檔案", "Select Class Pack .json (Max 512 KB)")[:45],
+                component=self.file_upload,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        files = self.file_upload.values
+        if not files:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 請先選擇 `.json` 部署包檔案。", "⚠️ Please select a `.json` class pack file first."),
+                ephemeral=True,
+            )
+            return
+        att = files[0]
+        fname = (getattr(att, "filename", "") or "").lower()
+        size = int(getattr(att, "size", 0) or 0)
+        if not fname.endswith((".json", ".txt")):
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 僅支援 `.json` 格式的班別部署包。", "⚠️ Only `.json` class pack files are supported."),
+                ephemeral=True,
+            )
+            return
+        if size > MAX_CLASS_PACK_BYTES:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 部署包檔案超過 `512 KB` 上限。", "⚠️ Class pack file exceeds `512 KB` limit."),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer()
+        raw_bytes = await att.read()
+        if len(raw_bytes) > MAX_CLASS_PACK_BYTES:
+            await interaction.edit_original_response(
+                content=tr(lang, "⚠️ 部署包檔案超過 `512 KB` 上限。", "⚠️ Class pack file exceeds `512 KB` limit."),
+            )
+            return
+        try:
+            res = import_class_pack_json(
+                self.db,
+                self.user_id,
+                raw_bytes.decode("utf-8-sig", errors="replace"),
+            )
+        except ValueError as err:
+            err_s = to_zh_hans(str(err)) if lang == "zh-Hans" else str(err)
+            await interaction.edit_original_response(content=clamp_content(f"⚠️ {err_s}"))
+            return
+        cls = res["class"]
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await interaction.edit_original_response(
+            content=tr(
+                lang,
+                f"🎉 **已從部署包建立託管班別 `{cls['join_code']}`！**",
+                f"🎉 **Deployed managed class `{cls['join_code']}` from class pack!**",
+            ),
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ImportClassPackModal")
+
+
+class ConfirmDisbandClassView(discord.ui.View):
+    """Two-step confirmation before disbanding a managed class (members keep personal timetables)."""
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str, class_id: str) -> None:
+        super().__init__(timeout=120)
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.class_id = class_id
+        self.lang = _user_lang(db, self.user_id)
+        self.confirm_btn.label = tr(self.lang, "⚠️ 確認解散同步（保留同學課表）", "⚠️ Confirm Disband (Keep Data)")
+        self.cancel_btn.label = tr(self.lang, "取消", "Cancel")
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message(
+                tr(self.lang, "只有班別管理者本人可以操作哦。", "Only the class manager can do this."),
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="⚠️ 確認解散同步（保留同學課表）", style=discord.ButtonStyle.danger)
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        res = self.db.disband_managed_class(self.class_id, self.user_id)
+        if res is None:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 找不到該班別或無權解散。", "⚠️ Class not found or unauthorized."),
+                ephemeral=True,
+            )
+            return
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(
+                lang,
+                f"🗑️ **已解散班別同步 `{self.class_id}`**（已安全解除 `{res['detached_members']}` 位成員連結；所有同學的個人課表皆完整保留）。",
+                f"🗑️ **Disbanded `{self.class_id}`** (safely detached `{res['detached_members']}` member(s); all personal timetables preserved).",
+            ),
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        )
+
+    @discord.ui.button(label="取消", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(lang, "已取消解散班別。", "Disband cancelled."),
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ConfirmDisbandClassView")
+
+
+class ClassAdminDashboardView(_OwnerScopedSubMenu):
+    """Role-aware B2C2B /class console view for managers, synced students, and unbound users."""
+
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager | None,
+        user_id: str,
+    ) -> None:
+        super().__init__(db, cooldowns, user_id)
+        lang = _user_lang(db, self.user_id)
+        self.lang = lang
+        role, metrics = resolve_class_console_state(db, self.user_id)
+        self.role = role
+        self.class_id = metrics["class_id"] if metrics else ""
+
+        if role == "manager" and metrics is not None:
+            push_btn = discord.ui.Button(label=tr(lang, "📢 推送課表更新", "📢 Push Update"), style=discord.ButtonStyle.success, row=0)
+            push_btn.callback = self._on_push_update  # type: ignore[method-assign]
+            self.add_item(push_btn)
+
+            cal_btn = discord.ui.Button(label=tr(lang, "🌀 全班停課校準", "🌀 Class Calibrate"), style=discord.ButtonStyle.primary, row=0)
+            cal_btn.callback = self._on_class_calibrate  # type: ignore[method-assign]
+            self.add_item(cal_btn)
+
+            code_btn = discord.ui.Button(label=tr(lang, "🔑 複製加入碼", "🔑 Copy Code"), style=discord.ButtonStyle.primary, row=0)
+            code_btn.callback = self._on_copy_code  # type: ignore[method-assign]
+            self.add_item(code_btn)
+
+            rotate_btn = discord.ui.Button(label=tr(lang, "🔄 輪換加入碼", "🔄 Rotate Code"), style=discord.ButtonStyle.secondary, row=1)
+            rotate_btn.callback = self._on_rotate_code  # type: ignore[method-assign]
+            self.add_item(rotate_btn)
+
+            export_btn = discord.ui.Button(label=tr(lang, "📦 匯出部署包", "📦 Export Pack"), style=discord.ButtonStyle.secondary, row=1)
+            export_btn.callback = self._on_export_pack  # type: ignore[method-assign]
+            self.add_item(export_btn)
+
+            disband_btn = discord.ui.Button(label=tr(lang, "🗑️ 解散班別", "🗑️ Disband"), style=discord.ButtonStyle.danger, row=1)
+            disband_btn.callback = self._on_disband  # type: ignore[method-assign]
+            self.add_item(disband_btn)
+        elif role == "member" and metrics is not None:
+            sync_btn = discord.ui.Button(label=tr(lang, "🔄 立即重新同步", "🔄 Sync Now"), style=discord.ButtonStyle.primary, row=0)
+            sync_btn.callback = self._on_member_sync  # type: ignore[method-assign]
+            self.add_item(sync_btn)
+
+            leave_btn = discord.ui.Button(label=tr(lang, "🚪 退出同步（保留課表）", "🚪 Leave (Keep Data)"), style=discord.ButtonStyle.secondary, row=0)
+            leave_btn.callback = self._on_member_leave  # type: ignore[method-assign]
+            self.add_item(leave_btn)
+        else:
+            pub_btn = discord.ui.Button(label=tr(lang, "🚀 發布託管班別", "🚀 Publish Class"), style=discord.ButtonStyle.success, row=0)
+            pub_btn.callback = self._on_create_class  # type: ignore[method-assign]
+            self.add_item(pub_btn)
+
+            join_btn = discord.ui.Button(label=tr(lang, "🔑 加入班別同步", "🔑 Join Class"), style=discord.ButtonStyle.primary, row=0)
+            join_btn.callback = self._on_join_class  # type: ignore[method-assign]
+            self.add_item(join_btn)
+
+            imp_btn = discord.ui.Button(label=tr(lang, "📦 匯入部署包", "📦 Import Pack"), style=discord.ButtonStyle.secondary, row=0)
+            imp_btn.callback = self._on_import_pack  # type: ignore[method-assign]
+            self.add_item(imp_btn)
+
+        home_btn = discord.ui.Button(label=tr(lang, "🏠 返回 /setup", "🏠 Back to /setup"), style=discord.ButtonStyle.secondary, row=2)
+        home_btn.callback = self._on_home  # type: ignore[method-assign]
+        self.add_item(home_btn)
+
+    async def _on_create_class(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(ClassPublishNoteModal(self.db, self.cooldowns, self.user_id, class_id=None))
+
+    async def _on_push_update(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(ClassPublishNoteModal(self.db, self.cooldowns, self.user_id, class_id=self.class_id))
+
+    async def _on_class_calibrate(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(ClassCalibrationModal(self.db, self.cooldowns, self.user_id, self.class_id))
+
+    async def _on_copy_code(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        cls = self.db.get_managed_class(self.class_id)
+        if cls is None:
+            await interaction.response.send_message(tr(lang, "⚠️ 找不到該班別。", "⚠️ Class not found."), ephemeral=True)
+            return
+        await interaction.response.send_message(
+            content=cls["join_code"],
+            embed=discord.Embed(
+                title=tr(lang, f"🔑 班別同步加入碼：{cls['join_code']}", f"🔑 Class Join Code: {cls['join_code']}"),
+                description=tr(
+                    lang,
+                    "**長按上方純文字代碼即可複製傳給同學**！\n同學在 `/setup` → `🔗 輸分享碼` 或 `/class` → `🔑 加入班別同步` 輸入即可自動同步（保留個人選修科）。",
+                    "**Long-press the code above to copy for classmates!**\nThey can paste it in `/setup` → `🔗 Share Code` or `/class` → `🔑 Join Class`.",
+                ),
+                color=0x22C55E,
+            ),
+            ephemeral=(not is_bot_dm(interaction)),
+        )
+
+    async def _on_rotate_code(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        updated = self.db.rotate_managed_class_join_code(self.class_id, self.user_id)
+        if updated is None:
+            await interaction.response.send_message(tr(lang, "⚠️ 無權操作此班別。", "⚠️ Unauthorized."), ephemeral=True)
+            return
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(
+                lang,
+                f"🔄 **加入碼已輪換為 `{updated['join_code']}`**（舊代碼立即失效；已加入的同學不受影響）。",
+                f"🔄 **Join code rotated to `{updated['join_code']}`** (old code disabled; existing members stay synced).",
+            ),
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def _on_export_pack(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        try:
+            raw_json = export_class_pack_json(self.db, self.class_id, self.user_id)
+        except (ValueError, PermissionError) as err:
+            await interaction.response.send_message(f"⚠️ {err}", ephemeral=True)
+            return
+        cls = self.db.get_managed_class(self.class_id)
+        safe_cls = re.sub(r"[^A-Za-z0-9_-]+", "_", str((cls or {}).get("class_name") or "class"))[:20] or "class"
+        buf = io.BytesIO(raw_json.encode("utf-8"))
+        await interaction.response.send_message(
+            content=tr(
+                lang,
+                "📦 **已匯出零個人資料班別部署包**（`b2c2b_class_pack_v1`），可直接交給其他自建實例或學校伺服器匯入重用！",
+                "📦 **Exported zero-PII class deployment pack** (`b2c2b_class_pack_v1`) ready for self-hosted school instances!",
+            ),
+            file=discord.File(buf, filename=f"class_pack_{safe_cls}.json"),
+            ephemeral=(not is_bot_dm(interaction)),
+        )
+
+    async def _on_disband(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(
+                lang,
+                f"⚠️ **確定要解散託管班別 `{self.class_id}` 嗎？**\n所有已加入的同學都會安全轉為個人課表，不會遺失任何資料。",
+                f"⚠️ **Disband managed class `{self.class_id}`?**\nAll synced students safely keep their personal timetables.",
+            ),
+            embed=None,
+            view=ConfirmDisbandClassView(self.db, self.cooldowns, self.user_id, self.class_id),
+        )
+
+    async def _on_member_sync(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        cls = self.db.get_managed_class(self.class_id)
+        if cls is None:
+            await interaction.response.send_message(tr(lang, "⚠️ 該班別已解散。", "⚠️ This class has been disbanded."), ephemeral=True)
+            return
+        sync_member_to_class(self.db, self.user_id, cls)
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(
+                lang,
+                f"✅ **已同步至最新版本 `v{cls['version']}`**（個人選修與提醒已完整保留）。",
+                f"✅ **Synced to latest version `v{cls['version']}`** (personal electives & reminders preserved).",
+            ),
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def _on_member_leave(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        leave_managed_class_keep_personal(self.db, self.user_id)
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(
+                lang,
+                "🚪 **已退出班別自動同步**，你目前的個人課表與校曆設定已完整保留！",
+                "🚪 **Left class sync** — your current personal timetable and calendar remain intact!",
+            ),
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        )
+
+    async def _on_join_class(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(JoinClassCodeModal(self.db, self.cooldowns, self.user_id))
+
+    async def _on_import_pack(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(ImportClassPackModal(self.db, self.cooldowns, self.user_id))
+
+    async def _on_home(self, interaction: discord.Interaction) -> None:
+        await self._go_home(interaction)

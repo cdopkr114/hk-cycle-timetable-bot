@@ -13,7 +13,9 @@ When you actively configure the Bot via `/setup`, `/timetable`, or `/calibrate`,
 - Your numeric **Discord User ID** (used solely to isolate your personal timetable from other users).
 - Your selected **school calendar binding** (public school calendar URL / offline cycle settings / calibration anchor).
 - Your **timetable configuration** (period times, subject codes, rooms, teachers if entered, optional day reminders, UI language preference, and optional nightly DM push preference).
-- Optional **classmate share codes** (`HK-XXXXXX`, auto-expiring after 180 days) or **community school calendar snapshots** (`CAL-XXXXXX`) that you explicitly choose to publish.
+- Optional **classmate share codes** (`HK-XXXXXX`, auto-expiring after 180 days), **B2C2B managed class sync groups** (`CLS-XXXXXX`), or **community school calendar snapshots** (`CAL-XXXXXX`) that you explicitly choose to publish.
+  - Managed class consoles display **only anonymous aggregate counts** (active synced member count, avoided duplicate setups, sync pushes, and query counts). Class managers can **never** view student IDs, names, individual elective choices, personal reminders, or personal calibration overrides.
+  - Leaving a managed class, disbanding a managed class, or deleting the manager's account immediately detaches synced students while keeping every student's personal timetable completely intact.
 
 ## 2. Data We NEVER Collect / 我們絕不收集的資料
 

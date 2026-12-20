@@ -2,9 +2,9 @@
 
 # 📅 HK Cycle Timetable Bot
 
-### 香港中小學課表 Discord 機器人（免電腦 · 20 秒手機上手 · 繁／簡／英三語）
+### 香港中小學 B2C2B 循環課表資訊同步系統（免電腦 · 20 秒手機上手 · 繁／簡／英三語）
 
-*A zero-PC, trilingual (繁體 / 简体 / English), multi-school Discord timetable bot for Hong Kong Primary & Secondary schools (Fixed Mon–Fri Weekly, Cycle Day 1–N, Odd/Even Week A/B, compressed timetables, typhoon calibration, and elective splits).*
+*A B2C2B, zero-PC, trilingual (繁體 / 简体 / English), multi-school timetable synchronization platform for Hong Kong Primary & Secondary schools — managers configure once, students sync automatically while keeping personal electives. Discord is the current delivery adapter over a decoupled Python + SQLite core.*
 
 [![CI](https://github.com/cdopkr114/hk-cycle-timetable-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/cdopkr114/hk-cycle-timetable-bot/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -41,7 +41,11 @@
   - **軌道 A（彈窗直傳 PDF／本地 `pdfplumber` 解析）**：敲 `/setup` → `📄 課表匯入` → `📄 上傳 PDF` 直接在 Discord 彈窗選取班別課表 PDF（亦支援 `.json`），自動清洗粘連時間、支援 `Day 1–14`／`第一日`／`Day I–VIII`／`Day A–H`／`週一至週五`、橫向轉置課表（Day 在左欄）與無框線文字表回退，抓出學校真實每節時間、過濾小息午膳、保留雙老師／雙課室分班與**單節特例課室覆蓋**；
   - **軌道 B（一鍵複製純 Prompt → 免費 AI 轉單行 JSON）**：面對 eClass、aSc、WebSAMS、自製 Excel 或手機拍的課表照片，一鍵複製純文字 Prompt 丟給任何免費 AI 轉成單行緊湊 JSON 再貼回匯入（在機器人私訊 DM 使用 `/setup` 切 App 也不會消失），伺服器 **零 AI 費用**卻能 100% 吃下任何排版；
   - **貴校專屬鐘點、單節微調與 JSON 備份**：匯入課表後可隨時點 `⏱️ 編輯鐘點` 自訂本校常規與壓縮時間、點 `📝 微調單節` 速改單節課表或撰寫 Day 小提醒，亦可在「分享更多」點 `💾 匯出備份` 下載個人 `.json` 備份檔。
-- **🔗 同班 10 秒分享碼 ＋ 📣 一鍵分享機器人（`/share`）**：全班只需一位同學設定好校曆與班別課表並產生分享碼（如 `HK-7F3K9A`，附帶 1 秒安裝 Bot 連結），其他同學輸入後在手機下拉選單點選自己的選修科，10 秒完工；亦可隨時輸入 **`/share`** 或於 `/setup` → `🔗 分享更多` → **`📣 分享機器人`**，一鍵複製安利文案、取得「個人直裝／邀請進班群」直鏈或直接發到班群頻道！
+- **🏫 B2C2B 託管班別同步控制台（`/class` · 一次設定、全班同步）**：
+  - 班別／學校管理者只需透過 `/setup` 設好一份校曆與班別課表，即可在 **`/class`** 發布帶版本號的託管班別（`CLS-XXXXXX`）；日後修改核心課堂或發布**全班統一颱風／停課校準**，一鍵即時同步給所有已加入同學，並顯示「已同步人數／省去重複設定次數／累計推送／匿名查詢次數」等零私隱聚合部署統計；
+  - 同學輸入 `CLS-XXXXXX`（支援 `/setup` 或 `/class`）後即自動跟隨最新課表與版本號（`🏫 vN`），同時**完整保留各自的個人選修科、自訂提醒、語言與個人校準覆蓋**；退出或解散同步後亦保留全部個人課表；
+  - 支援匯出／匯入零個人資料的 **`b2c2b_class_pack_v1`** 可攜式 JSON 部署包，並把核心平台邏輯（`class_sync_service.py`、`schedule_engine.py`、`db.py`）與 Discord 交付層徹底解耦。
+- **🔗 同班 10 秒分享碼 ＋ 📣 一鍵分享機器人（`/share`）**：除了持續同步的託管班別碼（`CLS-XXXXXX`），亦保留一次性快拍分享碼（`HK-XXXXXX`）與 **`/share`** 一鍵安裝／分享卡片，方便班群 10 秒推廣。
 - **🎨 彩色 Embed 卡片 ＋ 實時上課倒數 ＋ 持久化翻頁與直裝**：支援常規／壓縮時間表自動切換、上課日實時高亮 `▶️ 現正上課` 與 `⏭️ 下一節倒數／跑班課室`；`/timetable` 底部配備持久化拉表、`◀️`/`▶️` 翻天與 `🔎 查日期` 彈窗（隔夜或重啟 Bot 都不會變磚）；支援 **Discord User Install（個人直裝）**，群組內預設僅自己可見並附「📢 公開」按鈕。
 - **🏫 務實單進程 SQLite 雙層隔離**：同校同學共享一份校曆快取與不可變校曆快照（保護學校官網流量），個人課表、選修、推送偏好與校準按 Discord User ID 獨立隔離，內建 WAL 並發鎖與每日在線冷備份（`./bot_ctl.sh backup`），整套程式常駐記憶體僅約 **40–60 MB**。
 
@@ -66,14 +70,11 @@
 
 ```mermaid
 flowchart LR
-    U["Discord 用戶 (手機 / iPad)"] -->|"/setup (純指引按鈕 / 彈窗傳檔 / 分享碼)"| B["Discord Bot (discord.py 2.7+)"]
-    U -->|"/timetable & /calibrate"| B
-    B --> P["雙軌課表匯入引擎\n(pdfplumber 清洗 + AI-JSON 校驗)"]
-    B --> S["雙主校曆引擎\n(SSRF 防護 .ics 探測 + 離線推算/颱風校準)"]
-    P --> DB[("SQLite 雙層隔離\n🏫 schools 共享快取\n👤 users 個人課表與校準\n🔗 share_codes 分享碼")]
-    S --> DB
-    DB --> E["彩色 Embed 卡片與互動拉表\n(常規 / 壓縮時間表自動切換)"]
-    E --> U
+    M["B 端：班別／學校管理者\n(/setup + /class)"] -->|"發布課表版本 / 全班停課校準 / 部署包"| AD["交付介面層 (目前為 Discord Bot)\nbot.py · ui_setup · ui_class_admin"]
+    C["C 端：學生\n(CLS-XXXXXX / /timetable)"] -->|"選修偏好 / 查詢 / 校準"| AD
+    AD --> CORE["純 Python 解耦平台核心 (零 Discord 依賴)\nclass_sync_service.py · schedule_engine.py\ntimetable_parser.py · ics_utils.py · ssrf_guard.py"]
+    CORE --> DB[("SQLite 雙層隔離\n🏫 schools 共享快取\n🏛️ managed_classes 版本與聚合統計\n👤 users 個人選修與校準\n🔗 share_codes / snapshots")]
+    DB --> CORE --> AD --> C
 ```
 
 ---

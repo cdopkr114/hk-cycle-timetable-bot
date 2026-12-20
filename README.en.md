@@ -2,9 +2,9 @@
 
 # 📅 HK Cycle Timetable Bot
 
-### Zero-PC, Trilingual Discord Timetable Bot for Hong Kong Primary & Secondary Schools
+### B2C2B, Zero-PC, Trilingual Cycle Timetable Synchronization System for Hong Kong Schools
 
-*Supports Hong Kong Cycle Days (`Day 1–N`), Fixed Mon–Fri Weekly (Primary), Odd/Even Weeks (`Week A/B`), compressed timetables, typhoon/rainstorm calibration, elective splits, nightly DM push, and Discord User Install.*
+*Managers configure the school calendar and base class timetable once via `/class`; students join with a `CLS-XXXXXX` code, keep personal electives and reminders, and automatically stay in sync with timetable changes and typhoon calibrations. Discord is the current delivery adapter over a decoupled Python + SQLite core.*
 
 [![CI](https://github.com/cdopkr114/hk-cycle-timetable-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/cdopkr114/hk-cycle-timetable-bot/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -34,7 +34,9 @@ Most Hong Kong secondary schools run on a **Cycle Day system** (`Day 1–6`, `Da
   - **Direct PDF / JSON Upload** inside Discord modals via local `pdfplumber` parsing (supports standard, transposed, and borderless tables).
   - **Copyable Prompt → Compact JSON**: Works with any free AI chat tool for screenshots, eClass, aSc, or Excel timetables.
 - **Full Trilingual UX**: Traditional Chinese (`zh-Hant`), Simplified Chinese (`zh-Hans`), and English (`en`) across embeds, modals, 120+ HK subject codes/packing reminders, and native Discord slash-command translations.
-- **Classmate 10-Second Share Codes (`HK-XXXXXX`) & `/share`**: One student sets up the class timetable; classmates paste a code, pick their electives, and finish in 10 seconds.
+- **B2C2B Managed Class Sync Console (`/class`)**: One manager sets up the calendar & timetable, publishes a versioned `CLS-XXXXXX` class, broadcasts timetable edits & class-wide typhoon calibrations, views anonymous aggregate deployment metrics (active students, avoided duplicate setups, sync pushes, query counts), rotates join codes, and exports/imports zero-PII `b2c2b_class_pack_v1` bundles. Students automatically sync while preserving personal electives, reminders, languages, and personal calibration overrides.
+- **Decoupled Core Architecture**: Pure-Python platform modules (`class_sync_service.py`, `schedule_engine.py`, `db.py`, `timetable_parser.py`, `calendar_parser.py`, `ics_utils.py`, `ssrf_guard.py`) contain zero `discord` imports so web/mobile adapters can be added without rewriting scheduling or sync logic.
+- **Classmate 10-Second Share Codes (`HK-XXXXXX`) & `/share`**: One-shot template share codes remain available alongside live-synced `CLS-XXXXXX` managed classes.
 - **Lightweight Single-Process Footprint**: Pure Python + SQLite (WAL mode), using ~40–60 MB RAM.
 
 ## Quick Self-Hosting
