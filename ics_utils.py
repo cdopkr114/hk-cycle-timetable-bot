@@ -90,9 +90,9 @@ EXAM_KEYWORDS = (
 _EXAM_WORD_RE = re.compile(r"\b(?:re-?)?exam(?:ination)?s?\b|\bmid-?term\s+test\b|\bterm\s+test\b", re.I)
 _MULTI_CYCLE_RANGE_RE = re.compile(
     r"\bday\s*(?:"
-    r"(?:[1-9]|1[0-4])\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:[1-9]|1[0-4])|"
-    r"(?:VIII|VII|VI|IV|IX|III|II|I|V|X)\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:VIII|VII|VI|IV|IX|III|II|I|V|X)|"
-    r"[A-H]\s*(?:[-–—~]|to|至)\s*(?:day\s*)?[A-H]"
+    r"(?:[1-9]|1[0-4])\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:[1-9]|1[0-4])(?!\s*[:/])|"
+    r"(?:VIII|VII|VI|IV|IX|III|II|I|V|X)\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:VIII|VII|VI|IV|IX|III|II|I|V|X)(?!\s*[:/])|"
+    r"[A-H]\s*(?:[-–—~]|to|至)\s*(?:day\s*)?[A-H](?!\s*[:/])"
     r")\b",
     re.I,
 )
@@ -287,37 +287,55 @@ def _parse_tz_offset(raw_offset: str) -> timezone | None:
 
 
 def _parse_vtimezones(unfolded: str) -> dict[str, timezone]:
-    """Extract fallback TZID -> fixed timezone offset map from VTIMEZONE blocks."""
+    """Extract fallback TZID -> fixed timezone offset map from VTIMEZONE blocks (preferring STANDARD over DAYLIGHT)."""
     tz_map: dict[str, timezone] = {}
     in_vtz = False
+    cur_sub = ""
     cur_tzid = ""
-    cur_offset: timezone | None = None
+    std_offset: timezone | None = None
+    day_offset: timezone | None = None
     for raw_line in unfolded.split("\n"):
         line = raw_line.strip()
         up = line.upper()
         if up == "BEGIN:VTIMEZONE":
             in_vtz = True
+            cur_sub = ""
             cur_tzid = ""
-            cur_offset = None
+            std_offset = None
+            day_offset = None
             continue
         if up == "END:VTIMEZONE":
-            if in_vtz and cur_tzid and cur_offset is not None:
-                tz_map[cur_tzid.upper()] = cur_offset
+            chosen = std_offset if std_offset is not None else day_offset
+            if in_vtz and cur_tzid and chosen is not None:
+                tz_map[cur_tzid.upper()] = chosen
             in_vtz = False
+            cur_sub = ""
             continue
         if not in_vtz:
+            continue
+        if up == "BEGIN:STANDARD":
+            cur_sub = "STANDARD"
+            continue
+        if up == "BEGIN:DAYLIGHT":
+            cur_sub = "DAYLIGHT"
+            continue
+        if up in ("END:STANDARD", "END:DAYLIGHT"):
+            cur_sub = ""
             continue
         split = _split_ics_prop(line)
         if not split:
             continue
         k, v = split
         ku = k.upper()
-        if ku == "TZID":
+        if ku == "TZID" or ku.startswith("TZID;"):
             cur_tzid = v.strip().strip('"')
-        elif ku == "TZOFFSETTO":
+        elif ku == "TZOFFSETTO" or ku.startswith("TZOFFSETTO;"):
             parsed_off = _parse_tz_offset(v)
             if parsed_off is not None:
-                cur_offset = parsed_off
+                if cur_sub == "DAYLIGHT":
+                    day_offset = parsed_off
+                else:
+                    std_offset = parsed_off
     return tz_map
 
 
@@ -333,8 +351,6 @@ def _resolve_source_tz(tzid_raw: str, vtz_map: dict[str, timezone] | None = None
             return ZoneInfo(WINDOWS_TZ_MAP[up])
         except (ZoneInfoNotFoundError, ValueError, KeyError):
             pass
-    if vtz_map and up in vtz_map:
-        return vtz_map[up]
     cand = cleaned
     if cand.startswith("/"):
         m_iana = re.search(r"([A-Za-z_]+/[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)?)$", cand)
@@ -342,17 +358,20 @@ def _resolve_source_tz(tzid_raw: str, vtz_map: dict[str, timezone] | None = None
     try:
         return ZoneInfo(cand)
     except (ZoneInfoNotFoundError, ValueError, KeyError):
-        return None
+        pass
+    if vtz_map and up in vtz_map:
+        return vtz_map[up]
+    return None
 
 
-def _parse_ics_date_value(
+def _parse_ics_datetime_value(
     key_part: str,
     val_part: str,
     vtz_map: dict[str, timezone] | None = None,
-) -> tuple[date | None, bool, bool]:
+) -> tuple[date | None, bool, bool, datetime | None]:
     """
-    Parse an iCalendar DTSTART/DTEND value.
-    Returns (local_date, is_all_day, is_local_midnight).
+    Parse an iCalendar DTSTART/DTEND/UNTIL value.
+    Returns (local_date, is_all_day, is_local_midnight, local_datetime_or_None).
     """
     val = val_part.strip()
     key_up = key_part.upper()
@@ -361,15 +380,15 @@ def _parse_ics_date_value(
     if is_all_day:
         m = re.match(r"(\d{4})(\d{2})(\d{2})", val)
         if not m:
-            return None, True, True
+            return None, True, True, None
         try:
-            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))), True, True
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))), True, True, None
         except ValueError:
-            return None, True, True
+            return None, True, True, None
 
     m_dt = re.match(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)", val, re.I)
     if not m_dt:
-        return None, False, False
+        return None, False, False, None
     y, mo, d, hh, mm, ss, zflag = m_dt.groups()
     m_tz_q = re.search(r'TZID="([^"]+)"', key_part, re.I)
     m_tz_u = re.search(r"TZID=([^;:]+)", key_part, re.I)
@@ -391,26 +410,100 @@ def _parse_ics_date_value(
             dt_src = datetime(base_d.year, base_d.month, base_d.day, ih, im, isec, tzinfo=src_tz)
             dt_local = dt_src.astimezone(get_tz())
             is_mid = dt_local.hour == 0 and dt_local.minute == 0 and dt_local.second == 0
-            return dt_local.date(), False, is_mid
+            return dt_local.date(), False, is_mid, dt_local
         is_mid = ih == 0 and im == 0 and isec == 0
-        return base_d, False, is_mid
+        dt_local = datetime(base_d.year, base_d.month, base_d.day, ih, im, isec, tzinfo=get_tz())
+        return base_d, False, is_mid, dt_local
     except ValueError:
-        return None, False, False
+        return None, False, False, None
 
 
-def _parse_ics_duration_days(raw_dur: str, is_all_day: bool) -> int | None:
-    """Parse RFC 5545 DURATION into inclusive span in days."""
+def _parse_ics_date_value(
+    key_part: str,
+    val_part: str,
+    vtz_map: dict[str, timezone] | None = None,
+) -> tuple[date | None, bool, bool]:
+    """
+    Parse an iCalendar DTSTART/DTEND value.
+    Returns (local_date, is_all_day, is_local_midnight).
+    """
+    d_val, is_all_day, is_mid, _ = _parse_ics_datetime_value(key_part, val_part, vtz_map)
+    return d_val, is_all_day, is_mid
+
+
+def _parse_ics_duration_days(raw_dur: str, is_all_day: bool, *, start_time_sec: int | None = None) -> int | None:
+    """Parse RFC 5545 DURATION (including +P.. and cross-midnight timed spans) into inclusive days."""
     s = (raw_dur or "").strip().upper()
-    m = re.fullmatch(r"P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", s)
+    m = re.fullmatch(r"\+?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", s)
     if not m:
         return None
     weeks, days, hours, mins, secs = (int(g or 0) for g in m.groups())
     total_sec = (weeks * 7 + days) * 86400 + hours * 3600 + mins * 60 + secs
     if total_sec <= 0:
         return 1
+    if not is_all_day and start_time_sec is not None:
+        return max(1, ((start_time_sec + total_sec - 1) // 86400) + 1)
     if is_all_day or total_sec % 86400 == 0:
         return max(1, total_sec // 86400)
     return max(1, (total_sec + 86399) // 86400)
+
+
+def _month_rule_candidates(
+    y: int,
+    mo: int,
+    default_day: int,
+    byday_rules: list[tuple[int | None, int]],
+    bymonthday: list[int],
+) -> list[date]:
+    if not (1 <= y <= 9999 and 1 <= mo <= 12):
+        return []
+    max_day = calendar.monthrange(y, mo)[1]
+    day_set: set[int] | None = None
+
+    if byday_rules:
+        wd_days: set[int] = set()
+        for ord_val, target_wd in byday_rules:
+            matches = [d for d in range(1, max_day + 1) if date(y, mo, d).weekday() == target_wd]
+            if ord_val is None:
+                wd_days.update(matches)
+            elif ord_val > 0 and ord_val <= len(matches):
+                wd_days.add(matches[ord_val - 1])
+            elif ord_val < 0 and abs(ord_val) <= len(matches):
+                wd_days.add(matches[ord_val])
+        day_set = wd_days
+
+    if bymonthday:
+        md_days: set[int] = set()
+        for md in bymonthday:
+            if md > 0 and 1 <= md <= max_day:
+                md_days.add(md)
+            elif md < 0:
+                resolved = max_day + 1 + md
+                if 1 <= resolved <= max_day:
+                    md_days.add(resolved)
+        day_set = md_days if day_set is None else (day_set & md_days)
+
+    if day_set is None:
+        return [date(y, mo, default_day)] if 1 <= default_day <= max_day else []
+    return [date(y, mo, d) for d in sorted(day_set)]
+
+
+def _year_byday_candidates(y: int, byday_rules: list[tuple[int | None, int]]) -> list[date]:
+    if not (1 <= y <= 9999):
+        return []
+    out: set[date] = set()
+    d0 = date(y, 1, 1)
+    total_days = 366 if calendar.isleap(y) else 365
+    for ord_val, target_wd in byday_rules:
+        first_off = (target_wd - d0.weekday()) % 7
+        matches = [d0 + timedelta(days=offset) for offset in range(first_off, total_days, 7)]
+        if ord_val is None:
+            out.update(matches)
+        elif ord_val > 0 and ord_val <= len(matches):
+            out.add(matches[ord_val - 1])
+        elif ord_val < 0 and abs(ord_val) <= len(matches):
+            out.add(matches[ord_val])
+    return sorted(out)
 
 
 def _expand_rrule_dates(
@@ -420,8 +513,10 @@ def _expand_rrule_dates(
     win_end: date,
     *,
     max_instances: int = 400,
+    start_dt: datetime | None = None,
+    vtz_map: dict[str, timezone] | None = None,
 ) -> list[date]:
-    """Lightweight RFC 5545 RRULE expander (DAILY, WEEKLY, MONTHLY, YEARLY)."""
+    """Lightweight RFC 5545 RRULE expander (DAILY, WEEKLY, MONTHLY, YEARLY with BYDAY/BYMONTH/BYMONTHDAY/WKST/UNTIL time)."""
     parts: dict[str, str] = {}
     for item in (rrule_str or "").split(";"):
         if "=" in item:
@@ -437,20 +532,47 @@ def _expand_rrule_dates(
     count_limit: int | None = None
     if "COUNT" in parts:
         try:
-            count_limit = max(1, min(int(parts["COUNT"]), max_instances))
+            count_limit = max(1, min(int(parts["COUNT"]), 50000))
         except ValueError:
             pass
     until_d = win_end
+    until_dt: datetime | None = None
     if "UNTIL" in parts:
-        parsed_u, _, _ = _parse_ics_date_value("", parts["UNTIL"])
+        parsed_u, _, _, parsed_u_dt = _parse_ics_datetime_value("", parts["UNTIL"], vtz_map)
         if parsed_u is not None and parsed_u < until_d:
             until_d = parsed_u
+        if parsed_u_dt is not None:
+            until_dt = parsed_u_dt
 
-    byday_raw = [b.strip() for b in parts.get("BYDAY", "").split(",") if b.strip()]
-    byday_wds = [_BYDAY_MAP[b[-2:]] for b in byday_raw if b[-2:] in _BYDAY_MAP]
+    byday_rules: list[tuple[int | None, int]] = []
+    for raw_b in parts.get("BYDAY", "").split(","):
+        b = raw_b.strip()
+        m_b = re.fullmatch(r"([+-]?\d+)?(MO|TU|WE|TH|FR|SA|SU)", b)
+        if m_b:
+            ord_val = int(m_b.group(1)) if m_b.group(1) else None
+            byday_rules.append((ord_val, _BYDAY_MAP[m_b.group(2)]))
+    byday_wds = [wd for _, wd in byday_rules]
+    byday_wd_set = set(byday_wds)
+
+    bymonth: list[int] = []
+    for raw_m in parts.get("BYMONTH", "").split(","):
+        raw_m = raw_m.strip()
+        if raw_m.isdigit() and 1 <= int(raw_m) <= 12:
+            bymonth.append(int(raw_m))
+
+    bymonthday: list[int] = []
+    for raw_md in parts.get("BYMONTHDAY", "").split(","):
+        raw_md = raw_md.strip()
+        if re.fullmatch(r"[+-]?\d+", raw_md):
+            md_val = int(raw_md)
+            if md_val != 0 and -31 <= md_val <= 31:
+                bymonthday.append(md_val)
+
+    wkst_wd = _BYDAY_MAP.get(parts.get("WKST", "MO"), 0)
 
     emitted_total = 0
     results: list[date] = []
+    start_time_of_day = start_dt.timetz() if start_dt is not None else None
 
     def _emit(cand: date) -> bool:
         nonlocal emitted_total
@@ -458,6 +580,14 @@ def _expand_rrule_dates(
             return True
         if cand > until_d or cand > win_end:
             return False
+        if until_dt is not None and start_time_of_day is not None and cand == until_d:
+            cand_dt = datetime(
+                cand.year, cand.month, cand.day,
+                start_time_of_day.hour, start_time_of_day.minute, start_time_of_day.second,
+                tzinfo=start_dt.tzinfo,
+            )
+            if cand_dt > until_dt:
+                return False
         emitted_total += 1
         if cand >= win_start:
             results.append(cand)
@@ -473,58 +603,71 @@ def _expand_rrule_dates(
             skip = ((win_start - cur).days // interval) * interval
             cur = cur + timedelta(days=skip)
         steps = 0
-        while cur <= until_d and steps < 5000:
+        while cur <= until_d and steps < 20000:
             steps += 1
-            if not _emit(cur):
-                break
+            if not byday_wd_set or cur.weekday() in byday_wd_set:
+                if not _emit(cur):
+                    break
             try:
                 cur = cur + timedelta(days=interval)
             except OverflowError:
                 break
     elif freq == "WEEKLY":
         wds = sorted(set(byday_wds)) if byday_wds else [start_d.weekday()]
-        week_mon = start_d - timedelta(days=start_d.weekday())
-        if week_mon < win_start - timedelta(days=7) and count_limit is None:
-            weeks_diff = (win_start - week_mon).days // (7 * interval)
-            week_mon = week_mon + timedelta(days=weeks_diff * 7 * interval)
+        rel_offsets = sorted({(wd - wkst_wd) % 7 for wd in wds})
+        week_start = start_d - timedelta(days=(start_d.weekday() - wkst_wd) % 7)
+        if week_start < win_start - timedelta(days=7) and count_limit is None:
+            weeks_diff = (win_start - week_start).days // (7 * interval)
+            week_start = week_start + timedelta(days=weeks_diff * 7 * interval)
         steps = 0
         stop = False
-        while week_mon <= until_d and steps < 1000 and not stop:
+        while week_start <= until_d and steps < 4000 and not stop:
             steps += 1
-            for wd in wds:
-                cand = week_mon + timedelta(days=wd)
+            for rel in rel_offsets:
+                try:
+                    cand = week_start + timedelta(days=rel)
+                except OverflowError:
+                    stop = True
+                    break
                 if not _emit(cand):
                     stop = True
                     break
             try:
-                week_mon = week_mon + timedelta(days=7 * interval)
+                week_start = week_start + timedelta(days=7 * interval)
             except OverflowError:
                 break
     elif freq == "MONTHLY":
         y, mo = start_d.year, start_d.month
         steps = 0
-        while steps < 600:
+        stop = False
+        while steps < 2000 and not stop:
             steps += 1
-            max_day = calendar.monthrange(y, mo)[1]
-            if start_d.day <= max_day:
-                cand = date(y, mo, start_d.day)
-                if not _emit(cand):
-                    break
-            mo += interval
-            while mo > 12:
-                mo -= 12
-                y += 1
-            if y > until_d.year + 1:
+            if not bymonth or mo in bymonth:
+                for cand in _month_rule_candidates(y, mo, start_d.day, byday_rules, bymonthday):
+                    if not _emit(cand):
+                        stop = True
+                        break
+            y_add, mo_idx = divmod(mo - 1 + interval, 12)
+            y += y_add
+            mo = mo_idx + 1
+            if y > min(until_d.year + 1, 9999):
                 break
     elif freq == "YEARLY":
         y = start_d.year
         steps = 0
-        while y <= until_d.year and steps < 200:
+        stop = False
+        months_list = sorted(set(bymonth)) if bymonth else [start_d.month]
+        while y <= min(until_d.year, 9999) and steps < 400 and not stop:
             steps += 1
-            max_day = calendar.monthrange(y, start_d.month)[1]
-            if start_d.day <= max_day:
-                cand = date(y, start_d.month, start_d.day)
+            if byday_rules and not bymonth and not bymonthday:
+                cands = _year_byday_candidates(y, byday_rules)
+            else:
+                cands = []
+                for mo in months_list:
+                    cands.extend(_month_rule_candidates(y, mo, start_d.day, byday_rules, bymonthday))
+            for cand in cands:
                 if not _emit(cand):
+                    stop = True
                     break
             y += interval
 
@@ -560,7 +703,19 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
             if up == "BEGIN:VEVENT":
                 in_vevent = True
                 nested_depth = 0
-                cur_ev = {"status": "CONFIRMED", "summary": "", "uid": "", "dtstart": None, "dtend": None, "duration": "", "rrule": "", "exdates": set(), "recurrence_id": None}
+                cur_ev = {
+                    "status": "CONFIRMED",
+                    "summary": "",
+                    "uid": "",
+                    "dtstart": None,
+                    "dtend": None,
+                    "duration": "",
+                    "rrule": "",
+                    "rdates": set(),
+                    "exdates": set(),
+                    "recurrence_id": None,
+                    "this_and_future": False,
+                }
             continue
         if up == "END:VEVENT" and nested_depth == 0:
             raw_vevents.append(cur_ev)
@@ -596,6 +751,12 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
             cur_ev["duration"] = v.strip()
         elif k_upper == "RRULE" or k_upper.startswith("RRULE;"):
             cur_ev["rrule"] = v.strip()
+        elif k_upper == "RDATE" or k_upper.startswith("RDATE;"):
+            for part in v.split(","):
+                rd_token = part.split("/", 1)[0].strip()
+                rd_d, _, _ = _parse_ics_date_value(k, rd_token, vtz_map)
+                if rd_d is not None:
+                    cur_ev["rdates"].add(rd_d)
         elif k_upper == "EXDATE" or k_upper.startswith("EXDATE;"):
             for part in v.split(","):
                 ex_d, _, _ = _parse_ics_date_value(k, part, vtz_map)
@@ -605,21 +766,33 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
             rec_d, _, _ = _parse_ics_date_value(k, v, vtz_map)
             if rec_d is not None:
                 cur_ev["recurrence_id"] = rec_d.isoformat()
+                if "RANGE=THISANDFUTURE" in k_upper:
+                    cur_ev["this_and_future"] = True
 
-    # Collect UID + RECURRENCE-ID overrides/cancellations before expanding RRULE masters
+    # Collect UID + RECURRENCE-ID overrides/cancellations (and THISANDFUTURE cutoffs) before expanding RRULE masters
     overridden_instances: set[tuple[str, str]] = set()
+    thisandfuture_cutoffs: dict[str, str] = {}
     for ev in raw_vevents:
         if ev["uid"] and ev["recurrence_id"]:
             overridden_instances.add((ev["uid"], ev["recurrence_id"]))
+            if ev.get("this_and_future"):
+                prev_cut = thisandfuture_cutoffs.get(ev["uid"])
+                if prev_cut is None or ev["recurrence_id"] < prev_cut:
+                    thisandfuture_cutoffs[ev["uid"]] = ev["recurrence_id"]
 
     results: list[dict[str, str]] = []
     for ev in raw_vevents:
         if ev["status"] == "CANCELLED" or not ev["summary"] or not ev["dtstart"]:
             continue
-        start_d, start_all_day, _ = _parse_ics_date_value(*ev["dtstart"], vtz_map)
+        start_d, start_all_day, _, start_dt = _parse_ics_datetime_value(*ev["dtstart"], vtz_map)
         if not start_d:
             continue
 
+        start_time_sec = (
+            start_dt.hour * 3600 + start_dt.minute * 60 + start_dt.second
+            if (start_dt is not None and not start_all_day)
+            else None
+        )
         span_days = 1
         if ev["dtend"]:
             end_d, end_all_day, end_is_midnight = _parse_ics_date_value(*ev["dtend"], vtz_map)
@@ -630,22 +803,45 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
                     end_d = start_d
                 span_days = (end_d - start_d).days + 1
         elif ev["duration"]:
-            dur_days = _parse_ics_duration_days(ev["duration"], start_all_day)
+            dur_days = _parse_ics_duration_days(ev["duration"], start_all_day, start_time_sec=start_time_sec)
             if dur_days is not None:
                 span_days = dur_days
 
         if ev["rrule"] and not ev["recurrence_id"]:
-            occ_dates = _expand_rrule_dates(start_d, ev["rrule"], win_start, win_end)
+            occ_set = set(
+                _expand_rrule_dates(
+                    start_d,
+                    ev["rrule"],
+                    win_start,
+                    win_end,
+                    start_dt=start_dt if not start_all_day else None,
+                    vtz_map=vtz_map,
+                )
+            )
+            for rd in ev.get("rdates") or ():
+                if win_start <= rd <= win_end:
+                    occ_set.add(rd)
+            occ_dates = sorted(occ_set)
         else:
-            occ_dates = [start_d]
+            occ_set = {start_d}
+            for rd in ev.get("rdates") or ():
+                if win_start <= rd <= win_end:
+                    occ_set.add(rd)
+            occ_dates = sorted(occ_set)
 
+        cutoff_iso = thisandfuture_cutoffs.get(ev["uid"]) if (ev["uid"] and not ev["recurrence_id"]) else None
         for occ_d in occ_dates:
             occ_iso = occ_d.isoformat()
             if occ_iso in ev["exdates"]:
                 continue
             if ev["uid"] and not ev["recurrence_id"] and (ev["uid"], occ_iso) in overridden_instances:
                 continue
-            occ_end = occ_d + timedelta(days=span_days - 1)
+            if cutoff_iso is not None and occ_iso >= cutoff_iso:
+                continue
+            try:
+                occ_end = occ_d + timedelta(days=span_days - 1)
+            except OverflowError:
+                occ_end = date.max
             if occ_end.isoformat() < eff_min_iso:
                 continue
             results.append({"start": occ_iso, "end": occ_end.isoformat(), "summary": ev["summary"]})
@@ -771,24 +967,38 @@ def _build_event_ranges(
 
 
 class _LinkExtractor(HTMLParser):
-    """Linear O(N) HTML parser collecting <a>, <iframe>, and <script> references (ReDoS-safe)."""
+    """Linear O(N) HTML parser collecting <base>, <a> (with title/aria-label/img alt), <iframe>, and <script> refs."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
+        self.base_href: str = ""
         self.anchors: list[tuple[str, str]] = []
         self.iframes: list[str] = []
         self.scripts: list[str] = []
         self._cur_href: str | None = None
         self._cur_text: list[str] = []
+        self._cur_fallback_label: str = ""
+
+    def _flush_anchor(self) -> None:
+        if self._cur_href is not None:
+            label = " ".join("".join(self._cur_text).split()) or self._cur_fallback_label
+            self.anchors.append((self._cur_href, label))
+            self._cur_href = None
+            self._cur_text = []
+            self._cur_fallback_label = ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
-        if t == "a" and "href" in attr_map:
-            if self._cur_href is not None:
-                self.anchors.append((self._cur_href, " ".join("".join(self._cur_text).split())))
+        if t == "base" and not self.base_href and attr_map.get("href"):
+            self.base_href = attr_map["href"].strip()
+        elif t == "a" and "href" in attr_map:
+            self._flush_anchor()
             self._cur_href = attr_map["href"]
             self._cur_text = []
+            self._cur_fallback_label = (attr_map.get("aria-label") or attr_map.get("title") or "").strip()
+        elif t == "img" and self._cur_href is not None and attr_map.get("alt"):
+            self._cur_text.append(f" {attr_map['alt']} ")
         elif t == "iframe" and attr_map.get("src"):
             self.iframes.append(attr_map["src"])
         elif t == "script" and attr_map.get("src"):
@@ -799,17 +1009,48 @@ class _LinkExtractor(HTMLParser):
             self._cur_text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "a" and self._cur_href is not None:
-            self.anchors.append((self._cur_href, " ".join("".join(self._cur_text).split())))
-            self._cur_href = None
-            self._cur_text = []
+        if tag.lower() == "a":
+            self._flush_anchor()
 
     def close(self) -> None:
         super().close()
-        if self._cur_href is not None:
-            self.anchors.append((self._cur_href, " ".join("".join(self._cur_text).split())))
-            self._cur_href = None
-            self._cur_text = []
+        self._flush_anchor()
+
+
+def _effective_base_url(page_url: str, base_href: str) -> str:
+    if not base_href:
+        return page_url
+    try:
+        joined = urllib.parse.urljoin(page_url, base_href)
+        parsed = urllib.parse.urlsplit(joined)
+        if parsed.scheme.lower() in ("http", "https") and parsed.hostname:
+            return joined
+    except ValueError:
+        pass
+    return page_url
+
+
+def _upgrade_http_to_https(url_str: str) -> str:
+    u = url_str
+    low = u.lower()
+    if low.startswith("webcals://"):
+        u = "https://" + u[len("webcals://"):]
+    elif low.startswith("webcal://"):
+        u = "https://" + u[len("webcal://"):]
+    elif u.startswith("//"):
+        u = "https:" + u
+    elif low.startswith("http://"):
+        u = "https://" + u[len("http://"):]
+    else:
+        return u
+    try:
+        parsed = urllib.parse.urlsplit(u)
+        if parsed.scheme.lower() == "https" and parsed.port == 80 and parsed.hostname:
+            host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+            return urllib.parse.urlunsplit(("https", host, parsed.path, parsed.query, parsed.fragment))
+    except ValueError:
+        pass
+    return u
 
 
 def _parse_html_links(body_text: str) -> _LinkExtractor:
@@ -834,9 +1075,11 @@ def _decode_google_cid(cid_val: str) -> str | None:
         return None
     if "@" in raw:
         return raw
-    padded = raw + "=" * (-len(raw) % 4)
+    # parse_qs converts unencoded '+' to ' ' in base64 query values; restore it before decoding
+    b64_cand = raw.replace(" ", "+").replace("-", "+").replace("_", "/")
+    padded = b64_cand + "=" * (-len(b64_cand) % 4)
     try:
-        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="ignore").strip()
+        decoded = base64.b64decode(padded.encode("ascii")).decode("utf-8", errors="ignore").strip()
     except Exception:
         return None
     return decoded if "@" in decoded and "." in decoded else None
@@ -853,16 +1096,7 @@ def _extract_candidate_ics_urls(
     seen: set[str] = set()
 
     def _add(url_str: str) -> None:
-        u = html.unescape(url_str.strip().strip("'\"`")).rstrip("),;]")
-        low = u.lower()
-        if low.startswith("webcals://"):
-            u = "https://" + u[len("webcals://"):]
-        elif low.startswith("webcal://"):
-            u = "https://" + u[len("webcal://"):]
-        elif u.startswith("//"):
-            u = "https:" + u
-        elif low.startswith("http://"):
-            u = "https://" + u[len("http://"):]
+        u = _upgrade_http_to_https(html.unescape(url_str.strip().strip("'\"`")).rstrip("),;]"))
         if not u or u in seen:
             return
         try:
@@ -886,11 +1120,20 @@ def _extract_candidate_ics_urls(
     except ValueError:
         parsed_page = urllib.parse.urlsplit("")
     page_host = (parsed_page.hostname or "").lower()
-    # 1. If page_url itself is a Google Calendar embed URL (exact host match)
+    page_path_low = parsed_page.path.lower()
+    page_query_low = parsed_page.query.lower()
+    # 1. If page_url itself is a Google Calendar embed/htmlembed/cid URL (exact host match)
     if (
         page_host in {"calendar.google.com", "www.google.com"}
-        and "/calendar/" in parsed_page.path.lower()
-        and ("/embed" in parsed_page.path.lower() or "cid=" in parsed_page.query.lower())
+        and (
+            "/calendar" in page_path_low
+            and (
+                "/embed" in page_path_low
+                or "/htmlembed" in page_path_low
+                or "cid=" in page_query_low
+                or "src=" in page_query_low
+            )
+        )
     ):
         _extract_google_params(parsed_page.query)
 
@@ -907,22 +1150,19 @@ def _extract_candidate_ics_urls(
     for raw_m in re.findall(r"(?:https?|webcals?)://[^\s'\"<>`\\]+?\.ics(?:[?&][^\s'\"<>`\\]*)?", scan_text, re.I):
         _add(raw_m)
     parsed_html = _parse_html_links(body_text)
+    base_url = _effective_base_url(page_url, parsed_html.base_href)
     for raw_href, _ in parsed_html.anchors:
         href_clean = raw_href.strip()
         if re.search(r"\.ics(?:$|[?&#])", href_clean, re.I):
-            _add(urllib.parse.urljoin(page_url, href_clean))
+            _add(urllib.parse.urljoin(base_url, href_clean))
 
-    # 3. Google Calendar embed iframes/links in HTML/JS
+    # 3. Google Calendar embed/htmlembed/cid iframes/links in HTML/JS
     for iframe_url in re.findall(
-        r"(?:https?:)?//(?:calendar|www)\.google\.com/calendar/(?:u/\d+/)?(?:embed|r)\?[^\s'\"<>`\\]+",
+        r"(?:https?:)?//(?:calendar|www)\.google\.com/calendar(?:/u/\d+)?(?:/(?:embed|htmlembed|r))?\?[^\s'\"<>`\\]+",
         scan_text,
         re.I,
     ):
-        unescaped = html.unescape(iframe_url).rstrip("),;]")
-        if unescaped.startswith("//"):
-            unescaped = "https:" + unescaped
-        elif unescaped.lower().startswith("http://"):
-            unescaped = "https://" + unescaped[len("http://"):]
+        unescaped = _upgrade_http_to_https(html.unescape(iframe_url).rstrip("),;]"))
         try:
             _extract_google_params(urllib.parse.urlsplit(unescaped).query)
         except ValueError:
@@ -968,9 +1208,7 @@ def _find_same_origin_calendar_subpages(page_url: str, body_text: str, limit: in
             return
         if any(bad in combined for bad in ("login", "eclass", "intranet", "webmail")):
             return
-        abs_url = urllib.parse.urljoin(page_url, cleaned)
-        if abs_url.lower().startswith("http://"):
-            abs_url = "https://" + abs_url[len("http://"):]
+        abs_url = _upgrade_http_to_https(urllib.parse.urljoin(base_url, cleaned))
         try:
             parsed = urllib.parse.urlsplit(abs_url)
         except ValueError:
@@ -986,6 +1224,7 @@ def _find_same_origin_calendar_subpages(page_url: str, body_text: str, limit: in
         links.append(clean_url)
 
     parsed_html = _parse_html_links(body_text)
+    base_url = _effective_base_url(page_url, parsed_html.base_href)
     for src in parsed_html.iframes:
         _try_add(src, "")
     # Also catch inline JS document.write('<iframe src="calendar.htm?rnd=' + ts + '">')
@@ -1008,16 +1247,16 @@ def _filter_promising_script_urls(page_url: str, body_text: str, limit: int = 4)
     seen: set[str] = set()
 
     parsed_html = _parse_html_links(body_text)
+    base_url = _effective_base_url(page_url, parsed_html.base_href)
     for src in parsed_html.scripts:
-        abs_js = urllib.parse.urljoin(page_url, src.strip())
+        abs_js = urllib.parse.urljoin(base_url, src.strip())
         try:
             parsed = urllib.parse.urlsplit(abs_js)
         except ValueError:
             continue
         if parsed.scheme.lower() not in ("http", "https") or (parsed.hostname or "").lower() != base_host:
             continue
-        if abs_js.lower().startswith("http://"):
-            abs_js = "https://" + abs_js[len("http://"):]
+        abs_js = _upgrade_http_to_https(abs_js)
         if abs_js in seen:
             continue
         low = abs_js.lower()
@@ -1048,13 +1287,12 @@ def _find_calendar_pdf_links(
     seen: set[str] = set()
 
     parsed_html = _parse_html_links(body_text)
+    base_url = _effective_base_url(page_url, parsed_html.base_href)
     for raw_href, anchor_txt in parsed_html.anchors:
         raw_href = (raw_href or "").strip()
         if not raw_href or raw_href.lower().startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
-        abs_url = urllib.parse.urljoin(page_url, raw_href)
-        if abs_url.lower().startswith("http://"):
-            abs_url = "https://" + abs_url[len("http://"):]
+        abs_url = _upgrade_http_to_https(urllib.parse.urljoin(base_url, raw_href))
         try:
             parsed = urllib.parse.urlsplit(abs_url)
         except ValueError:
@@ -1102,7 +1340,7 @@ def make_school_key(identifier: str) -> str:
     except ValueError:
         host = raw
     host_slug = re.sub(r"[^a-z0-9]+", "-", host).strip("-")[:24] or "school"
-    if host_slug.startswith(_RESERVED_SCHOOL_KEY_PREFIXES):
+    if any(host_slug == p.rstrip("-") or host_slug.startswith(p) for p in _RESERVED_SCHOOL_KEY_PREFIXES):
         host_slug = f"sch-{host_slug}"[:24].rstrip("-")
     return f"{host_slug}-{digest}"
 

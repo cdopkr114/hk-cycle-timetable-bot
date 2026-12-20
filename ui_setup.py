@@ -75,6 +75,7 @@ from ui_setup_common import (
     build_bot_share_links,
     build_share_bot_payload,
     clamp_content,
+    edit_or_send_modal_response,
     handle_ui_error,
     is_bot_dm,
     resolve_interaction_client_id,
@@ -132,8 +133,29 @@ def _user_has_timetable(user: dict[str, Any] | None) -> bool:
     )
 
 
-def apply_demo_profile(db: TimetableDB, user_id: str) -> dict[str, Any]:
+def _localize_modal_err(err_msg: str, lang: str) -> str:
+    s = str(err_msg or "")
+    norm = normalize_lang(lang)
+    if norm == "en":
+        if "超過 180 天" in s:
+            return "Date range exceeds 180 days — please check the year."
+        if "日期區間" in s:
+            return "Invalid date range (use `YYYY-MM-DD..YYYY-MM-DD`)."
+        if "未能識別日期格式" in s:
+            return "Unrecognized date format (use `YYYY-MM-DD` or `YYYY-MM-DD..YYYY-MM-DD`)."
+        if "單雙周" in s or "Week A" in s and any("\u4e00" <= ch <= "\u9fff" for ch in s):
+            return "Please enter `Week A`, `Week B`, `Odd`, or `Even`."
+        if any("\u4e00" <= ch <= "\u9fff" for ch in s):
+            return "Invalid input format. Please use `YYYY-MM-DD` (or `YYYY-MM-DD..YYYY-MM-DD`) and valid day numbers."
+        return s
+    if norm == "zh-Hans":
+        return to_zh_hans(s)
+    return s
+
+
+def apply_demo_profile(db: TimetableDB, user_id: str, *, language: str | None = None) -> dict[str, Any]:
     """Load fictional example school + timetable into SQLite for instant 1-click trial."""
+    db.leave_managed_class(user_id)
     demo = load_example_template()
     school_key = "demo-example-school"
     # Keep the shared demo school anchored stably instead of shifting it on every trial click
@@ -177,6 +199,7 @@ def apply_demo_profile(db: TimetableDB, user_id: str) -> dict[str, Any]:
         raw_class_template={**demo, "selected_electives": demo_sel},
         day_tips=resolved["day_tips"],
         clear_calibration=True,
+        language=language,
     )
 
 
@@ -596,8 +619,25 @@ class WebsiteIcsModal(discord.ui.Modal):
             cyc_url = info["cycle_ics_url"] or existing_sch.get("cycle_ics_url") or ""
             ev_url = info["events_ics_url"] or existing_sch.get("events_ics_url") or ""
             saved_cycle_len = int(info["cycle_length"] or existing_sch.get("cycle_length") or 6)
-            saved_mode = "ics" if cyc_url else (existing_sch.get("calendar_mode") or "ics")
-            merged_events = list(info["event_ranges"] or existing_sch.get("cache_events") or [])
+            ex_mode = existing_sch.get("calendar_mode") or "ics"
+            if ex_mode == "hybrid":
+                saved_mode = "hybrid"
+            elif not info["cycle_ics_url"] and ex_mode in ("offline", "odd_even", "weekly"):
+                saved_mode = ex_mode
+            else:
+                saved_mode = "ics" if cyc_url else ex_mode
+            # Preserve existing events_ics_url cached events instead of wiping 30+ entries with 1 inline event
+            existing_evs = list(existing_sch.get("cache_events") or [])
+            new_evs = list(info["event_ranges"] or [])
+            if existing_evs and existing_sch.get("events_ics_url") and (
+                not info["events_ics_url"] or info["events_ics_url"] == existing_sch.get("events_ics_url")
+            ):
+                seen_ev_keys = {(e.get("start"), e.get("end"), e.get("summary")) for e in existing_evs}
+                merged_events = existing_evs + [
+                    e for e in new_evs if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev_keys
+                ]
+            else:
+                merged_events = new_evs or existing_evs
         else:
             display_name = custom_name or info["name_hint"]
             short_name = custom_name or display_name[:18]
@@ -627,6 +667,7 @@ class WebsiteIcsModal(discord.ui.Modal):
             synced_at_local=get_local_now().strftime("%Y-%m-%d %H:%M HKT"),
             last_error="",
         )
+        self.db.leave_managed_class(self.user_id)
         self.db.upsert_user(self.user_id, school_key=school["school_key"], clear_calibration=True)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await _finish_deferred_response(
@@ -761,8 +802,9 @@ class OfflineCalendarModal(discord.ui.Modal):
                 strict=True,
             )
         except ValueError as err:
+            err_l = _localize_modal_err(str(err), lang)
             await interaction.response.send_message(
-                tr(lang, f"⚠️ 輸入格式有誤：{err}", f"⚠️ Invalid input: {err}"),
+                tr(lang, f"⚠️ 輸入格式有誤：{err_l}", f"⚠️ Invalid input: {err_l}"),
                 ephemeral=True,
             )
             return
@@ -790,9 +832,11 @@ class OfflineCalendarModal(discord.ui.Modal):
                 "compressed": [],
             },
         )
+        self.db.leave_managed_class(self.user_id)
         self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=tr(
                 lang,
                 f"✅ **離線循環周已設定完成！**（{s_name} · Day 1–{c_len} · 基準 `{anchor_d} = Day {anchor_day}`）",
@@ -889,8 +933,9 @@ class OddEvenCalendarModal(discord.ui.Modal):
                 strict=True,
             )
         except ValueError as err:
+            err_l = _localize_modal_err(str(err), lang)
             await interaction.response.send_message(
-                tr(lang, f"⚠️ 輸入格式有誤：{err}", f"⚠️ Invalid input: {err}"),
+                tr(lang, f"⚠️ 輸入格式有誤：{err_l}", f"⚠️ Invalid input: {err_l}"),
                 ephemeral=True,
             )
             return
@@ -919,9 +964,11 @@ class OddEvenCalendarModal(discord.ui.Modal):
                 "compressed": [],
             },
         )
+        self.db.leave_managed_class(self.user_id)
         self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=tr(
                 lang,
                 f"✅ **固定單雙周已設定完成！**（{s_name} · 基準 `{anchor_d} = Week {anchor_week}` · 假期不順延）\n"
@@ -992,8 +1039,9 @@ class WeeklyCalendarModal(discord.ui.Modal):
                 strict=True,
             )
         except ValueError as err:
+            err_l = _localize_modal_err(str(err), lang)
             await interaction.response.send_message(
-                tr(lang, f"⚠️ 輸入格式有誤：{err}", f"⚠️ Invalid date format: {err}"),
+                tr(lang, f"⚠️ 輸入格式有誤：{err_l}", f"⚠️ Invalid date format: {err_l}"),
                 ephemeral=True,
             )
             return
@@ -1020,9 +1068,11 @@ class WeeklyCalendarModal(discord.ui.Modal):
                 "compressed": [],
             },
         )
+        self.db.leave_managed_class(self.user_id)
         self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=tr(
                 lang,
                 f"✅ **固定星期一至五校曆已設定完成！**（{s_name} · 週一至週五固定對應 `1–5` · 假期不順延）",
@@ -1063,7 +1113,16 @@ class ShareCodeRedeemModal(discord.ui.Modal):
         if raw_code.upper().startswith("CLS-"):
             from class_sync_service import join_managed_class
 
-            joined = join_managed_class(self.db, self.user_id, raw_code)
+            try:
+                joined = join_managed_class(self.db, self.user_id, raw_code)
+            except ValueError as err:
+                err_s = (
+                    "You already manage a class. Please disband it in `/class` before joining another."
+                    if lang == "en"
+                    else (to_zh_hans(str(err)) if lang == "zh-Hans" else str(err))
+                )
+                await interaction.response.send_message(f"⚠️ {err_s}", ephemeral=True)
+                return
             if joined is None:
                 await interaction.response.send_message(
                     tr(
@@ -1076,7 +1135,8 @@ class ShareCodeRedeemModal(discord.ui.Modal):
                 return
             cls = joined["class"]
             if joined["needs_elective_picker"]:
-                await interaction.response.edit_message(
+                await edit_or_send_modal_response(
+                    interaction,
                     content=tr(
                         lang,
                         f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！**\n"
@@ -1089,7 +1149,8 @@ class ShareCodeRedeemModal(discord.ui.Modal):
                 )
             else:
                 embed, _ = _dashboard_for_user(self.db, self.user_id)
-                await interaction.response.edit_message(
+                await edit_or_send_modal_response(
+                    interaction,
                     content=tr(
                         lang,
                         f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！** 日後課表與停課校準會自動同步，隨時敲 `/timetable` 查課表！",
@@ -1115,10 +1176,12 @@ class ShareCodeRedeemModal(discord.ui.Modal):
         payload = redeemed["payload"]
         template = payload.get("template") or {}
         school_key = redeemed["school_key"] or None
+        self.db.leave_managed_class(self.user_id)
         _, needs_picker = apply_template_to_user(self.db, self.user_id, template, school_key=school_key)
 
         if needs_picker:
-            await interaction.response.edit_message(
+            await edit_or_send_modal_response(
+                interaction,
                 content=tr(
                     lang,
                     f"✅ **成功套用分享碼 `{redeemed['code']}`**（已複製學校校曆＋全班課表框架）！\n"
@@ -1131,7 +1194,8 @@ class ShareCodeRedeemModal(discord.ui.Modal):
             )
         else:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
-            await interaction.response.edit_message(
+            await edit_or_send_modal_response(
+                interaction,
                 content=tr(
                     lang,
                     f"✅ **成功套用分享碼 `{redeemed['code']}`**！現在隨時可敲 `/timetable` 查課表啦！",
@@ -1194,7 +1258,8 @@ class PasteAiJsonModal(discord.ui.Modal):
         template = parsed["template"]
         _, needs_picker = apply_template_to_user(self.db, self.user_id, template)
         if needs_picker:
-            await interaction.response.edit_message(
+            await edit_or_send_modal_response(
+                interaction,
                 content=tr(
                     lang,
                     "✅ **JSON 課表格式驗證成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
@@ -1205,7 +1270,8 @@ class PasteAiJsonModal(discord.ui.Modal):
             )
         else:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
-            await interaction.response.edit_message(
+            await edit_or_send_modal_response(
+                interaction,
                 content=tr(
                     lang,
                     "✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
@@ -1554,8 +1620,9 @@ class CalibrationModal(discord.ui.Modal):
                         tr(lang, "請填寫至少一個停課日期（例如 2026-09-02）。", "Please enter at least one suspended date (YYYY-MM-DD).")
                     )
             except ValueError as err:
+                err_l = _localize_modal_err(str(err), lang)
                 await interaction.response.send_message(
-                    tr(lang, f"⚠️ 格式有誤：{err}", f"⚠️ Invalid format: {err}"),
+                    tr(lang, f"⚠️ 格式有誤：{err_l}", f"⚠️ Invalid format: {err_l}"),
                     ephemeral=True,
                 )
                 return
@@ -1570,7 +1637,8 @@ class CalibrationModal(discord.ui.Modal):
             span_s = f"{susp_dates[0]}..{susp_dates[-1]}" if len(susp_dates) > 1 else susp_dates[0]
             if self.from_setup:
                 embed, _ = _dashboard_for_user(self.db, self.user_id)
-                await interaction.response.edit_message(
+                await edit_or_send_modal_response(
+                    interaction,
                     content=tr(
                         lang,
                         f"🌀 **已標記停課日 `{span_s}`（共 {len(susp_dates)} 天）！** 固定星期一至五不會順延。",
@@ -1632,8 +1700,9 @@ class CalibrationModal(discord.ui.Modal):
                         tr(lang, f"Day 必須介於 1 到 {cycle_len} 之間。", f"Day must be between 1 and {cycle_len}.")
                     )
         except ValueError as err:
+            err_l = _localize_modal_err(str(err), lang)
             await interaction.response.send_message(
-                tr(lang, f"⚠️ 格式有誤：{err}", f"⚠️ Invalid format: {err}"),
+                tr(lang, f"⚠️ 格式有誤：{err_l}", f"⚠️ Invalid format: {err_l}"),
                 ephemeral=True,
             )
             return
@@ -1651,7 +1720,8 @@ class CalibrationModal(discord.ui.Modal):
         label_txt = f"Week {anchor_week}" if anchor_week else f"Day {d_val}"
         if self.from_setup:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
-            await interaction.response.edit_message(
+            await edit_or_send_modal_response(
+                interaction,
                 content=tr(
                     lang,
                     f"🌀 **已校準完成！** 自 `{a_date}` 起按 `{label_txt}` 推算。",
@@ -1922,7 +1992,8 @@ class EditOfflineEventsModal(discord.ui.Modal):
                     last_error="",
                 )
         embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=tr(
                 lang,
                 f"✅ **校曆特別日程已更新！**（學校假期 `{len(holidays_list)}` 段 · 考試 `{len(exams_list)}` 段 · 壓縮時間表 `{len(compressed_list)}` 段）",
@@ -2025,7 +2096,9 @@ class CalibrationView(discord.ui.View):
 
     async def _on_reset(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        self.db.update_user_calibration(self.user_id, None)
+        cur_user = self.db.get_user(self.user_id)
+        reset_src = "personal_cleared" if (cur_user and cur_user.get("managed_class_id")) else "personal"
+        self.db.update_user_calibration(self.user_id, None, source=reset_src)
         msg = tr(lang, "✅ 已清除手動覆蓋，恢復跟隨學校原校曆！", "✅ Manual calibration cleared — back to original school calendar!")
         if self.from_setup:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -2074,17 +2147,19 @@ class ConfirmDeleteView(discord.ui.View):
             )
             return
         stats = self.db.delete_user_data(self.user_id, delete_created_share_codes=True)
+        mc_line_zh = f"\n- 已解散你管理的託管班別：`{stats['deleted_managed_classes']}` 個（同學課表均保留）" if stats.get("deleted_managed_classes") else ""
+        mc_line_en = f"\n- Disbanded managed class(es): `{stats['deleted_managed_classes']}` (classmates' data kept)" if stats.get("deleted_managed_classes") else ""
         await interaction.response.edit_message(
             content=tr(
                 lang,
                 "🗑️ **你的全部個人資料已從資料庫徹底清除！**\n"
                 f"- 已移除個人課表：`{stats['deleted_users']}` 筆\n"
-                f"- 已撤銷你建立的分享碼：`{stats['deleted_share_codes']}` 個\n"
+                f"- 已撤銷你建立的分享碼：`{stats['deleted_share_codes']}` 個{mc_line_zh}\n"
                 f"- 已清理孤立學校快取：`{stats['cleaned_orphan_schools']}` 間\n\n"
                 "隨時想重新使用，再敲 `/setup` 就好！",
                 "🗑️ **All your personal data has been permanently deleted!**\n"
                 f"- Removed timetable profile: `{stats['deleted_users']}`\n"
-                f"- Revoked share codes: `{stats['deleted_share_codes']}`\n"
+                f"- Revoked share codes: `{stats['deleted_share_codes']}`{mc_line_en}\n"
                 f"- Cleaned orphan school caches: `{stats['cleaned_orphan_schools']}`\n\n"
                 "Run `/setup` anytime if you want to start fresh!",
             ),
@@ -2297,6 +2372,7 @@ class DmPushSettingsView(discord.ui.View):
             self.user_id,
             mode="next_school",
             now_dt=get_local_now(),
+            track_metrics=False,
         )
         if payload.get("kind") == "unconfigured":
             await interaction.followup.send(
@@ -3105,11 +3181,22 @@ class MoreMenuView(_OwnerScopedSubMenu):
 
     async def _on_delete(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
+        managed_cnt = len(self.db.list_managed_classes_by_manager(self.user_id))
+        warn_zh = (
+            f"\n⚠️ 你目前管理的 `{managed_cnt}` 個託管班別也會一併解散（已加入同學的個人課表會完整保留）。"
+            if managed_cnt
+            else ""
+        )
+        warn_en = (
+            f"\n⚠️ Your `{managed_cnt}` managed class(es) will also be disbanded (members keep their own timetables)."
+            if managed_cnt
+            else ""
+        )
         await interaction.response.edit_message(
             content=tr(
                 lang,
-                "⚠️ **確定要刪除你在本機器人內的全部個人課表、校準與分享碼嗎？**（此操作無法復原）",
-                "⚠️ **Permanently delete all your timetable, calibration, and share-code data?** (Cannot be undone)",
+                f"⚠️ **確定要刪除你在本機器人內的全部個人課表、校準與分享碼嗎？**（此操作無法復原）{warn_zh}",
+                f"⚠️ **Permanently delete all your timetable, calibration, and share-code data?** (Cannot be undone){warn_en}",
             ),
             embed=None,
             view=ConfirmDeleteView(self.db, self.cooldowns, self.user_id),
@@ -3213,9 +3300,16 @@ class SetupDashboardView(discord.ui.View):
             return False
         return True
 
-    async def _on_open_calendar_hub(self, interaction: discord.Interaction) -> None:
+    def _ensure_first_click_lang(self) -> str:
         user = self.db.get_user(self.user_id)
-        lang = normalize_lang((user or {}).get("language"))
+        if user is None and self.lang != "zh-Hant":
+            self.db.upsert_user(self.user_id, language=self.lang)
+            return self.lang
+        return normalize_lang((user or {}).get("language") or self.lang)
+
+    async def _on_open_calendar_hub(self, interaction: discord.Interaction) -> None:
+        lang = self._ensure_first_click_lang()
+        user = self.db.get_user(self.user_id)
         school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
         if school is not None:
             content = _format_bound_school_banner(school, lang)
@@ -3236,8 +3330,8 @@ class SetupDashboardView(discord.ui.View):
         )
 
     async def _on_open_timetable_hub(self, interaction: discord.Interaction) -> None:
+        lang = self._ensure_first_click_lang()
         user = self.db.get_user(self.user_id)
-        lang = normalize_lang((user or {}).get("language"))
         has_school = bool(user and user.get("school_key") and self.db.get_school(user["school_key"]))
         has_timetable = bool(
             user
@@ -3314,7 +3408,7 @@ class SetupDashboardView(discord.ui.View):
         )
 
     async def _on_open_language(self, interaction: discord.Interaction) -> None:
-        lang = _user_lang(self.db, self.user_id)
+        lang = self._ensure_first_click_lang()
         await interaction.response.edit_message(
             content=tr(
                 lang,

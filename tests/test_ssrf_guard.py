@@ -149,6 +149,55 @@ class TestSSRFGuard(unittest.TestCase):
             detect_blocked_page("<html><body><script src='challenge-platform'></script><a href='basic.ics'>cal</a></body></html>", status=200)
         )
 
+    def test_wave9_cf_ics_bypass_js_exemption_and_multimember_gzip(self) -> None:
+        import gzip
+        from ssrf_guard import _decompress_bounded, _read_bounded_with_deadline, FetchBlockedError
+        import time
+
+        # 1. Cloudflare 403/503 with .ics substring is STILL flagged as cloudflare
+        self.assertEqual(
+            detect_blocked_page(
+                "<html><title>Just a moment...</title><body>fetching basic.ics</body></html>",
+                status=403,
+            ),
+            "cloudflare",
+        )
+        # 2. Password login form containing .ics in query param is flagged as login_wall
+        self.assertEqual(
+            detect_blocked_page(
+                "<html><title>eClass Login</title><form action='?next=cal.ics'><input type='password'></form></html>",
+                status=200,
+            ),
+            "login_wall",
+        )
+        # 3. Small JS file mentioning eclass is NOT flagged as login_wall
+        self.assertIsNone(
+            detect_blocked_page(
+                "const url = 'eclass/menu.js';",
+                status=200,
+                headers={"Content-Type": "application/javascript; charset=utf-8"},
+            )
+        )
+        # 4. Multi-member RFC 1952 gzip stream decompresses completely
+        mm_gz = gzip.compress(b"BEGIN:VCALENDAR\n") + gzip.compress(b"END:VCALENDAR\n")
+        self.assertEqual(_decompress_bounded(mm_gz, "gzip", max_bytes=1024), b"BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+
+        # 5. _read_bounded_with_deadline uses read1() and enforces global deadline
+        class _SlowStream:
+            def __init__(self) -> None:
+                self.read1_calls = 0
+
+            def read1(self, n: int) -> bytes:
+                self.read1_calls += 1
+                return b"A"
+
+            def read(self, n: int) -> bytes:
+                raise AssertionError("should prefer read1()")
+
+        ss = _SlowStream()
+        with self.assertRaises(FetchBlockedError):
+            _read_bounded_with_deadline(ss, 1024, time.monotonic() - 1.0, raise_on_limit=True)
+
 
 if __name__ == "__main__":
     unittest.main()

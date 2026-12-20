@@ -1,7 +1,6 @@
 [Unit]
 Description=HK Cycle Timetable Bot (Discord + SQLite Single-Process Service)
-After=network-online.target
-Wants=network-online.target
+After=default.target
 
 [Service]
 Type=simple

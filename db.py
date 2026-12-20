@@ -725,8 +725,8 @@ class TimetableDB:
             if other_user is not None:
                 return True
             other_cls = self._conn.execute(
-                "SELECT 1 FROM managed_classes WHERE school_key = ? AND manager_user_id != ? LIMIT 1",
-                (skey, uid),
+                "SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1",
+                (skey,),
             ).fetchone()
             if other_cls is not None:
                 return True
@@ -768,6 +768,7 @@ class TimetableDB:
         day_tips: dict[str, Any] | None = None,
         calibration: dict[str, Any] | None = None,
         clear_calibration: bool = False,
+        calibration_source: str | None = None,
         language: str | None = None,
     ) -> dict[str, Any]:
         uid = str(discord_user_id)
@@ -788,6 +789,18 @@ class TimetableDB:
                 resolved_school_key = existing["school_key"] if existing is not None else None
         else:
             resolved_school_key = existing["school_key"] if existing is not None else None
+
+        allowed_cal_srcs = ("personal", "class", "personal_cleared")
+        if calibration_source in allowed_cal_srcs:
+            next_cal_src = calibration_source
+        elif clear_calibration:
+            next_cal_src = "personal"
+        elif existing is not None:
+            next_cal_src = str(existing.get("calibration_source") or "personal")
+            if next_cal_src not in allowed_cal_srcs:
+                next_cal_src = "personal"
+        else:
+            next_cal_src = "personal"
 
         if existing is None:
             next_cal = "" if clear_calibration or calibration is None else _json_dumps(calibration)
@@ -822,8 +835,8 @@ class TimetableDB:
                 discord_user_id, school_key, class_name, homeroom,
                 electives_summary, bell_schedule_json, subjects_json,
                 cycle_days_json, raw_class_template_json, day_tips_json,
-                calibration_json, language, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                calibration_json, calibration_source, language, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(discord_user_id) DO UPDATE SET
                 school_key = excluded.school_key,
                 class_name = excluded.class_name,
@@ -835,6 +848,7 @@ class TimetableDB:
                 raw_class_template_json = excluded.raw_class_template_json,
                 day_tips_json = excluded.day_tips_json,
                 calibration_json = excluded.calibration_json,
+                calibration_source = excluded.calibration_source,
                 language = excluded.language,
                 updated_at = excluded.updated_at
             """,
@@ -850,6 +864,7 @@ class TimetableDB:
                 next_tpl,
                 next_tips,
                 next_cal,
+                next_cal_src,
                 next_lang,
                 now,
                 now,
@@ -874,6 +889,7 @@ class TimetableDB:
         day_tips: dict[str, Any] | None = None,
         calibration: dict[str, Any] | None = None,
         clear_calibration: bool = False,
+        calibration_source: str | None = None,
         language: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
@@ -891,6 +907,7 @@ class TimetableDB:
                     day_tips=day_tips,
                     calibration=calibration,
                     clear_calibration=clear_calibration,
+                    calibration_source=calibration_source,
                     language=language,
                 )
                 self._conn.commit()
@@ -912,7 +929,10 @@ class TimetableDB:
         source: str = "personal",
     ) -> dict[str, Any] | None:
         uid = str(discord_user_id)
-        cal_src = (source if source in ("personal", "class") else "personal") if calibration is not None else "personal"
+        if calibration is not None:
+            cal_src = source if source in ("personal", "class") else "personal"
+        else:
+            cal_src = "personal_cleared" if source == "personal_cleared" else "personal"
         with self._lock:
             existing = self.get_user(uid)
             if existing is None:
@@ -922,10 +942,7 @@ class TimetableDB:
                     uid,
                     calibration=calibration,
                     clear_calibration=(calibration is None),
-                )
-                self._conn.execute(
-                    "UPDATE users SET calibration_source = ?, updated_at = ? WHERE discord_user_id = ?",
-                    (cal_src, _utc_now_iso(), uid),
+                    calibration_source=cal_src,
                 )
                 self._conn.commit()
                 return self.get_user(uid)
@@ -1005,8 +1022,8 @@ class TimetableDB:
                 lag = cur_mins - p_mins
                 if 0 <= lag <= max_lag_minutes and last_pushed != local_date_iso:
                     target_push_date = local_date_iso
-                elif cur_mins < max_lag_minutes and last_pushed != yesterday_iso:
-                    # Handle midnight rollover (e.g. scheduled 23:55, checked at 00:05)
+                elif cur_mins < max_lag_minutes and (not last_pushed or last_pushed < yesterday_iso):
+                    # Handle midnight rollover (e.g. scheduled 23:55, checked at 00:05) without re-pushing today's users
                     wrap_lag = (cur_mins + 1440) - p_mins
                     if 0 <= wrap_lag <= max_lag_minutes:
                         target_push_date = yesterday_iso
@@ -1360,12 +1377,12 @@ class TimetableDB:
     # ---------- B2C2B Managed Classes ----------
 
     def _generate_unique_class_code_unlocked(self, cur: sqlite3.Cursor, col: str = "join_code") -> str:
-        allowed_col = "class_id" if col == "class_id" else "join_code"
+        # Check uniqueness across BOTH class_id and join_code to prevent cross-column collisions
         for _ in range(24):
             code = f"CLS-{''.join(secrets.choice(SHARE_ALPHABET) for _ in range(6))}"
             row = cur.execute(
-                f"SELECT 1 FROM managed_classes WHERE {allowed_col} = ? LIMIT 1",
-                (code,),
+                "SELECT 1 FROM managed_classes WHERE class_id = ? OR join_code = ? LIMIT 1",
+                (code, code),
             ).fetchone()
             if row is None:
                 return code
@@ -1608,9 +1625,13 @@ class TimetableDB:
         with self._lock:
             cur = self._conn.cursor()
             try:
-                row = cur.execute("SELECT class_id FROM managed_classes WHERE class_id = ? AND manager_user_id = ?", (cid, uid)).fetchone()
+                row = cur.execute(
+                    "SELECT class_id, school_key FROM managed_classes WHERE class_id = ? AND manager_user_id = ?",
+                    (cid, uid),
+                ).fetchone()
                 if row is None:
                     return None
+                mc_school_key = str(row["school_key"] or "")
                 cur.execute(
                     """
                     UPDATE users
@@ -1624,6 +1645,19 @@ class TimetableDB:
                 )
                 detached = cur.rowcount
                 cur.execute("DELETE FROM managed_classes WHERE class_id = ? AND manager_user_id = ?", (cid, uid))
+                # Garbage-collect unreferenced pack-* school rows so disbanded imports never accumulate
+                if mc_school_key.startswith("pack-"):
+                    s_row = cur.execute(
+                        "SELECT offline_config_json FROM schools WHERE school_key = ?",
+                        (mc_school_key,),
+                    ).fetchone()
+                    off_cfg = _json_loads(s_row["offline_config_json"], {}) if s_row else {}
+                    if s_row is not None and not (isinstance(off_cfg, dict) and off_cfg.get("directory_source")):
+                        used = cur.execute("SELECT 1 FROM users WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
+                        shared = cur.execute("SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
+                        managed = cur.execute("SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
+                        if used is None and shared is None and managed is None:
+                            cur.execute("DELETE FROM schools WHERE school_key = ?", (mc_school_key,))
                 self._conn.commit()
                 return {"detached_members": detached}
             except Exception:
@@ -1638,14 +1672,30 @@ class TimetableDB:
         *,
         bump_join_count: bool = False,
         calibration_source: str | None = None,
-    ) -> None:
+    ) -> bool:
         uid = str(discord_user_id)
         cid = (class_id or "").strip().upper()
         now = _utc_now_iso()
         with self._lock:
+            cur = self._conn.cursor()
             try:
-                if calibration_source in ("personal", "class"):
-                    self._conn.execute(
+                if not cid:
+                    return False
+                cls_exists = cur.execute(
+                    "SELECT 1 FROM managed_classes WHERE class_id = ? LIMIT 1",
+                    (cid,),
+                ).fetchone()
+                if cls_exists is None:
+                    return False
+                prev_row = cur.execute(
+                    "SELECT managed_class_id FROM users WHERE discord_user_id = ?",
+                    (uid,),
+                ).fetchone()
+                if prev_row is None:
+                    return False
+                was_already_in = str(prev_row["managed_class_id"] or "").upper() == cid
+                if calibration_source in ("personal", "class", "personal_cleared"):
+                    u_cur = cur.execute(
                         """
                         UPDATE users
                         SET managed_class_id = ?,
@@ -1657,7 +1707,7 @@ class TimetableDB:
                         (cid, int(version), calibration_source, now, uid),
                     )
                 else:
-                    self._conn.execute(
+                    u_cur = cur.execute(
                         """
                         UPDATE users
                         SET managed_class_id = ?,
@@ -1667,12 +1717,13 @@ class TimetableDB:
                         """,
                         (cid, int(version), now, uid),
                     )
-                if bump_join_count and cid:
-                    self._conn.execute(
+                if bump_join_count and not was_already_in and u_cur.rowcount > 0:
+                    cur.execute(
                         "UPDATE managed_classes SET join_count = join_count + 1 WHERE class_id = ?",
                         (cid,),
                     )
                 self._conn.commit()
+                return u_cur.rowcount > 0
             except Exception:
                 self._conn.rollback()
                 raise
@@ -1687,7 +1738,13 @@ class TimetableDB:
                     synced_class_version = 0,
                     calibration_source = 'personal',
                     updated_at = ?
-                WHERE discord_user_id = ? AND managed_class_id != ''
+                WHERE discord_user_id = ?
+                  AND managed_class_id != ''
+                  AND NOT EXISTS (
+                      SELECT 1 FROM managed_classes
+                      WHERE class_id = users.managed_class_id
+                        AND manager_user_id = users.discord_user_id
+                  )
                 """,
                 (_utc_now_iso(), uid),
             )
@@ -1778,7 +1835,11 @@ class TimetableDB:
                         "SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1",
                         (expected_skey,),
                     ).fetchone()
-                    if ref is not None or sc_ref is not None or adopt_cnt > 1:
+                    mc_ref = cur.execute(
+                        "SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1",
+                        (expected_skey,),
+                    ).fetchone()
+                    if ref is not None or sc_ref is not None or mc_ref is not None or adopt_cnt > 1:
                         cur.execute(
                             "UPDATE calendar_snapshots SET creator_user_id = '' WHERE snapshot_id = ?",
                             (sid,),

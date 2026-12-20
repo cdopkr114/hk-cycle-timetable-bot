@@ -1,7 +1,6 @@
 [Unit]
 Description=HK Cycle Timetable Bot — Weekly Polite HK School Calendar Directory Refresh
-After=network-online.target
-Wants=network-online.target
+After=default.target
 
 [Service]
 Type=oneshot

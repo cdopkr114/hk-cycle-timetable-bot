@@ -285,7 +285,8 @@ _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
     (("公民教育",), "CIV", "🌏"),
     (("公社", "公民", "通識", "通识"), "CS", "🌏"),
     (("戲劇", "戏剧"), "DRAMA", "🎭"),
-    (("圖書", "图书", "閱讀", "阅读"), "LIB", "📚"),
+    (("圖書", "图书"), "LIB", "📚"),
+    (("閱讀", "阅读"), "READ", "📖"),
     (("中國文學", "中国文学"), "CHIL", "📚"),
     (("英國文學", "英国文学"), "ELIT", "🪶"),
     (("英語口語", "英语口语", "英文口語", "英文口语"), "ENGO", "🗣️"),
@@ -489,7 +490,7 @@ def build_auto_day_reminders(
             )
         )
     if code_set & {"ICT", "IT", "CL", "COMP", "COM", "CODE"} and any(
-        re.search(r"\b(?:COMP|ICT|MMLC|IT)\b|電腦|电脑", str(it.get("room") or ""), re.I)
+        re.search(r"(?<![A-Z])(?:COMP|ICT|MMLC|IT)(?:\d+|[A-Z]?)(?![A-Z])|電腦|电脑", str(it.get("room") or ""), re.I)
         for it, c in zip(lessons, codes)
         if c in {"ICT", "IT", "CL", "COMP", "COM", "CODE"}
     ):

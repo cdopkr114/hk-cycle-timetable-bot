@@ -14,28 +14,41 @@ cd "$APP_DIR"
 
 lock_perms() {
   [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]] && chmod 600 "$ENV_FILE" || true
-  local db_rel="data/timetable.db"
-  if [[ -f "$ENV_FILE" ]]; then
-    local env_db
-    env_db="$(grep -E '^DB_PATH=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
-    env_db="${env_db#"${env_db%%[![:space:]]*}"}"
-    env_db="${env_db%"${env_db##*[![:space:]]}"}"
-    env_db="${env_db#\"}"
-    env_db="${env_db%\"}"
-    env_db="${env_db#\'}"
-    env_db="${env_db%\'}"
-    [[ -n "$env_db" ]] && db_rel="$env_db"
+  [[ -f "$LOG_FILE" && ! -L "$LOG_FILE" ]] && chmod 600 "$LOG_FILE" || true
+  [[ -f "${LOG_FILE}.1" && ! -L "${LOG_FILE}.1" ]] && chmod 600 "${LOG_FILE}.1" || true
+  local db_abs
+  if [[ -x "$VENV_PY" ]]; then
+    db_abs="$("$VENV_PY" - <<'PY'
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(".env"))
+raw = (os.getenv("DB_PATH") or "data/timetable.db").strip() or "data/timetable.db"
+p = Path(raw)
+if not p.is_absolute():
+    p = Path.cwd() / p
+print(str(p))
+PY
+)"
+  else
+    db_abs="$APP_DIR/data/timetable.db"
   fi
-  local db_abs="$db_rel"
-  [[ "$db_abs" != /* ]] && db_abs="$APP_DIR/$db_abs"
   for dbf in "$db_abs" "${db_abs}-wal" "${db_abs}-shm"; do
     [[ -f "$dbf" && ! -L "$dbf" ]] && chmod 600 "$dbf" || true
   done
   local data_dir bk_dir
   data_dir="$(dirname "$db_abs")"
-  [[ -d "$data_dir" && ! -L "$data_dir" ]] && chmod 700 "$data_dir" || true
+  # Avoid chmod 700 on shared system dirs such as /, /tmp, /var/tmp, or APP_DIR itself
+  if [[ -d "$data_dir" && ! -L "$data_dir" && "$data_dir" != "/" && "$data_dir" != "/tmp" && "$data_dir" != "/var/tmp" && "$data_dir" != "$APP_DIR" && "$data_dir" != "$HOME" ]]; then
+    chmod 700 "$data_dir" || true
+  fi
   bk_dir="$data_dir/backups"
-  [[ -d "$bk_dir" && ! -L "$bk_dir" ]] && chmod 700 "$bk_dir" || true
+  if [[ -d "$bk_dir" && ! -L "$bk_dir" ]]; then
+    chmod 700 "$bk_dir" || true
+    for bkf in "$bk_dir"/*.db; do
+      [[ -f "$bkf" && ! -L "$bkf" ]] && chmod 600 "$bkf" || true
+    done
+  fi
 }
 
 rotate_logs() {
@@ -43,9 +56,12 @@ rotate_logs() {
     local sz
     sz="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
     if [[ "$sz" -gt 2097152 ]]; then
-      cp -f -- "$LOG_FILE" "${LOG_FILE}.1"
-      chmod 600 "${LOG_FILE}.1" || true
-      : > "$LOG_FILE"
+      if [[ ! -L "${LOG_FILE}.1" ]]; then
+        (umask 077 && cp -f -- "$LOG_FILE" "${LOG_FILE}.1")
+        chmod 600 "${LOG_FILE}.1" || true
+        : > "$LOG_FILE"
+        chmod 600 "$LOG_FILE" || true
+      fi
     fi
   fi
 }
@@ -99,7 +115,7 @@ install_timers() {
 ACTION="${1:-status}"
 case "$ACTION" in
   check)
-    run_check || true
+    run_check
     ;;
   install-service)
     install_service
@@ -137,12 +153,24 @@ case "$ACTION" in
     run_check || true
     ;;
   logs)
-    touch "$LOG_FILE"
+    (umask 077 && touch "$LOG_FILE")
+    [[ -f "$LOG_FILE" && ! -L "$LOG_FILE" ]] && chmod 600 "$LOG_FILE" || true
     exec tail -n 50 -f "$LOG_FILE"
     ;;
   backup)
     lock_perms
-    "$VENV_PY" -c "from db import TimetableDB; db = TimetableDB(); p = db.backup_to(); db.close(); print('Backup created:', p)"
+    "$VENV_PY" - <<'PY'
+from pathlib import Path
+from dotenv import load_dotenv
+from db import TimetableDB
+load_dotenv(Path(".env"))
+db = TimetableDB()
+try:
+    p = db.backup_to()
+    print("Backup created:", p)
+finally:
+    db.close()
+PY
     ;;
   *)
     echo "Usage: ./bot_ctl.sh {check|install-service|install-timers|timers-status|start|stop|restart|status|logs|backup|refresh-directory}"

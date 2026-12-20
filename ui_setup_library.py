@@ -131,7 +131,8 @@ class CalendarSearchModal(discord.ui.Modal):
             snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=12)
         total_found = len(dir_matches) + len(snaps)
         if total_found == 0:
-            await interaction.response.edit_message(
+            await edit_or_send_modal_response(
+                interaction,
                 content=tr(
                     lang,
                     f"🔍 資料庫暫未收錄符合「`{q}`」的學校校曆。\n"
@@ -143,7 +144,8 @@ class CalendarSearchModal(discord.ui.Modal):
                 view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
             )
             return
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=tr(
                 lang,
                 f"🏫 找到 `{total_found}` 份相關學校校曆（校曆目錄 `{len(dir_matches)}` 間 · 校曆快照 `{len(snaps)}` 份），請從下方下拉選單點選一秒綁定：",
@@ -469,6 +471,7 @@ class CalendarSnapshotPickerView(discord.ui.View):
                     ephemeral=True,
                 )
                 return
+            self.db.leave_managed_class(self.user_id)
             embed, _ = _dashboard_for_user(self.db, self.user_id)
             days_cnt = len(bound.get("cache_cycle_days") or {})
             ev_cnt = len(bound.get("cache_events") or {})
@@ -524,6 +527,7 @@ class CalendarSnapshotPickerView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        self.db.leave_managed_class(self.user_id)
         snap, _ = adopted
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(

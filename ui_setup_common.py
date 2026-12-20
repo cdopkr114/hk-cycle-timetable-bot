@@ -73,7 +73,7 @@ async def handle_ui_error(
             await interaction.followup.send(msg, ephemeral=is_ephemeral)
         else:
             await interaction.response.send_message(msg, ephemeral=is_ephemeral)
-    except discord.HTTPException:
+    except Exception:
         pass
     return err_id
 
@@ -82,12 +82,16 @@ def is_bot_dm(interaction: Any) -> bool:
     """
     Return True when an interaction runs inside a 1-on-1 DM with the bot
     (as opposed to a server or group DM/private channel).
-    Falls back cleanly when `interaction.context` is absent (e.g. unit test mocks).
+    Handles discord.py 2.7.1 unset AppCommandContext() and unit test mocks safely.
     """
     ctx = getattr(interaction, "context", None)
     if ctx is not None:
         if hasattr(ctx, "dm_channel"):
-            return bool(getattr(ctx, "dm_channel", False))
+            all_three = all(hasattr(ctx, f) for f in ("guild", "dm_channel", "private_channel"))
+            if all_three and not any(bool(getattr(ctx, f, False)) for f in ("guild", "dm_channel", "private_channel")):
+                pass  # Unset discord.py AppCommandContext() — fall through to guild/channel check
+            else:
+                return bool(getattr(ctx, "dm_channel", False))
         ctx_name = str(getattr(ctx, "name", "") or "").lower()
         if ctx_name in ("bot_dm", "dm"):
             return True

@@ -872,6 +872,85 @@ class TestCalendarAndCalibration(unittest.TestCase):
             finally:
                 tdb.close()
 
+    def test_wave9_ics_rrule_vtimezone_demo_key_range_dates_and_bounds(self) -> None:
+        from ics_utils import (
+            _MULTI_CYCLE_RANGE_RE,
+            _expand_rrule_dates,
+            _parse_ics_duration_days,
+            _resolve_source_tz,
+            make_school_key,
+            parse_ics_events,
+        )
+        from calendar_parser import validate_calendar_json_with_weekday_crosscheck
+        from schedule_engine import compute_live_lesson_status, parse_date_ranges_text
+        from i18n import localize_event_text, to_zh_hans
+
+        # 1. Reserved prefix check blocks bare 'demo' slug
+        self.assertTrue(make_school_key("https://demo.香港/").startswith("sch-demo-"))
+
+        # 2. _MULTI_CYCLE_RANGE_RE does not falsely drop assembly time / floor labels
+        self.assertIsNone(_MULTI_CYCLE_RANGE_RE.search("Day 1 - 8:30 Assembly"))
+        self.assertIsNone(_MULTI_CYCLE_RANGE_RE.search("Day 3 - 4/F Hall"))
+        self.assertIsNotNone(_MULTI_CYCLE_RANGE_RE.search("Day 1 - 3"))
+
+        # 3. Duration supports +P3D and cross-midnight timed spans
+        self.assertEqual(_parse_ics_duration_days("+P3D", is_all_day=True), 3)
+        self.assertEqual(_parse_ics_duration_days("PT4H", is_all_day=False, start_time_sec=22 * 3600), 2)
+        self.assertEqual(_parse_ics_duration_days("P1D", is_all_day=False, start_time_sec=9 * 3600), 2)
+
+        # 4. IANA ZoneInfo takes precedence over static VTIMEZONE offset map
+        tz_ny = _resolve_source_tz("America/New_York", {"AMERICA/NEW_YORK": timezone(timedelta(hours=12))})
+        self.assertEqual(str(tz_ny), "America/New_York")
+
+        # 5. RRULE: MONTHLY with huge interval (divmod fast), BYDAY=1FR, WEEKLY WKST=SU, DAILY BYDAY, RDATE & THISANDFUTURE
+        m_dates = _expand_rrule_dates(date(2026, 9, 1), "FREQ=MONTHLY;INTERVAL=12000", date(2026, 9, 1), date(2026, 12, 31))
+        self.assertEqual(m_dates, [date(2026, 9, 1)])
+        fri_dates = _expand_rrule_dates(date(2026, 9, 1), "FREQ=MONTHLY;BYDAY=1FR", date(2026, 9, 1), date(2026, 10, 31))
+        self.assertEqual(fri_dates, [date(2026, 9, 4), date(2026, 10, 2)])
+        wk_dates = _expand_rrule_dates(date(2026, 9, 6), "FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=SU,MO", date(2026, 9, 1), date(2026, 9, 30))
+        self.assertIn(date(2026, 9, 7), wk_dates)
+        self.assertNotIn(date(2026, 9, 14), wk_dates)
+        # COUNT before win_start does not clamp at 400
+        cnt_dates = _expand_rrule_dates(date(2025, 1, 1), "FREQ=DAILY;COUNT=420", date(2026, 2, 1), date(2026, 3, 1))
+        self.assertTrue(cnt_dates)
+
+        # 6. parse_ics_events handles RDATE & RECURRENCE-ID;RANGE=THISANDFUTURE
+        ics_txt = (
+            "BEGIN:VCALENDAR\r\n"
+            "BEGIN:VEVENT\r\nUID:u1\r\nDTSTART;VALUE=DATE:20260901\r\nRRULE:FREQ=DAILY;COUNT=5\r\n"
+            "RDATE;VALUE=DATE:20260910\r\nSUMMARY:Master\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;VALUE=DATE;RANGE=THISANDFUTURE:20260903\r\n"
+            "DTSTART;VALUE=DATE:20260903\r\nSUMMARY:Updated\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        parsed_ev = parse_ics_events(ics_txt, min_date_iso="2026-09-01")
+        self.assertEqual([(e["start"], e["summary"]) for e in parsed_ev], [("2026-09-01", "Master"), ("2026-09-02", "Master"), ("2026-09-03", "Updated")])
+
+        # 7. parse_date_ranges_text strict mode catches '2026-12-21, 12-25'
+        with self.assertRaises(ValueError):
+            parse_date_ranges_text("2026-12-21, 12-25", strict=True)
+
+        # 8. calendar_parser rejects 9999-00 / 0000-01 and survives 9999-12-31 holiday end
+        self.assertFalse(validate_calendar_json_with_weekday_crosscheck('{"school_name":"EX","academic_year":"9999-00","holidays":["2026-09-01"]}')["ok"])
+        self.assertFalse(validate_calendar_json_with_weekday_crosscheck('{"school_name":"EX","academic_year":"0000-01","holidays":["2026-09-01"]}')["ok"])
+        ok_max = validate_calendar_json_with_weekday_crosscheck('{"school_name":"EX","academic_year":"2026-27","holidays":[{"start":"9999-12-30","end":"9999-12-31","label":"Max"}]}')
+        self.assertTrue(ok_max["ok"], ok_max.get("error"))
+
+        # 9. compute_live_lesson_status returns 'before' within 90 min before Period 1
+        hkt = timezone(timedelta(hours=8))
+        ls = compute_live_lesson_status(
+            [{"period": 1, "time": "08:30-09:15", "subject": "ENG", "room": "R301"}],
+            "2026-12-07",
+            datetime(2026, 12, 7, 8, 0, tzinfo=hkt),
+        )
+        self.assertEqual(ls["state"], "before")
+
+        # 10. i18n fixes: venue-only parens & 下拉表格 & 佈/佔
+        self.assertEqual(localize_event_text("中四級考試 (Hall)", "en"), "中四級考試 (Hall)")
+        self.assertEqual(to_zh_hans("下拉表格"), "下拉表格")
+        self.assertIn("布", to_zh_hans("發佈"))
+        self.assertIn("占", to_zh_hans("佔用"))
+
 
 if __name__ == "__main__":
     unittest.main()

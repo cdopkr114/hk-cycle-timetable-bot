@@ -11,7 +11,7 @@ RUN useradd --create-home --shell /bin/bash botuser
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY --chown=botuser:botuser . .
+COPY . .
 
 RUN mkdir -p /app/data && chown -R botuser:botuser /app/data && chmod 700 /app/data
 

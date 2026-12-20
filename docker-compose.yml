@@ -6,7 +6,7 @@ services:
     env_file:
       - .env
     volumes:
-      - ./data:/app/data
+      - timetable_data:/app/data
     mem_limit: 192m
     stop_grace_period: 15s
     read_only: true
@@ -21,3 +21,6 @@ services:
       options:
         max-size: "2m"
         max-file: "3"
+
+volumes:
+  timetable_data:

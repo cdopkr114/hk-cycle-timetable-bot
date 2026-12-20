@@ -339,7 +339,11 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             fp.close()
             return None
 
-        urlparts = urllib.parse.urlsplit(newurl)
+        try:
+            urlparts = urllib.parse.urlsplit(newurl)
+        except ValueError as err:
+            fp.close()
+            raise SSRFBlockedError("重新導向網址格式無效。") from err
         if urlparts.scheme.lower() not in ("http", "https", "ftp", ""):
             fp.close()
             raise SSRFBlockedError("重新導向使用了不支援的協定。")
@@ -390,20 +394,17 @@ def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | 
     text = body or ""
     low = text.lower()
     hdrs = {k.lower(): v.lower() for k, v in (headers or {}).items()}
+    ct_low = hdrs.get("content-type", "")
     has_cf_hdr = "cf-ray" in hdrs or "cloudflare" in hdrs.get("server", "")
+
+    # Skip heuristic checks for static JS/CSS assets served normally with 200
+    if status == 200 and any(tok in ct_low for tok in ("javascript", "ecmascript", "text/css")):
+        return None
 
     title_m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
     title_low = title_m.group(1).lower() if title_m else ""
 
-    # Never flag a page that already exposes public calendar / iCal markers
-    if (
-        "calendar.google.com" in low
-        or "google.com/calendar" in low
-        or ".ics" in low
-        or "begin:vcalendar" in low
-    ):
-        return None
-
+    # Check Cloudflare anti-bot challenges first so a ".ics" substring in a URL/body cannot bypass them
     hard_cf_sigs = tuple(sig for sig in CLOUDFLARE_SIGNATURES if sig != "challenge-platform")
     if any(sig in low for sig in hard_cf_sigs):
         return "cloudflare"
@@ -414,14 +415,30 @@ def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | 
     ):
         return "cloudflare"
 
+    # Never flag a real public iCalendar payload
+    if status == 200 and "begin:vcalendar" in low:
+        return None
+
+    has_pw_input = bool(re.search(r"<input[^>]+type\s*=\s*['\"]?password", text, re.I))
     has_login_sig = any(sig in low for sig in LOGIN_WALL_SIGNATURES)
     if not has_login_sig:
+        return None
+
+    # Allow public pages exposing Google Calendar / .ics links unless it's an error status or password form
+    if (
+        status not in (401, 403, 503)
+        and not (has_pw_input and len(text) < 30000)
+        and (
+            "calendar.google.com" in low
+            or "google.com/calendar" in low
+            or ".ics" in low
+        )
+    ):
         return None
 
     title_is_login = any(
         kw in title_low for kw in ("login", "sign in", "eclass", "intranet", "登入", "內聯網")
     )
-    has_pw_input = bool(re.search(r"<input[^>]+type\s*=\s*['\"]?password", text, re.I))
     has_cal_link = any(kw in low for kw in ("calendar", "校曆", "校历", "行事曆", "行事历"))
 
     if title_is_login:
@@ -474,24 +491,53 @@ def _decode_response_bytes(raw_bytes: bytes, content_type: str = "") -> str:
 
 
 def _decompress_bounded(raw_bytes: bytes, content_encoding: str, max_bytes: int) -> bytes:
-    """Safely stream-decompress gzip/deflate responses while enforcing max_bytes to prevent zip bombs."""
+    """Safely stream-decompress gzip/deflate responses (incl. multi-member RFC 1952 gzip) while enforcing max_bytes."""
     enc = (content_encoding or "").strip().lower()
     if not enc or enc == "identity":
         return raw_bytes
-    if enc in ("gzip", "x-gzip"):
-        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    elif enc == "deflate":
-        decomp = zlib.decompressobj(zlib.MAX_WBITS)
-    else:
-        raise FetchBlockedError("network_error", f"不支援的回應壓縮格式：{enc[:24]}")
 
-    try:
-        out = decomp.decompress(raw_bytes, max_length=max_bytes + 1)
-        if len(out) <= max_bytes:
-            tail = decomp.flush()
-            out += tail
-    except zlib.error:
-        if enc == "deflate":
+    if enc in ("gzip", "x-gzip"):
+        out_parts: list[bytes] = []
+        total_out = 0
+        remaining = raw_bytes
+        while remaining:
+            budget = max_bytes + 1 - total_out
+            if budget <= 0:
+                raise FetchBlockedError(
+                    "too_large",
+                    f"目標檔案解壓後大小超過安全上限（{max_bytes // (1024 * 1024)} MB）。",
+                )
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            try:
+                chunk = decomp.decompress(remaining, max_length=budget)
+                total_out += len(chunk)
+                if total_out <= max_bytes:
+                    tail = decomp.flush()
+                    total_out += len(tail)
+                    chunk += tail
+            except zlib.error:
+                raise FetchBlockedError("network_error", "回應 gzip 解壓失敗。")
+            if total_out > max_bytes:
+                raise FetchBlockedError(
+                    "too_large",
+                    f"目標檔案解壓後大小超過安全上限（{max_bytes // (1024 * 1024)} MB）。",
+                )
+            out_parts.append(chunk)
+            if not decomp.eof:
+                break
+            nxt = decomp.unused_data
+            if not nxt or len(nxt) >= len(remaining):
+                break
+            remaining = nxt
+        return b"".join(out_parts)
+
+    if enc == "deflate":
+        decomp = zlib.decompressobj(zlib.MAX_WBITS)
+        try:
+            out = decomp.decompress(raw_bytes, max_length=max_bytes + 1)
+            if len(out) <= max_bytes:
+                out += decomp.flush()
+        except zlib.error:
             try:
                 raw_decomp = zlib.decompressobj(-zlib.MAX_WBITS)
                 out = raw_decomp.decompress(raw_bytes, max_length=max_bytes + 1)
@@ -499,14 +545,52 @@ def _decompress_bounded(raw_bytes: bytes, content_encoding: str, max_bytes: int)
                     out += raw_decomp.flush()
             except zlib.error as err2:
                 raise FetchBlockedError("network_error", f"回應解壓失敗：{err2}") from err2
-        else:
-            raise FetchBlockedError("network_error", "回應 gzip 解壓失敗。")
-    if len(out) > max_bytes:
-        raise FetchBlockedError(
-            "too_large",
-            f"目標檔案解壓後大小超過安全上限（{max_bytes // (1024 * 1024)} MB）。",
-        )
-    return out
+        if len(out) > max_bytes:
+            raise FetchBlockedError(
+                "too_large",
+                f"目標檔案解壓後大小超過安全上限（{max_bytes // (1024 * 1024)} MB）。",
+            )
+        return out
+
+    raise FetchBlockedError("network_error", f"不支援的回應壓縮格式：{enc[:24]}")
+
+
+def _read_bounded_with_deadline(stream: Any, max_bytes: int, deadline: float, *, raise_on_limit: bool = True) -> bytes:
+    """Read bytes incrementally using read1() so slow-drip responses cannot bypass the global deadline."""
+    chunks: list[bytes] = []
+    total = 0
+    read1_fn = getattr(stream, "read1", None)
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            if raise_on_limit:
+                raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。")
+            break
+        raw_fp = getattr(stream, "fp", None)
+        raw_obj = getattr(raw_fp, "raw", None)
+        sock = getattr(raw_obj, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(rem)
+            except OSError:
+                pass
+        to_read = min(65536, max_bytes + 1 - total) if raise_on_limit else min(8192, max_bytes - total)
+        if to_read <= 0:
+            break
+        chunk = read1_fn(to_read) if callable(read1_fn) else stream.read(to_read)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            if raise_on_limit:
+                raise FetchBlockedError(
+                    "too_large",
+                    f"目標檔案大小超過安全上限（{max_bytes // (1024 * 1024)} MB）。",
+                )
+            chunks.append(chunk[: max_bytes - (total - len(chunk))])
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def safe_fetch_text(
@@ -542,32 +626,7 @@ def safe_fetch_text(
         with opener.open(req, timeout=min(float(timeout), rem_open)) as resp:
             final_url = resp.geturl()
             validate_public_https_url(final_url, resolve_dns=False)
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。")
-                raw_fp = getattr(resp, "fp", None)
-                raw_obj = getattr(raw_fp, "raw", None)
-                sock = getattr(raw_obj, "_sock", None)
-                if sock is not None and hasattr(sock, "settimeout"):
-                    try:
-                        sock.settimeout(rem)
-                    except OSError:
-                        pass
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise FetchBlockedError(
-                        "too_large",
-                        f"目標檔案大小超過安全上限（{max_bytes // (1024 * 1024)} MB）。",
-                    )
-                chunks.append(chunk)
-
-            raw_bytes = b"".join(chunks)
+            raw_bytes = _read_bounded_with_deadline(resp, max_bytes, deadline, raise_on_limit=True)
             content_encoding = str(resp.headers.get("Content-Encoding", ""))
             raw_bytes = _decompress_bounded(raw_bytes, content_encoding, max_bytes)
             content_type = str(resp.headers.get("Content-Type", ""))
@@ -595,8 +654,17 @@ def safe_fetch_text(
         raise
     except urllib.error.HTTPError as err:
         err_body = ""
+        err_hdrs = dict(err.headers.items()) if err.headers else {}
         try:
-            err_body = err.read(32768).decode("utf-8", errors="replace")
+            err_raw = _read_bounded_with_deadline(err, 32768, deadline, raise_on_limit=False)
+            err_enc = str(err.headers.get("Content-Encoding", "")) if err.headers else ""
+            if err_raw and err_enc:
+                try:
+                    err_raw = _decompress_bounded(err_raw, err_enc, 32768)
+                except FetchBlockedError:
+                    pass
+            err_ct = str(err.headers.get("Content-Type", "")) if err.headers else ""
+            err_body = _decode_response_bytes(err_raw, err_ct) if err_raw else ""
         except Exception:
             pass
         finally:
@@ -604,7 +672,6 @@ def safe_fetch_text(
                 err.close()
             except Exception:
                 pass
-        err_hdrs = dict(err.headers.items()) if err.headers else {}
         if detect_blocked_page(err_body, status=err.code, headers=err_hdrs) == "cloudflare":
             raise FetchBlockedError(
                 "cloudflare",

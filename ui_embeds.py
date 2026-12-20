@@ -12,6 +12,7 @@ Mobile-friendly trilingual Discord Embed builders for HK Primary & Secondary Tim
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 import discord
@@ -252,12 +253,16 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             description=_clamp(payload.get("message", tr(lang, "未能識別該日期。", "Date could not be recognized.")), 3500),
             color=0xF5A623,
         )
+        raw_synced = str(payload.get("synced_at_local") or "").strip()
+        synced_lbl = tr(lang, "未知", "Unknown") if raw_synced in ("", "未知", "Unknown") else (
+            to_zh_hans(raw_synced) if lang == "zh-Hans" else raw_synced
+        )
         embed.set_footer(
             text=_clamp(
                 tr(
                     lang,
-                    f"🌐 同步於 {payload.get('synced_at_local', '未知')}",
-                    f"🌐 Synced {payload.get('synced_at_local', 'Unknown')}",
+                    f"🌐 同步於 {synced_lbl}",
+                    f"🌐 Synced {synced_lbl}",
                 ),
                 512,
             )
@@ -508,14 +513,32 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     if meta_badges:
         desc_parts.append((" | " if lang == "en" else " ｜ ").join(meta_badges))
     if cls_sync and cls_sync.get("last_change_note"):
-        note_loc = _localize_class_note(str(cls_sync["last_change_note"]), lang)
-        desc_parts.append(
-            tr(
-                lang,
-                f"> 📢 **班別同步更新 (v{cls_sync['version']})**：{_clamp(note_loc, 160)}",
-                f"> 📢 **Class Sync Update (v{cls_sync['version']})**: {_clamp(note_loc, 160)}",
-            )
+        raw_note = str(cls_sync["last_change_note"]).strip()
+        is_default_v1 = int(cls_sync.get("version") or 1) == 1 and raw_note in (
+            "初始班別課表已發布",
+            "初始班别课表已发布",
+            "Initial class timetable published",
         )
+        note_fresh = True
+        raw_upd = str(cls_sync.get("updated_at") or "").strip()
+        if raw_upd:
+            try:
+                upd_dt = datetime.fromisoformat(raw_upd.replace("Z", "+00:00"))
+                if upd_dt.tzinfo is None:
+                    upd_dt = upd_dt.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - upd_dt).days > 7:
+                    note_fresh = False
+            except ValueError:
+                pass
+        if note_fresh and not is_default_v1:
+            note_loc = _localize_class_note(raw_note, lang)
+            desc_parts.append(
+                tr(
+                    lang,
+                    f"> 📢 **班別同步更新 (v{cls_sync['version']})**：{_clamp(note_loc, 160)}",
+                    f"> 📢 **Class Sync Update (v{cls_sync['version']})**: {_clamp(note_loc, 160)}",
+                )
+            )
 
     live_status = payload.get("live_status")
     if isinstance(live_status, dict) and live_status.get("banner"):

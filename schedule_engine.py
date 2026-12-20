@@ -281,7 +281,7 @@ def discover_school_ics(raw_url: str, *, include_partial: bool = False) -> dict[
             feed = safe_fetch_text(cand_url, timeout=cand_to, max_bytes=MAX_ICS_BYTES)
         except Exception:
             continue
-        if "BEGIN:VCALENDAR" not in feed.body[:1000]:
+        if "BEGIN:VCALENDAR" not in feed.body[:2000].upper():
             continue
         evs = parse_ics_events(feed.body)
         c_days = _extract_cycle_days_from_events(evs)
@@ -506,9 +506,9 @@ def sync_school_calendar(
                 "synced_at_ts": school["synced_at_ts"],
                 "synced_at_local": _localize_synced_label(school.get("synced_at_local") or "", lang)
                 or tr(lang, "官網活動 .ics 快取", "Events .ics Cached"),
-                "cycle_days_count": 0,
+                "cycle_days_count": len(cached_days),
                 "event_ranges_count": len(cached_events),
-                "cycle_days": {},
+                "cycle_days": cached_days,
                 "event_ranges": cached_events,
                 "live_ok": True,
                 "last_error": "",
@@ -521,9 +521,10 @@ def sync_school_calendar(
             if not ev_ranges and cached_events:
                 ev_ranges = cached_events
             synced_local = get_local_now().strftime("%Y-%m-%d %H:%M HKT")
+            preserved_days = cached_days if school["calendar_mode"] == "odd_even" else {}
             db.update_school_cache(
                 school_key,
-                cycle_days={},
+                cycle_days=preserved_days,
                 event_ranges=ev_ranges,
                 synced_at_ts=now_ts,
                 synced_at_local=synced_local,
@@ -532,9 +533,9 @@ def sync_school_calendar(
             return {
                 "synced_at_ts": now_ts,
                 "synced_at_local": synced_local,
-                "cycle_days_count": 0,
+                "cycle_days_count": len(preserved_days),
                 "event_ranges_count": len(ev_ranges),
-                "cycle_days": {},
+                "cycle_days": preserved_days,
                 "event_ranges": ev_ranges,
                 "live_ok": True,
                 "last_error": "",
@@ -544,9 +545,9 @@ def sync_school_calendar(
                 "synced_at_ts": float(school.get("synced_at_ts") or 0),
                 "synced_at_local": _localize_synced_label(school.get("synced_at_local") or "", lang)
                 or mode_labels[school["calendar_mode"]],
-                "cycle_days_count": 0,
+                "cycle_days_count": len(cached_days),
                 "event_ranges_count": len(cached_events),
-                "cycle_days": {},
+                "cycle_days": cached_days,
                 "event_ranges": cached_events,
                 "live_ok": False,
                 "last_error": _localize_sync_error(str(err), lang),
@@ -717,15 +718,16 @@ def parse_date_ranges_text(
     if not text:
         return []
     items: list[dict[str, str]] = []
-    # Split on newlines, or punctuation only when followed by another YYYY-MM-DD entry (preserves commas/、 inside labels)
+    # Split on newlines, or punctuation followed by another date token (including short MM-DD so strict mode catches missing years!)
     tokens = [
         t.strip()
-        for t in re.split(r"\n+|(?:[,，、;；]+(?=\s*\d{4}[-/]))", text)
+        for t in re.split(r"\n+|(?:[,，、;；]+(?=\s*\d{1,4}[-/.年]))", text)
         if t.strip()
     ]
+    _DATE_ATOM = r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?"
     for tok in tokens:
         m = re.match(
-            r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:\.\.|~|～|至|到|to|[-–—])\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:\s+(.*))?$",
+            rf"^({_DATE_ATOM})\s*(?:\.\.|~|～|至|到|to|[-–—])\s*({_DATE_ATOM})(?:\s+(.*)|(?=[^\d\s./\-–—~～至到])(.*))?$",
             tok,
             re.I,
         )
@@ -742,11 +744,14 @@ def parse_date_ranges_text(
             if (d2 - d1).days > 180:
                 if strict:
                     raise ValueError(f"日期區間 `{d1}..{d2}` 超過 180 天上限，請檢查年份是否輸入有誤。")
-                d2 = d1 + timedelta(days=180)
-            lbl = (m.group(3) or default_label).strip()
+                try:
+                    d2 = d1 + timedelta(days=180)
+                except OverflowError:
+                    d2 = date.max
+            lbl = (m.group(3) or m.group(4) or default_label).strip()
             items.append({"start": d1.isoformat(), "end": d2.isoformat(), "label": lbl})
             continue
-        m_single = re.match(r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?:\s+(.+)|(?=[^\d\s./\-–—~～至到])(.+))?$", tok)
+        m_single = re.match(rf"^({_DATE_ATOM})(?:\s+(.+)|(?=[^\d\s./\-–—~～至到])(.+))?$", tok)
         if m_single:
             try:
                 d1 = parse_flexible_date(m_single.group(1))
@@ -754,9 +759,12 @@ def parse_date_ranges_text(
                 if strict:
                     raise ValueError(f"{str(err)[:120]}") from err
                 continue
-            lbl = (m_single.group(2) or m_single.group(3) or default_label).strip()
-            if strict and re.match(r"^(?:\.\.|[-–—~～至到]|to\b)", lbl, re.I):
-                raise ValueError(f"未能識別日期區間：{tok[:80]!r}（區間請用完整年份 YYYY-MM-DD..YYYY-MM-DD）")
+            raw_lbl = (m_single.group(2) or m_single.group(3) or "").strip()
+            if re.match(r"^(?:\.\.|[-–—~～至到]|to\b)", raw_lbl, re.I):
+                if strict:
+                    raise ValueError(f"未能識別日期區間：{tok[:80]!r}（區間請用完整年份 YYYY-MM-DD..YYYY-MM-DD）")
+                continue
+            lbl = raw_lbl or default_label
             items.append({"start": d1.isoformat(), "end": d1.isoformat(), "label": lbl})
             continue
         if strict:
@@ -775,6 +783,8 @@ def expand_date_ranges(ranges: list[dict[str, str]], max_days_per_range: int = 6
         steps = 0
         while cur <= end and steps < max_days_per_range:
             dates.add(cur.isoformat())
+            if cur == date.max:
+                break
             cur += timedelta(days=1)
             steps += 1
     return sorted(dates)
@@ -796,6 +806,8 @@ def _build_date_lookup(ranges: list[dict[str, str]], *, max_days_per_range: int 
             out.setdefault(iso_c, [])
             if lbl and lbl not in out[iso_c]:
                 out[iso_c].append(lbl)
+            if cur == date.max:
+                break
             cur += timedelta(days=1)
             steps += 1
     return out
@@ -847,6 +859,8 @@ def _prepare_calendar_context(
                 ics_exam_dates.add(iso_c)
             if "compressed" in ev_tags:
                 ics_compressed_dates.add(iso_c)
+            if cur == date.max:
+                break
             cur += timedelta(days=1)
             steps += 1
 
@@ -961,17 +975,17 @@ def compute_offline_cycle_day(
 
     steps = 0
     if target_date > effective_anchor:
-        cur = effective_anchor + timedelta(days=1)
-        while cur <= target_date:
+        cur = effective_anchor
+        while cur < target_date:
+            cur += timedelta(days=1)
             if _is_school_day(cur):
                 steps += 1
-            cur += timedelta(days=1)
     elif target_date < effective_anchor:
-        cur = effective_anchor - timedelta(days=1)
-        while cur >= target_date:
+        cur = effective_anchor
+        while cur > target_date:
+            cur -= timedelta(days=1)
             if _is_school_day(cur):
                 steps -= 1
-            cur -= timedelta(days=1)
 
     computed_day = ((anchor_day_int - 1 + steps) % cycle_len) + 1
     return computed_day, events, tags
@@ -1209,6 +1223,10 @@ def get_day_info(
 
     cal_suspended = set((calibration or {}).get("suspended_dates") or [])
     is_cal_suspended = iso in cal_suspended
+    has_shifted_suspension = any(
+        (sd_obj := _safe_parse_date(sd)) is not None and sd_obj <= d
+        for sd in cal_suspended
+    )
     cal_anchor_parsed = _safe_parse_date((calibration or {}).get("anchor_date"))
     cal_has_anchor_val = bool((calibration or {}).get("anchor_day") or (calibration or {}).get("anchor_week"))
     is_cal_active = bool(cal_anchor_parsed is not None and cal_has_anchor_val and d >= cal_anchor_parsed)
@@ -1245,7 +1263,7 @@ def get_day_info(
             calibration=calibration,
             ics_events=event_ranges,
         )
-        calibration_applied = bool(is_cal_active or is_cal_suspended)
+        calibration_applied = bool(is_cal_active or is_cal_suspended or has_shifted_suspension)
     elif calendar_mode == "snapshot":
         snap_off_merged = {
             "cycle_length": offline_cfg.get("cycle_length") or school_cfg.get("cycle_length") or len(config.get("cycle_days") or {}) or 6,
@@ -1299,6 +1317,7 @@ def get_day_info(
                     calibration=calibration,
                     ics_events=event_ranges,
                 )
+                calibration_applied = bool(has_shifted_suspension)
             else:
                 _, events, tags = _prepare_calendar_context(
                     d, snap_off_merged, calibration=calibration, ics_events=event_ranges
@@ -1613,7 +1632,7 @@ def compute_live_lesson_status(
                     f"⏭️ **Next in `{wait_en}`: {cur_b}** (starts `{start_hhmm}`)",
                 )
             return {
-                "state": "before" if idx == 0 and wait > 90 else "upcoming",
+                "state": "before" if idx == 0 else "upcoming",
                 "active_period": None,
                 "next_period": int(item["period"]),
                 "remaining_min": None,
@@ -2009,17 +2028,17 @@ def build_user_schedule_payload(
     mode: str = "next_school",
     custom: str = "",
     now_dt: datetime | None = None,
+    track_metrics: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """
     Build structured schedule payload + runtime user_config for a Discord user in SQLite.
     Returns (payload, runtime_config). runtime_config is None if user has no profile yet.
     """
     user = db.get_user(discord_user_id)
-    has_lessons = bool(user and any((user.get("cycle_days") or {}).values()))
-    if user is None or (not user.get("school_key") and not has_lessons):
-        return {"kind": "unconfigured", "language": normalize_lang((user or {}).get("language"))}, None
+    if user is None:
+        return {"kind": "unconfigured", "language": normalize_lang(None)}, None
 
-    # Lazy self-healing sync if the user belongs to a managed class with a newer published version
+    # Lazy self-healing sync runs BEFORE checking school_key/lessons so newly joined unbound students self-heal
     managed_cls: dict[str, Any] | None = None
     mc_id = str(user.get("managed_class_id") or "").strip()
     if mc_id:
@@ -2029,6 +2048,10 @@ def build_user_schedule_payload(
 
             sync_member_to_class(db, discord_user_id, managed_cls)
             user = db.get_user(discord_user_id) or user
+
+    has_lessons = bool(user and any((user.get("cycle_days") or {}).values()))
+    if not user.get("school_key") and not has_lessons:
+        return {"kind": "unconfigured", "language": normalize_lang(user.get("language"))}, None
 
     school = db.get_school(user["school_key"]) if user.get("school_key") else None
     runtime_cfg = build_runtime_user_config(user, school)
@@ -2078,7 +2101,7 @@ def build_user_schedule_payload(
     )
     payload["has_live_ics"] = has_live_ics
     if managed_cls is not None:
-        if payload.get("kind") != "error":
+        if track_metrics and payload.get("kind") != "error":
             db.increment_managed_class_query_count(managed_cls["class_id"])
         payload["class_sync"] = {
             "class_id": managed_cls["class_id"],

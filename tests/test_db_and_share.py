@@ -263,6 +263,49 @@ class TestDBAndShare(unittest.TestCase):
             self.assertIn("optout.edu.hk", hosts)
             self.assertIn("blocked.edu.hk", hosts)
 
+    def test_wave9_db_midnight_rollover_shared_guard_and_scanner_hostname(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+        import scan_hk_schools
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tdb = TimetableDB(f"{tmpdir}/w9.db")
+            try:
+                tdb.upsert_school(school_key="w9-sch", name="W9 School", short_name="W9", calendar_mode="weekly", cycle_length=5)
+                tdb.upsert_user("u_roll", school_key="w9-sch", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+                tdb.update_user_dm_push("u_roll", enabled=True, push_time="23:55")
+                # Already pushed TODAY (2026-12-08) -> 00:05 rollover check MUST NOT re-push for yesterday!
+                tdb.mark_dm_pushed("u_roll", "2026-12-08")
+                self.assertEqual(tdb.list_due_dm_push_users("2026-12-08", "00:05"), [])
+
+                # is_school_shared_or_directory includes manager's own managed_class
+                tdb.upsert_user("u_mgr", school_key="w9-sch", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+                tdb.create_managed_class("u_mgr", school_key="w9-sch", school_name="W9", class_name="4A", homeroom="R1", template={"grid": {"1": [{"period": 1, "subject": "ENG"}]}})
+                self.assertTrue(tdb.is_school_shared_or_directory("w9-sch", exclude_user_id="u_mgr"))
+
+                # Exact hostname match prevents css.edu.hk matching excss.edu.hk
+                tdb.upsert_school(
+                    school_key="ext-shared",
+                    name="Alpha Secondary",
+                    short_name="Alpha",
+                    calendar_mode="ics",
+                    calendar_page_url="https://excss.edu.hk/cal",
+                    cycle_ics_url="https://ext.example.com/c.ics",
+                    cycle_length=6,
+                )
+                iso_key, _ = scan_hk_schools._resolve_directory_school_key(
+                    tdb,
+                    {"url": "https://css.edu.hk", "host": "css.edu.hk"},
+                    {"school_key": "ext-shared", "calendar_page_url": "https://css.edu.hk/cal", "cycle_ics_url": "https://ext.example.com/c.ics"},
+                )
+                self.assertNotEqual(iso_key, "ext-shared")
+            finally:
+                tdb.close()
+
+        # Opt-out normalizes full URLs with trailing slash/dot
+        with patch.dict("os.environ", {"OPT_OUT_HOSTS": "https://www.OptOut.edu.hk./"}):
+            self.assertIn("optout.edu.hk", scan_hk_schools.load_opt_out_hosts())
+
 
 if __name__ == "__main__":
     unittest.main()

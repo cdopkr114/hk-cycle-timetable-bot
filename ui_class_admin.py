@@ -11,6 +11,7 @@ Discord delivery adapter for the B2C2B /class management console:
 
 from __future__ import annotations
 
+import asyncio
 import io
 import re
 from typing import Any
@@ -47,6 +48,63 @@ from ui_setup_common import (
 )
 
 MAX_CLASS_PACK_BYTES = 512 * 1024
+
+_EN_SYNC_ERROR_MAP: tuple[tuple[str, str], ...] = (
+    ("尚未建立個人課表", "No personal timetable yet. Please finish `/setup` first."),
+    ("尚未匯入任何班別課表", "No class timetable imported yet — cannot publish a class template."),
+    ("找不到指定的託管班別", "Managed class not found."),
+    ("只有班別管理者可以發布班別更新", "Only the class manager can push timetable updates."),
+    ("只有班別管理者可以發布全班校準", "Only the class manager can broadcast class calibration."),
+    ("只有班別管理者可以匯出班別部署包", "Only the class manager can export the class deployment pack."),
+    ("你目前已管理自己的託管班別", "You already manage a class. Please disband it in `/class` before joining another."),
+    ("你目前已管理一個託管班別", "You already manage a class. Please disband it in `/class` before importing a new pack."),
+    ("班別部署包 JSON 是空的", "Class pack JSON is empty."),
+    ("超過 512 KB", "Class pack exceeds the 512 KB limit."),
+    ("JSON 格式有誤", "Invalid JSON format in class pack."),
+    ("最外層必須是 JSON 物件", "Class pack root must be a JSON object."),
+    ("不支援的部署包格式版本", "Unsupported class pack schema version (requires `b2c2b_class_pack_v1`)."),
+    ("缺少有效的 `template`", "Class pack is missing a valid `template` object."),
+    ("課表範本驗證失敗", "Timetable template validation failed."),
+    ("未通過安全檢查", "Calendar URL inside class pack failed SSRF security validation."),
+    ("class_calibration", "Invalid `class_calibration` fields in class pack."),
+    ("offline_config", "Invalid `offline_config` fields in class pack."),
+    ("snapshot_cache", "Invalid `snapshot_cache` fields in class pack."),
+    ("suspended_dates", "Invalid `suspended_dates` entries in class pack."),
+)
+
+
+def _localize_sync_error(raw_msg: str, lang: str) -> str:
+    s = str(raw_msg or "")
+    norm = normalize_lang(lang)
+    if norm == "en":
+        for needle, en_msg in _EN_SYNC_ERROR_MAP:
+            if needle in s:
+                return en_msg
+        if any("\u4e00" <= ch <= "\u9fff" for ch in s):
+            return "Operation could not be completed. Please double-check your input and try again."
+        return s
+    if norm == "zh-Hans":
+        return to_zh_hans(s)
+    return s
+
+
+def _check_class_cooldown(
+    cooldowns: CooldownManager | None,
+    user_id: str,
+    action: str,
+    seconds: float,
+    lang: str,
+) -> str | None:
+    if cooldowns is None:
+        return None
+    wait_s = cooldowns.check_and_touch(user_id, action, seconds)
+    if wait_s > 0:
+        return tr(
+            lang,
+            f"⏳ 操作太快啦，請等 `{wait_s:.0f}` 秒再試！",
+            f"⏳ Please wait `{wait_s:.0f}s` before trying again!",
+        )
+    return None
 
 
 def resolve_class_console_state(
@@ -110,17 +168,21 @@ class ClassPublishNoteModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
+        cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_publish", 8.0, lang)
+        if cd_msg:
+            await interaction.response.send_message(cd_msg, ephemeral=True)
+            return
         try:
-            res = publish_class_from_manager(
+            res = await asyncio.to_thread(
+                publish_class_from_manager,
                 self.db,
                 self.user_id,
                 class_id=self.class_id,
                 change_note=self.note_input.value.strip(),
             )
         except (ValueError, PermissionError) as err:
-            err_s = to_zh_hans(str(err)) if lang == "zh-Hans" else str(err)
             await interaction.response.send_message(
-                tr(lang, f"⚠️ {err_s}", f"⚠️ {err_s}"),
+                f"⚠️ {_localize_sync_error(str(err), lang)}",
                 ephemeral=True,
             )
             return
@@ -244,7 +306,14 @@ class ClassCalibrationModal(discord.ui.Modal):
             return
         school = self.db.get_school(cls["school_key"]) if cls.get("school_key") else None
         cal_mode = (school or {}).get("calendar_mode", "offline")
-        cycle_len = int((school or {}).get("cycle_length") or (cls.get("template") or {}).get("cycle_length") or 6)
+        tpl_grid = (cls.get("template") or {}).get("grid") or {}
+        tpl_max_day = max((int(k) for k in tpl_grid.keys() if str(k).isdigit()), default=0)
+        tpl_clen = int((cls.get("template") or {}).get("cycle_length") or 0)
+        raw_school_clen = int((school or {}).get("cycle_length") or 0)
+        if cal_mode in ("offline", "weekly", "odd_even") or not (school or {}).get("cycle_ics_url"):
+            cycle_len = max(1, min(14, max(raw_school_clen, tpl_clen, tpl_max_day, 6)))
+        else:
+            cycle_len = max(1, min(14, raw_school_clen or tpl_clen or 6))
 
         calibration: dict[str, Any] | None = None
         try:
@@ -262,9 +331,20 @@ class ClassCalibrationModal(discord.ui.Modal):
                         }
             else:
                 raw_val = self.actual_input.value.strip()
-                if raw_val:
+                raw_susp = self.suspended_input.value.strip()
+                if not raw_val and raw_susp:
+                    susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
+                    if susp_dates:
+                        calibration = {
+                            "anchor_date": "",
+                            "anchor_day": None,
+                            "cycle_length": cycle_len,
+                            "suspended_dates": susp_dates,
+                            "note": "class_suspension",
+                        }
+                elif raw_val:
                     a_date = parse_flexible_date((self.anchor_date.value or "").strip() or get_local_now().date().isoformat()).isoformat()
-                    susp_dates = expand_date_ranges(parse_date_ranges_text(self.suspended_input.value, strict=True))
+                    susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
                     if a_date in susp_dates:
                         raise ValueError(
                             tr(
@@ -300,16 +380,29 @@ class ClassCalibrationModal(discord.ui.Modal):
                         calibration["anchor_week"] = anchor_week
         except ValueError as err:
             await interaction.response.send_message(
-                tr(lang, f"⚠️ 格式有誤：{err}", f"⚠️ Invalid format: {err}"),
+                tr(lang, f"⚠️ 格式有誤：{_localize_sync_error(str(err), lang)}", f"⚠️ Invalid format: {_localize_sync_error(str(err), lang)}"),
                 ephemeral=True,
             )
             return
 
+        cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_calibrate", 8.0, lang)
+        if cd_msg:
+            await interaction.response.send_message(cd_msg, ephemeral=True)
+            return
+
         try:
-            res = publish_class_calibration(self.db, self.user_id, self.class_id, calibration)
+            res = await asyncio.to_thread(
+                publish_class_calibration,
+                self.db,
+                self.user_id,
+                self.class_id,
+                calibration,
+            )
         except (ValueError, PermissionError) as err:
-            err_s = to_zh_hans(str(err)) if lang == "zh-Hans" else str(err)
-            await interaction.response.send_message(f"⚠️ {err_s}", ephemeral=True)
+            await interaction.response.send_message(
+                f"⚠️ {_localize_sync_error(str(err), lang)}",
+                ephemeral=True,
+            )
             return
 
         updated_cls = res["class"]
@@ -369,7 +462,18 @@ class JoinClassCodeModal(discord.ui.Modal):
         from ui_setup import ElectivePickerView, SetupDashboardView
 
         lang = _user_lang(self.db, self.user_id)
-        res = join_managed_class(self.db, self.user_id, self.code_input.value)
+        cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_join", 5.0, lang)
+        if cd_msg:
+            await interaction.response.send_message(cd_msg, ephemeral=True)
+            return
+        try:
+            res = await asyncio.to_thread(join_managed_class, self.db, self.user_id, self.code_input.value)
+        except ValueError as err:
+            await interaction.response.send_message(
+                f"⚠️ {_localize_sync_error(str(err), lang)}",
+                ephemeral=True,
+            )
+            return
         if res is None:
             await interaction.response.send_message(
                 tr(lang, "⚠️ 找不到該班別加入碼，或該加入碼已輪換／班別已解散。", "⚠️ Join code not found, rotated, or class disbanded."),
@@ -447,34 +551,47 @@ class ImportClassPackModal(discord.ui.Modal):
                 ephemeral=True,
             )
             return
+        cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_import_pack", 15.0, lang)
+        if cd_msg:
+            await interaction.response.send_message(cd_msg, ephemeral=True)
+            return
         await interaction.response.defer()
         raw_bytes = await att.read()
+        is_ephemeral = not is_bot_dm(interaction)
         if len(raw_bytes) > MAX_CLASS_PACK_BYTES:
-            await interaction.edit_original_response(
-                content=tr(lang, "⚠️ 部署包檔案超過 `512 KB` 上限。", "⚠️ Class pack file exceeds `512 KB` limit."),
-            )
+            limit_msg = tr(lang, "⚠️ 部署包檔案超過 `512 KB` 上限。", "⚠️ Class pack file exceeds `512 KB` limit.")
+            try:
+                await interaction.edit_original_response(content=limit_msg)
+            except discord.HTTPException:
+                await interaction.followup.send(content=limit_msg, ephemeral=is_ephemeral)
             return
         try:
-            res = import_class_pack_json(
+            res = await asyncio.to_thread(
+                import_class_pack_json,
                 self.db,
                 self.user_id,
                 raw_bytes.decode("utf-8-sig", errors="replace"),
             )
         except ValueError as err:
-            err_s = to_zh_hans(str(err)) if lang == "zh-Hans" else str(err)
-            await interaction.edit_original_response(content=clamp_content(f"⚠️ {err_s}"))
+            err_msg = clamp_content(f"⚠️ {_localize_sync_error(str(err), lang)}")
+            try:
+                await interaction.edit_original_response(content=err_msg)
+            except discord.HTTPException:
+                await interaction.followup.send(content=err_msg, ephemeral=is_ephemeral)
             return
         cls = res["class"]
         role, metrics = resolve_class_console_state(self.db, self.user_id)
-        await interaction.edit_original_response(
-            content=tr(
-                lang,
-                f"🎉 **已從部署包建立託管班別 `{cls['join_code']}`！**",
-                f"🎉 **Deployed managed class `{cls['join_code']}` from class pack!**",
-            ),
-            embed=build_class_admin_embed(metrics, role=role, lang=lang),
-            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+        ok_msg = tr(
+            lang,
+            f"🎉 **已從部署包建立託管班別 `{cls['join_code']}`！**",
+            f"🎉 **Deployed managed class `{cls['join_code']}` from class pack!**",
         )
+        ok_embed = build_class_admin_embed(metrics, role=role, lang=lang)
+        ok_view = ClassAdminDashboardView(self.db, self.cooldowns, self.user_id)
+        try:
+            await interaction.edit_original_response(content=ok_msg, embed=ok_embed, view=ok_view)
+        except discord.HTTPException:
+            await interaction.followup.send(content=ok_msg, embed=ok_embed, view=ok_view, ephemeral=is_ephemeral)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="ImportClassPackModal")
@@ -545,9 +662,11 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         db: TimetableDB,
         cooldowns: CooldownManager | None,
         user_id: str,
+        *,
+        lang_override: str | None = None,
     ) -> None:
         super().__init__(db, cooldowns, user_id)
-        lang = _user_lang(db, self.user_id)
+        lang = _user_lang(db, self.user_id, fallback_lang=lang_override)
         self.lang = lang
         role, metrics = resolve_class_console_state(db, self.user_id)
         self.role = role
@@ -633,6 +752,10 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
 
     async def _on_rotate_code(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
+        cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_rotate", 5.0, lang)
+        if cd_msg:
+            await interaction.response.send_message(cd_msg, ephemeral=True)
+            return
         updated = self.db.rotate_managed_class_join_code(self.class_id, self.user_id)
         if updated is None:
             await interaction.response.send_message(tr(lang, "⚠️ 無權操作此班別。", "⚠️ Unauthorized."), ephemeral=True)
@@ -650,10 +773,17 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
 
     async def _on_export_pack(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
+        cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_export", 5.0, lang)
+        if cd_msg:
+            await interaction.response.send_message(cd_msg, ephemeral=True)
+            return
         try:
             raw_json = export_class_pack_json(self.db, self.class_id, self.user_id)
         except (ValueError, PermissionError) as err:
-            await interaction.response.send_message(f"⚠️ {err}", ephemeral=True)
+            await interaction.response.send_message(
+                f"⚠️ {_localize_sync_error(str(err), lang)}",
+                ephemeral=True,
+            )
             return
         cls = self.db.get_managed_class(self.class_id)
         safe_cls = re.sub(r"[^A-Za-z0-9_-]+", "_", str((cls or {}).get("class_name") or "class"))[:20] or "class"
@@ -682,11 +812,15 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
 
     async def _on_member_sync(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
+        cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_member_sync", 5.0, lang)
+        if cd_msg:
+            await interaction.response.send_message(cd_msg, ephemeral=True)
+            return
         cls = self.db.get_managed_class(self.class_id)
         if cls is None:
             await interaction.response.send_message(tr(lang, "⚠️ 該班別已解散。", "⚠️ This class has been disbanded."), ephemeral=True)
             return
-        sync_member_to_class(self.db, self.user_id, cls)
+        await asyncio.to_thread(sync_member_to_class, self.db, self.user_id, cls)
         role, metrics = resolve_class_console_state(self.db, self.user_id)
         await interaction.response.edit_message(
             content=tr(
@@ -700,7 +834,13 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
 
     async def _on_member_leave(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        leave_managed_class_keep_personal(self.db, self.user_id)
+        left = leave_managed_class_keep_personal(self.db, self.user_id)
+        if not left:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 班別管理者不可直接退出自己的班別，請改用「解散班別」。", "⚠️ Class managers cannot leave their own class — use Disband instead."),
+                ephemeral=True,
+            )
+            return
         role, metrics = resolve_class_console_state(self.db, self.user_id)
         await interaction.response.edit_message(
             content=tr(

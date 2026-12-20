@@ -182,14 +182,14 @@ def _normalize_academic_year(raw: str) -> str:
     m_long = re.fullmatch(r"(\d{4})\s*[-–—/／]\s*(\d{4})", s)
     if m_long:
         y1, y2 = int(m_long.group(1)), int(m_long.group(2))
-        if y2 != y1 + 1:
-            raise ValueError(f"`academic_year` 必須為連續學年：{s!r}（應為如 `2026-27`）")
+        if not (1900 <= y1 <= 9998) or y2 != y1 + 1:
+            raise ValueError(f"`academic_year` 必須為連續有效學年：{s!r}（應為如 `2026-27`）")
         return f"{y1}-{y2 % 100:02d}"
     m_short = re.fullmatch(r"(\d{4})\s*[-–—/／]\s*(\d{2})", s)
     if m_short:
         y1, y2_s = int(m_short.group(1)), int(m_short.group(2))
-        if y2_s != (y1 + 1) % 100:
-            raise ValueError(f"`academic_year` 必須為連續學年：{s!r}（應為如 `2026-27`）")
+        if not (1900 <= y1 <= 9998) or y2_s != (y1 + 1) % 100:
+            raise ValueError(f"`academic_year` 必須為連續有效學年：{s!r}（應為如 `2026-27`）")
         return f"{y1}-{y2_s:02d}"
     raise ValueError(f"`academic_year` 格式無效：{s!r}（應為如 `2026-27`）")
 
@@ -211,7 +211,10 @@ def _parse_bool_flag(raw: Any, default: bool = True) -> bool:
 
 def _sanitize_cal_source_url(raw_candidate: Any) -> str:
     s = str(raw_candidate or "").strip()[:300]
-    if not s or any(ch.isspace() or ch in "()[]" for ch in s):
+    if (
+        not s
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "()[]\\" for ch in s)
+    ):
         return ""
     if "://" not in s and re.match(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/.*)?$", s):
         s = "https://" + s
@@ -221,16 +224,25 @@ def _sanitize_cal_source_url(raw_candidate: Any) -> str:
         return ""
     if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
         return ""
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".localhost")):
+    if parsed.username is not None or parsed.password is not None:
         return ""
+    from ssrf_guard import (
+        SSRFBlockedError,
+        _is_disallowed_ip,
+        _normalize_and_check_host,
+        _parse_literal_ip,
+    )
+
     try:
-        ip_obj = ipaddress.ip_address(host)
-        if not ip_obj.is_global:
+        ascii_host = _normalize_and_check_host(parsed.hostname or "")
+    except SSRFBlockedError:
+        return ""
+    lit_ip = _parse_literal_ip(ascii_host)
+    if lit_ip is not None:
+        if _is_disallowed_ip(lit_ip):
             return ""
-    except ValueError:
-        if "." not in host:
-            return ""
+    elif "." not in ascii_host:
+        return ""
     return s
 
 
@@ -417,7 +429,7 @@ def validate_calendar_json_with_weekday_crosscheck(
                 if isinstance(raw_day_val, str):
                     s_oe = raw_day_val.strip()
                     m_oe_val = re.fullmatch(
-                        r"(?:(?:week|wk|周|週)\s*([ab])|([ab])|([單单])[週周]?|([雙双])[週周]?|(odd|even)(?:\s*week)?)\s*"
+                        r"(?:(?:week|wk|周|週)\s*([ab])|([ab])[週周]?|([單单])[週周]?|([雙双])[週周]?|(odd|even)(?:\s*week)?)\s*"
                         r"(?:[-_/（(:：\s]*([1-5]|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|[週周星期禮礼]{0,2}[一二三四五])[）)]?)?",
                         s_oe,
                         re.I,
@@ -443,6 +455,13 @@ def validate_calendar_json_with_weekday_crosscheck(
                             }
                         day_num = (5 if wk_tok in ("B", "雙", "双", "EVEN") else 0) + d_obj.weekday() + 1
                 elif isinstance(raw_day_val, int) and not isinstance(raw_day_val, bool):
+                    if 1 <= raw_day_val <= 10 and d_obj.weekday() < 5 and ((raw_day_val - 1) % 5) != d_obj.weekday():
+                        return {
+                            "ok": False,
+                            "error": f"`cycle_days[{d_obj.isoformat()}]` 的星期槽位 `{raw_day_val}` 與萬年曆（{WEEKDAY_ZH[d_obj.weekday()]}）不符。",
+                            "mismatches": [],
+                            "warnings": [],
+                        }
                     day_num = raw_day_val
                 if day_num is None and isinstance(raw_day_val, str) and not re.match(r"^(?:cycle\s*day\s*|day\s*)[a-h]$", raw_day_val.strip(), re.I):
                     day_num = _parse_cycle_day_value(raw_day_val)
@@ -489,6 +508,8 @@ def validate_calendar_json_with_weekday_crosscheck(
                     if parsed_ad is None or not (1 <= parsed_ad <= 10):
                         raise ValueError("`anchor_day` 在單雙周模式下必須介於 1 到 10。")
                     raw_wk = "A" if parsed_ad <= 5 else "B"
+                elif not raw_wk and anchor_date_iso in norm_cycle_days:
+                    raw_wk = "A" if norm_cycle_days[anchor_date_iso] <= 5 else "B"
                 anchor_week = normalize_week_parity(raw_wk)
             except (TypeError, ValueError) as err:
                 return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
@@ -573,6 +594,8 @@ def validate_calendar_json_with_weekday_crosscheck(
         end = date.fromisoformat(rng["end"])
         while cur <= end:
             holiday_date_set.add(cur.isoformat())
+            if cur == date.max:
+                break
             cur += timedelta(days=1)
     for rng in exams:
         event_ranges.append({"start": rng["start"], "end": rng["end"], "summary": rng["label"], "tags": ["exam"]})

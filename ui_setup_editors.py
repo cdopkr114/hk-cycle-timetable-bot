@@ -51,18 +51,28 @@ def _sync_raw_template_lesson(
     day_key: str,
     period_num: int,
     new_entry: dict[str, Any] | None,
+    *,
+    is_manager: bool = False,
 ) -> dict[str, Any] | None:
-    """Keep non-elective slots inside raw_class_template['grid'] in sync with manual edits."""
+    """Keep raw_class_template['grid'] in sync with manual edits (including elective slots replaced by a manager or cleared)."""
     raw_tpl = user.get("raw_class_template")
     if not isinstance(raw_tpl, dict) or not isinstance(raw_tpl.get("grid"), dict):
         return None
     tpl_copy = dict(raw_tpl)
     grid_copy = {str(k): list(v) for k, v in raw_tpl["grid"].items()}
-    elec_keys = {_normalize_group_key(k) for k in (raw_tpl.get("elective_groups") or {}).keys()}
+    elec_groups = raw_tpl.get("elective_groups") or {}
+    elec_keys = {_normalize_group_key(k) for k in elec_groups.keys()}
     day_rows = [dict(it) for it in grid_copy.get(day_key, [])]
     idx = next((i for i, it in enumerate(day_rows) if int(it.get("period", -1)) == period_num), None)
-    if idx is not None and _normalize_group_key(str(day_rows[idx].get("subject") or "")) in elec_keys:
-        return None
+    is_elec_slot = idx is not None and _normalize_group_key(str(day_rows[idx].get("subject") or "")) in elec_keys
+    if is_elec_slot and not is_manager and new_entry is not None:
+        # Preserve student's elective placeholder when only tweaking room/teacher on their chosen elective
+        sel_map = raw_tpl.get("selected_electives") or {}
+        slot_gk = _normalize_group_key(str(day_rows[idx].get("subject") or ""))
+        matched_sel = next((str(v) for k, v in sel_map.items() if _normalize_group_key(k) == slot_gk), "")
+        sel_subj = matched_sel.split("#", 1)[0].strip().upper()
+        if sel_subj and str(new_entry.get("subject") or "").strip().upper() == sel_subj:
+            return None
     if new_entry is None:
         if idx is None:
             return None
@@ -265,7 +275,8 @@ class EditLessonDetailModal(discord.ui.Modal):
                 if was_auto_tip:
                     day_tips.pop(day_key, None)
                     upd_kwargs["day_tips"] = day_tips
-                synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, None)
+                is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
+                synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, None, is_manager=is_mgr)
                 if synced_tpl is not None:
                     upd_kwargs["raw_class_template"] = synced_tpl
                 self.db.upsert_user(self.user_id, **upd_kwargs)
@@ -310,7 +321,8 @@ class EditLessonDetailModal(discord.ui.Modal):
             if was_auto_tip:
                 day_tips.pop(day_key, None)
                 upd_kwargs["day_tips"] = day_tips
-            synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, new_entry)
+            is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
+            synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, new_entry, is_manager=is_mgr)
             if synced_tpl is not None:
                 upd_kwargs["raw_class_template"] = synced_tpl
             self.db.upsert_user(self.user_id, **upd_kwargs)
@@ -447,7 +459,8 @@ class AddLessonModal(discord.ui.Modal):
         if was_auto_tip:
             day_tips.pop(day_key, None)
             upd_kwargs["day_tips"] = day_tips
-        synced_tpl = _sync_raw_template_lesson(user, day_key, p_num, new_entry)
+        is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
+        synced_tpl = _sync_raw_template_lesson(user, day_key, p_num, new_entry, is_manager=is_mgr)
         if synced_tpl is not None:
             upd_kwargs["raw_class_template"] = synced_tpl
         self.db.upsert_user(self.user_id, **upd_kwargs)
@@ -548,7 +561,8 @@ class EditDayTipModal(discord.ui.Modal):
             )
         self.db.upsert_user(self.user_id, day_tips=tips)
         embed, _, _ = _build_day_editor_embed(self.db, self.user_id, self.day_num)
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=msg,
             embed=embed,
             view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=self.day_num),

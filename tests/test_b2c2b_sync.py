@@ -427,6 +427,136 @@ class TestB2C2BSync(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave9_b2c2b_schema_isolation_split_brain_and_pack_roundtrip(self) -> None:
+        from ui_setup_editors import _sync_raw_template_lesson
+
+        self._seed_manager("w9_mgr")
+        pub = publish_class_from_manager(self.db, "w9_mgr", change_note="Initial 4A timetable")
+        cid = pub["class"]["class_id"]
+        jcode = pub["class"]["join_code"]
+
+        # 1. Manager cannot join another class or import a 2nd pack or leave own class
+        self._seed_manager("w9_mgr_b")
+        pub_b = publish_class_from_manager(self.db, "w9_mgr_b", change_note="Class B")
+        with self.assertRaises(ValueError):
+            join_managed_class(self.db, "w9_mgr", pub_b["class"]["join_code"])
+        self.assertFalse(leave_managed_class_keep_personal(self.db, "w9_mgr"))
+
+        raw_pack = export_class_pack_json(self.db, cid, "w9_mgr")
+        with self.assertRaises(ValueError):
+            import_class_pack_json(self.db, "w9_mgr", raw_pack)
+
+        # 2. Malicious/corrupt pack schema rejected cleanly
+        bad_cal = json.loads(raw_pack)
+        bad_cal["class_calibration"] = {"suspended_dates": 123}
+        with self.assertRaises(ValueError):
+            import_class_pack_json(self.db, "w9_importer", json.dumps(bad_cal))
+        bad_off = json.loads(raw_pack)
+        bad_off["school"]["offline_config"]["school_weekdays"] = [999]
+        with self.assertRaises(ValueError):
+            import_class_pack_json(self.db, "w9_importer", json.dumps(bad_off))
+
+        # 3. Manager unpushed local edit survives publish_class_calibration broadcast
+        local_days = dict(self.db.get_user("w9_mgr")["cycle_days"])
+        local_days["1"] = [{"period": 1, "subject": "LOCAL_EDIT", "teacher": "T99", "room": "R999"}]
+        self.db.upsert_user("w9_mgr", cycle_days=local_days)
+        publish_class_calibration(
+            self.db, "w9_mgr", cid, {"anchor_date": "2026-09-03", "anchor_day": 3, "cycle_length": 6}
+        )
+        self.assertEqual(self.db.get_user("w9_mgr")["cycle_days"]["1"][0]["subject"], "LOCAL_EDIT")
+
+        # 4. Student resetting class calibration sets personal_cleared and resists re-apply on next class update
+        join_managed_class(self.db, "w9_stu", jcode)
+        self.assertEqual(self.db.get_user("w9_stu")["calibration_source"], "class")
+        self.db.update_user_calibration("w9_stu", None, source="personal_cleared")
+        self.assertEqual(self.db.get_user("w9_stu")["calibration_source"], "personal_cleared")
+        publish_class_from_manager(self.db, "w9_mgr", class_id=cid, change_note="v3 tweak")
+        self.assertIsNone(self.db.get_user("w9_stu")["calibration"])
+        self.assertEqual(self.db.get_user("w9_stu")["calibration_source"], "personal_cleared")
+
+        # 5. Joining a class with school_key=None clears student's stale school_key
+        self.db.upsert_user("w9_nosch", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+        nosch_cls = publish_class_from_manager(self.db, "w9_nosch", change_note="No school")
+        self.assertIsNone(nosch_cls["class"]["school_key"])
+        join_managed_class(self.db, "w9_stu", nosch_cls["class"]["join_code"])
+        self.assertIsNone(self.db.get_user("w9_stu")["school_key"])
+
+        # 6. bind_user_to_managed_class refuses ghost class IDs and ignores nonexistent users
+        self.assertFalse(self.db.bind_user_to_managed_class("w9_stu", "CLS-GHOST1", 1, bump_join_count=True))
+        self.assertFalse(self.db.bind_user_to_managed_class("ghost_user_xyz", cid, 1, bump_join_count=True))
+
+        # 7. _sync_raw_template_lesson updates elective slot when manager edits it
+        mgr_u = self.db.get_user("w9_mgr")
+        synced = _sync_raw_template_lesson(
+            mgr_u,
+            "1",
+            1,
+            {"period": 1, "time": "08:30-09:15", "subject": "MATH", "teacher": "T01", "room": "R301", "note": ""},
+            is_manager=True,
+        )
+        self.assertIsNotNone(synced)
+        self.assertEqual(synced["grid"]["1"][0]["subject"], "MATH")
+
+        # 8. Schoolless student lazy-syncs on build_user_schedule_payload & track_metrics=False skips query_count
+        self.db.upsert_user("w9_lazy", language="en")
+        self.db.bind_user_to_managed_class("w9_lazy", cid, 0, bump_join_count=True)
+        q_before = get_class_deployment_metrics(self.db, cid)["query_count"]
+        hkt = timezone(timedelta(hours=8))
+        p_lazy, _ = build_user_schedule_payload(
+            self.db,
+            "w9_lazy",
+            mode="next_school",
+            custom="2026-09-03",
+            now_dt=datetime(2026, 9, 3, 8, 0, tzinfo=hkt),
+            track_metrics=False,
+        )
+        self.assertEqual(p_lazy["kind"], "single")
+        self.assertEqual(get_class_deployment_metrics(self.db, cid)["query_count"], q_before)
+
+        # 9. Pack import upgrades http:// calendar_page_url & enforces cycle_length >= max_day & snapshot cache
+        snap_school = "snap-w9-test"
+        self.db.upsert_school(
+            school_key=snap_school,
+            name="Snapshot Example School",
+            short_name="SES",
+            calendar_mode="snapshot",
+            calendar_page_url="https://example.edu.hk/cal",
+            cycle_length=4,
+        )
+        self.db.update_school_cache(
+            snap_school,
+            cycle_days={"2026-09-01": 1},
+            event_ranges=[{"start": "2026-09-02", "end": "2026-09-02", "summary": "Test Event", "tags": []}],
+            synced_at_ts=1.0,
+            synced_at_local="snap",
+            last_error="",
+        )
+        self.db.upsert_user("w9_snap_mgr", school_key=snap_school, class_name="4A", cycle_days={"7": [{"period": 1, "subject": "ENG"}]})
+        sp = publish_class_from_manager(self.db, "w9_snap_mgr", change_note="snap")
+        sp_json = json.loads(export_class_pack_json(self.db, sp["class"]["class_id"], "w9_snap_mgr"))
+        sp_json["school"]["calendar_page_url"] = "http://example.edu.hk:80/cal"
+        sp_json["school"]["cycle_length"] = 4
+        sp_json["school"]["offline_config"] = {
+            "holidays": [{"start": "2026-12-21", "end": "2026-12-22", "label": "Winter Break"}]
+        }
+        imp_sp = import_class_pack_json(self.db, "w9_snap_imp", json.dumps(sp_json))
+        imp_sch = self.db.get_school(imp_sp["school_key"])
+        self.assertEqual(imp_sch["calendar_mode"], "snapshot")
+        self.assertEqual(imp_sch["calendar_page_url"], "https://example.edu.hk/cal")
+        self.assertGreaterEqual(imp_sch["cycle_length"], 7)
+        self.assertEqual(imp_sch["cache_cycle_days"]["2026-09-01"], 1)
+        self.assertEqual(imp_sch["offline_config"]["holidays"][0]["label"], "Winter Break")
+
+        # Disbanding pack-imported class garbage-collects unreferenced pack-* school
+        self.db.disband_managed_class(imp_sp["class"]["class_id"], "w9_snap_imp")
+        # User still references school_key, so clear user first then verify helper behavior via new pack
+        self.db.upsert_user("w9_snap_imp", school_key="")
+        imp_sp2 = import_class_pack_json(self.db, "w9_snap_imp2", json.dumps(sp_json))
+        sk2 = imp_sp2["school_key"]
+        self.db.upsert_user("w9_snap_imp2", school_key="")
+        self.db.disband_managed_class(imp_sp2["class"]["class_id"], "w9_snap_imp2")
+        self.assertIsNone(self.db.get_school(sk2))
+
 
 if __name__ == "__main__":
     unittest.main()

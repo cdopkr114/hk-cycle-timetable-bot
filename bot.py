@@ -109,18 +109,39 @@ def rotate_log_file_if_needed(
     *,
     max_bytes: int = LOG_MAX_BYTES,
 ) -> bool:
-    """Copy oversized bot.log to bot.log.1 and truncate in-place so systemd append FD stays valid."""
+    """Copy oversized bot.log to bot.log.1 and truncate in-place (with symlink guard and 0600 perms)."""
     target = Path(log_path) if log_path is not None else (Path(__file__).resolve().parent / "bot.log")
     try:
-        if not target.exists() or target.stat().st_size <= max_bytes:
+        if target.is_symlink() or not target.exists() or target.stat().st_size <= max_bytes:
             return False
         backup = target.with_name(f"{target.name}.1")
+        if backup.is_symlink():
+            return False
         shutil.copyfile(target, backup)
+        try:
+            os.chmod(backup, 0o600)
+        except OSError:
+            pass
         with open(target, "r+b") as fh:
             fh.truncate(0)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
         return True
     except OSError:
         return False
+
+
+def _msg_is_ephemeral(interaction: Any) -> bool:
+    """Read message ephemeral flag when present; safely default to private outside bot DMs."""
+    msg = getattr(interaction, "message", None)
+    if msg is None:
+        return not is_bot_dm(interaction)
+    flags = getattr(msg, "flags", None)
+    if flags is None:
+        return not is_bot_dm(interaction)
+    return bool(getattr(flags, "ephemeral", False))
 
 
 def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str | None = None) -> bool:
@@ -266,7 +287,7 @@ class PersistentTimetableSelect(discord.ui.Select):
         )
         embed = build_timetable_embed(payload, runtime_cfg)
         next_active = "next_school" if chosen == "refresh" else chosen
-        is_ephemeral = bool(getattr(getattr(select_interaction.message, "flags", None), "ephemeral", False))
+        is_ephemeral = _msg_is_ephemeral(select_interaction)
         cal_mode = payload.get("calendar_mode")
         user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
         await _edit_or_followup_timetable(
@@ -452,8 +473,9 @@ class PersistentTimetableView(discord.ui.View):
         kind, cur = _extract_card_cursor(interaction.message)
         next_active_mode = "custom"
         if kind == "week" and isinstance(cur, date):
-            query = f"week:{(cur + timedelta(days=7 * delta)).isoformat()}"
-            next_active_mode = "week"
+            next_wk_start = cur + timedelta(days=7 * delta)
+            query = f"week:{next_wk_start.isoformat()}"
+            next_active_mode = "week" if next_wk_start == get_local_now().date() else "custom"
         elif kind == "date" and isinstance(cur, date):
             query = (cur + timedelta(days=delta)).isoformat()
         elif kind == "cycle" and isinstance(cur, int):
@@ -485,15 +507,14 @@ class PersistentTimetableView(discord.ui.View):
             now_dt=get_local_now(),
         )
         embed = build_timetable_embed(payload, runtime_cfg)
-        is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+        is_ephemeral = _msg_is_ephemeral(interaction)
         cal_mode = payload.get("calendar_mode")
         user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
         if payload.get("kind") == "unconfigured":
-            unconf_view = discord.ui.View(timeout=60)
             await _edit_or_followup_timetable(
                 interaction,
                 embed=embed,
-                view=unconf_view,
+                view=None,
                 ephemeral=is_ephemeral,
             )
             return
@@ -708,7 +729,7 @@ class TimetableBotClient(discord.Client):
                 user = db.get_user(self.owner_id)
                 school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
                 lang = _resolve_interaction_lang(db, interaction)
-                is_msg_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+                is_msg_ephemeral = _msg_is_ephemeral(interaction)
                 embed = build_setup_dashboard_embed(user, school, lang_override=lang)
                 view = SetupDashboardView(db, self.owner_id, cooldowns, lang_override=lang)
                 if not is_bot_dm(interaction) and not is_msg_ephemeral:
@@ -725,8 +746,11 @@ class TimetableBotClient(discord.Client):
                         ephemeral=True,
                     )
                     return
+                fallback_lang = _resolve_interaction_lang(db, interaction)
                 await interaction.response.defer()
-                await asyncio.to_thread(apply_demo_profile, db, self.owner_id)
+                existing_u = db.get_user(self.owner_id)
+                init_lang = None if (existing_u and existing_u.get("language")) else fallback_lang
+                await asyncio.to_thread(apply_demo_profile, db, self.owner_id, language=init_lang)
                 payload, runtime_cfg = await asyncio.to_thread(
                     build_user_schedule_payload,
                     db,
@@ -734,7 +758,7 @@ class TimetableBotClient(discord.Client):
                     mode="next_school",
                     now_dt=get_local_now(),
                 )
-                is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+                is_ephemeral = _msg_is_ephemeral(interaction)
                 user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
                 demo_view = PersistentTimetableView(
                     db=db,
@@ -985,7 +1009,7 @@ class TimetableBotClient(discord.Client):
                 return
             role, metrics = resolve_class_console_state(db, uid)
             embed = build_class_admin_embed(metrics, role=role, lang=lang)
-            view = ClassAdminDashboardView(db, cooldowns, uid)
+            view = ClassAdminDashboardView(db, cooldowns, uid, lang_override=lang)
             await interaction.response.send_message(
                 embed=embed,
                 view=view,
@@ -1060,19 +1084,68 @@ class TimetableBotClient(discord.Client):
 
         uid = str(interaction.user.id)
         lang = _resolve_interaction_lang(self.db, interaction)
-        is_msg_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+        is_msg_ephemeral = _msg_is_ephemeral(interaction)
         is_owner = is_msg_ephemeral or _check_card_owner(interaction)
 
         if is_owner:
-            user = self.db.get_user(uid)
-            school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-            revive_msg = tr(
-                lang,
-                "🔄 **這個設定面板剛才已超時（或機器人剛重啟），已為你自動重新整理啦！** 請重新點下方按鈕：",
-                "🔄 **This setup panel expired (or the bot just restarted) — refreshed automatically!** Tap a button below:",
-            )
-            embed = build_setup_dashboard_embed(user, school, lang_override=lang)
-            view = SetupDashboardView(self.db, uid, self.cooldowns, lang_override=lang)
+            # Route expired panels back to their own command console instead of hijacking into /setup
+            embeds = getattr(msg_obj, "embeds", None) or []
+            emb_title = str(getattr(embeds[0], "title", "") or "") if embeds else ""
+            msg_content = str(getattr(msg_obj, "content", "") or "") if msg_obj is not None else ""
+            if any(k in emb_title for k in ("班別同步", "班别同步", "Class Sync", "Managed Class")):
+                role, metrics = resolve_class_console_state(self.db, uid)
+                revive_msg = tr(
+                    lang,
+                    "🔄 **班別同步控制台剛才已超時，已為你重新整理啦！**",
+                    "🔄 **Class Sync Console expired — refreshed automatically!**",
+                )
+                embed: discord.Embed | None = build_class_admin_embed(metrics, role=role, lang=lang)
+                view: discord.ui.View = ClassAdminDashboardView(self.db, self.cooldowns, uid, lang_override=lang)
+            elif any(k in emb_title for k in ("分享香港", "Share HK")):
+                cid = resolve_interaction_client_id(interaction)
+                copy_text, share_emb, _ = build_share_bot_payload(lang=lang, client_id=cid, public_card=False)
+                revive_msg = tr(
+                    lang,
+                    f"🔄 **分享面板已自動重新整理啦！**\n{copy_text}",
+                    f"🔄 **Share panel refreshed!**\n{copy_text}",
+                )
+                embed = share_emb
+                view = ShareBotView(
+                    self.db,
+                    self.cooldowns,
+                    uid,
+                    client_id=cid,
+                    in_guild=(not is_bot_dm(interaction)),
+                    from_setup=False,
+                    public_card=False,
+                    lang_override=lang,
+                )
+            elif any(k in msg_content for k in ("校準面板", "校准面板", "Calibration Panel")):
+                revive_msg = tr(
+                    lang,
+                    "🔄 **颱風／黑雨校準面板已重新整理啦！**",
+                    "🔄 **Calibration panel refreshed!**",
+                )
+                embed = None
+                view = CalibrationView(self.db, uid, self.cooldowns, from_setup=False)
+            elif any(k in emb_title for k in ("尚未設定", "未完成設定", "Setup Needed", "尚未设置")):
+                revive_msg = tr(
+                    lang,
+                    "🔄 **面板已過期，請重新輸入 `/timetable` 或點 `/setup` 開始設定哦！**",
+                    "🔄 **That panel expired. Please run `/timetable` or `/setup` to start!**",
+                )
+                embed = embeds[0] if embeds else None
+                view = SetupDashboardView(self.db, uid, self.cooldowns, lang_override=lang)
+            else:
+                user = self.db.get_user(uid)
+                school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+                revive_msg = tr(
+                    lang,
+                    "🔄 **這個設定面板剛才已超時（或機器人剛重啟），已為你自動重新整理啦！** 請重新點下方按鈕：",
+                    "🔄 **This setup panel expired (or the bot just restarted) — refreshed automatically!** Tap a button below:",
+                )
+                embed = build_setup_dashboard_embed(user, school, lang_override=lang)
+                view = SetupDashboardView(self.db, uid, self.cooldowns, lang_override=lang)
             try:
                 if is_bot_dm(interaction) or is_msg_ephemeral:
                     await interaction.response.edit_message(content=revive_msg, embed=embed, view=view)
@@ -1166,12 +1239,20 @@ class TimetableBotClient(discord.Client):
                     stats["skipped"] += 1
                     continue
 
+                # Anchor midnight-rollover pushes (e.g. 23:55 checked at 00:05) to target_date so 'tomorrow' stays exact
+                if target_date != local_date_iso:
+                    ref_d = date.fromisoformat(target_date)
+                    push_now_dt = datetime(ref_d.year, ref_d.month, ref_d.day, 23, 59, tzinfo=current.tzinfo)
+                else:
+                    push_now_dt = current
+
                 payload, runtime_cfg = await asyncio.to_thread(
                     build_user_schedule_payload,
                     self.db,
                     uid,
                     mode="tomorrow",
-                    now_dt=current,
+                    now_dt=push_now_dt,
+                    track_metrics=False,
                 )
                 info = payload.get("info") or {}
                 if (
@@ -1254,6 +1335,7 @@ class TimetableBotClient(discord.Client):
 def main() -> None:
     load_dotenv(Path(__file__).resolve().parent / ".env")
     rotate_log_file_if_needed()
+    discord.utils.setup_logging()
     token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
     if not token or token == "your_discord_bot_token_here":
         raise SystemExit("請先於 .env 填寫 DISCORD_BOT_TOKEN！（建議以 chmod 600 .env 保護金鑰）")

@@ -433,6 +433,53 @@ class TestTimetableParser(unittest.TestCase):
         self.assertTrue(ok_p["ok"], ok_p.get("error"))
         self.assertEqual([it["period"] for it in ok_p["template"]["grid"]["8"]], [2, 3])
 
+    def test_wave9_parser_edge_cases(self) -> None:
+        from timetable_parser import _parse_timetable_day_key, normalize_time_range, parse_period_and_time
+
+        # 1. first_day_col == 0 table does not collapse all rows into Period 1
+        col0_tbl = [
+            ["Day 1", "Day 2", "Day 3"],
+            ["ENG", "MATH", "CHIN"],
+            ["MATH", "CHIN", "ENG"],
+            ["CHIN", "ENG", "MATH"],
+        ]
+        r_col0 = parse_timetable_tables([col0_tbl])
+        self.assertTrue(r_col0["ok"], r_col0.get("error"))
+        self.assertEqual([x["period"] for x in r_col0["template"]["grid"]["1"]], [1, 2, 3])
+
+        # 2. Form Period with time does not steal auto_p=1
+        fp_tbl = [
+            ["Time", "Day 1", "Day 2", "Day 3"],
+            ["Form Period 08:10-08:30", "HM", "HM", "HM"],
+            ["08:30-09:15", "ENG", "MATH", "CHIN"],
+            ["09:15-10:00", "MATH", "CHIN", "ENG"],
+        ]
+        r_fp = parse_timetable_tables([fp_tbl])
+        self.assertTrue(r_fp["ok"], r_fp.get("error"))
+        self.assertEqual(r_fp["template"]["grid"]["1"][0]["subject"], "ENG")
+
+        # 3. normalize_time_range handles PM propagation & Room 1.02
+        self.assertEqual(normalize_time_range("下午1:40-2:25"), "13:40-14:25")
+        self.assertEqual(normalize_time_range("1:40 PM - 2:25"), "13:40-14:25")
+        self.assertEqual(normalize_time_range("7:00-7:45 PM"), "19:00-19:45")
+        self.assertEqual(normalize_time_range("Room 1.02 08:30-09:15"), "08:30-09:15")
+
+        # 4. Bare '15 min' is not misparsed as Period 15
+        self.assertEqual(parse_period_and_time("15 min")[0], None)
+
+        # 5. _parse_timetable_day_key handles A週/Odd/Even and rejects 'Week B Day 1'
+        self.assertEqual(_parse_timetable_day_key("A週一"), 1)
+        self.assertEqual(_parse_timetable_day_key("Even Tue"), 7)
+        self.assertIsNone(_parse_timetable_day_key("Week B Day 1"))
+
+        # 6. Non-list sections[].periods / non-dict compressed do not crash parse_ai_json_timetable
+        bad_bell = parse_ai_json_timetable(
+            '{"bell_schedule":{"regular":{"periods":{"1":"08:30-09:15"}},"compressed":"bad"},'
+            '"grid":{"1":[{"period":1,"subject":"ENG"}]}}'
+        )
+        self.assertTrue(bad_bell["ok"], bad_bell.get("error"))
+        self.assertIsInstance(bad_bell["template"]["bell_schedule"]["compressed"], dict)
+
 
 if __name__ == "__main__":
     unittest.main()

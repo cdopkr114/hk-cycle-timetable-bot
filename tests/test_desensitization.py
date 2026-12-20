@@ -9,10 +9,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("GitHub classic PAT", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
     ("GitHub fine-grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
-    ("Discord Bot Token", re.compile(r"\b[MN][A-Za-z\d]{23,28}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,}\b")),
-    ("OpenAI / DeepSeek style key", re.compile(r"\bsk-[A-Za-z0-9]{24,}\b")),
+    ("Discord Bot Token", re.compile(r"\b[MNO][A-Za-z\d]{23,28}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,}\b")),
+    ("OpenAI / DeepSeek style key", re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
-    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED |DSA )?PRIVATE KEY-----")),
 ]
 
 LOCAL_PATH_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -63,7 +63,17 @@ class TestRepositorySecurityHygiene(unittest.TestCase):
         bad: list[str] = []
         for item in tracked:
             p = Path(item)
-            if p.name in FORBIDDEN_TRACKED_FILENAMES or p.suffix.lower() in FORBIDDEN_TRACKED_SUFFIXES:
+            name_low = p.name.lower()
+            is_env_secret = (name_low == ".env") or (name_low.startswith(".env.") and name_low != ".env.example")
+            is_rotated_log = bool(re.search(r"\.log(?:\.|$)", name_low))
+            is_db_bak = bool(re.search(r"\.db\.bak(?:\.|$)", name_low))
+            if (
+                is_env_secret
+                or is_rotated_log
+                or is_db_bak
+                or p.name in FORBIDDEN_TRACKED_FILENAMES
+                or p.suffix.lower() in FORBIDDEN_TRACKED_SUFFIXES
+            ):
                 bad.append(item)
             if "data" in p.parts:
                 bad.append(item)

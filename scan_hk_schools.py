@@ -42,12 +42,36 @@ EDB_OPEN_DATA_URL = (
 )
 
 
+def _normalize_opt_out_host(raw_item: Any) -> str:
+    s = str(raw_item or "").strip()
+    if not s:
+        return ""
+    if "://" in s or "/" in s:
+        cand = s if "://" in s else f"https://{s}"
+        try:
+            host = (urllib.parse.urlsplit(cand).hostname or "").strip().lower()
+        except ValueError:
+            host = s.lower()
+    else:
+        host = s.lower()
+    return host.rstrip(".").removeprefix("www.")
+
+
+def _host_is_opted_out(url_or_host: str, opt_out: set[str]) -> bool:
+    if not opt_out:
+        return False
+    h = _normalize_opt_out_host(url_or_host)
+    if not h:
+        return False
+    return h in opt_out or any(h.endswith(f".{ex}") for ex in opt_out)
+
+
 def load_opt_out_hosts() -> set[str]:
     """Load optional excluded hostnames from OPT_OUT_HOSTS env or opt_out_hosts.json."""
     excluded: set[str] = set()
     raw_env = os.getenv("OPT_OUT_HOSTS", "")
     for item in re.split(r"[,;\s]+", raw_env):
-        h = item.strip().lower().removeprefix("www.")
+        h = _normalize_opt_out_host(item)
         if h:
             excluded.add(h)
     if OPT_OUT_PATH.exists():
@@ -55,11 +79,13 @@ def load_opt_out_hosts() -> set[str]:
             data = json.loads(OPT_OUT_PATH.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 for item in data:
-                    h = str(item or "").strip().lower().removeprefix("www.")
+                    h = _normalize_opt_out_host(item)
                     if h:
                         excluded.add(h)
-        except Exception:
-            pass
+            else:
+                print(f"[WARN] {OPT_OUT_PATH.name} must be a JSON list of hostnames.", flush=True)
+        except Exception as err:
+            print(f"[WARN] Failed reading {OPT_OUT_PATH.name}: {type(err).__name__}: {err}", flush=True)
     return excluded
 
 
@@ -73,7 +99,7 @@ def _normalize_edb_url(raw_web: str) -> tuple[str, str, str] | None:
     s = (raw_web or "").strip()
     if not s or s.lower() in ("n.a.", "na", "-", "nil", "none", "tbc"):
         return None
-    s = re.split(r"[\s;]+", s, maxsplit=1)[0].strip()
+    s = re.split(r"[\s,;]+", s, maxsplit=1)[0].strip().rstrip(".")
     if not s:
         return None
     if s.startswith("//"):
@@ -87,11 +113,11 @@ def _normalize_edb_url(raw_web: str) -> tuple[str, str, str] | None:
         port = parsed.port
     except ValueError:
         return None
-    host = (parsed.hostname or "").strip().lower().removeprefix("www.")
+    raw_host = (parsed.hostname or "").strip().lower().rstrip(".")
+    host = raw_host.removeprefix("www.")
     if not host or "." not in host:
         return None
     # Strip explicit :80 when upgrading http:// -> https://
-    raw_host = (parsed.hostname or "").strip().lower()
     netloc = f"[{raw_host}]" if ":" in raw_host else raw_host
     if port is not None and port not in (80, 443):
         netloc = f"{netloc}:{port}"
@@ -112,8 +138,7 @@ def fetch_edb_school_entries(level_filter: str = "all") -> list[dict[str, str]]:
         "primary": {"PRIMARY"},
     }.get(level_filter.lower(), {"SECONDARY", "PRIMARY"})
 
-    entries: list[dict[str, str]] = []
-    seen_keys: set[tuple[str, str]] = set()
+    entry_by_key: dict[tuple[str, str], dict[str, str]] = {}
     for row in rows:
         lvl = str(row.get("SCHOOL LEVEL") or "").strip().upper()
         if lvl not in allowed_levels:
@@ -122,27 +147,26 @@ def fetch_edb_school_entries(level_filter: str = "all") -> list[dict[str, str]]:
         if cleaned is None:
             continue
         norm_url, host, path_key = cleaned
-        if host in opt_out or any(host.endswith(f".{ex}") for ex in opt_out):
+        if _host_is_opted_out(host, opt_out):
             continue
         dedup_key = (host, path_key)
-        if dedup_key in seen_keys:
+        existing_entry = entry_by_key.get(dedup_key)
+        # Prefer SECONDARY over PRIMARY on through-train schools sharing the same URL
+        if existing_entry is not None and not (existing_entry["level"] == "PRIMARY" and lvl == "SECONDARY"):
             continue
-        seen_keys.add(dedup_key)
 
         zh_name = str(row.get("中文名稱") or "").strip()
         en_name = str(row.get("ENGLISH NAME") or "").strip()
         district = str(row.get("DISTRICT") or "").strip()
-        entries.append(
-            {
-                "level": lvl,
-                "host": host,
-                "url": norm_url,
-                "zh_name": zh_name,
-                "en_name": en_name,
-                "district": district,
-            }
-        )
-    return entries
+        entry_by_key[dedup_key] = {
+            "level": lvl,
+            "host": host,
+            "url": norm_url,
+            "zh_name": zh_name,
+            "en_name": en_name,
+            "district": district,
+        }
+    return list(entry_by_key.values())
 
 
 def _format_bilingual_names(entry: dict[str, str], fallback_hint: str) -> tuple[str, str]:
@@ -163,11 +187,19 @@ def _format_bilingual_names(entry: dict[str, str], fallback_hint: str) -> tuple[
     return full_name, short_name
 
 
-def _probe_one(entry: dict[str, str], *, min_cycle_days: int = 15) -> dict[str, Any]:
+def _probe_one(
+    entry: dict[str, str],
+    *,
+    min_cycle_days: int = 15,
+    opt_out_hosts: set[str] | None = None,
+) -> dict[str, Any]:
     """Probe one school website with discover_school_ics(include_partial=True) and classify outcome."""
     url = entry["url"]
     try:
         info = discover_school_ics(url, include_partial=True)
+        final_page_url = info.get("calendar_page_url") or ""
+        if opt_out_hosts and final_page_url and _host_is_opted_out(final_page_url, opt_out_hosts):
+            return {"status": "unreachable", "entry": entry, "detail": "opted_out_after_redirect"}
         src_type = info.get("source_type") or "ics_cycle"
         if src_type == "ics_cycle":
             if int(info.get("cycle_days_count", 0)) >= min_cycle_days:
@@ -187,7 +219,7 @@ def _probe_one(entry: dict[str, str], *, min_cycle_days: int = 15) -> dict[str, 
                 info["events_ics_url"] = ev_url
                 info["cycle_days"] = {}
                 info["cycle_days_count"] = 0
-                info["school_key"] = make_school_key(entry["url"]) if _is_generic_holiday_feed(ev_url) else info["school_key"]
+                info["school_key"] = make_school_key(entry["url"]) if _is_generic_holiday_feed(ev_url) else make_school_key(ev_url)
                 return {"status": "ics_events_only", "entry": entry, "info": info}
             return {"status": "no_ics_found", "entry": entry, "detail": "too_few_cycle_days"}
         if src_type == "ics_events":
@@ -216,10 +248,14 @@ def _resolve_directory_school_key(db: TimetableDB, entry: dict[str, str], info: 
 
     existing = db.get_school(cand_key)
     if existing is not None:
-        ex_page = (existing.get("calendar_page_url") or "").lower()
-        entry_host = (entry.get("host") or "").lower()
+        ex_off = existing.get("offline_config") or {}
+        if ex_off.get("user_submitted_ics"):
+            return cand_key, existing
+        ex_host = _normalize_opt_out_host(existing.get("calendar_page_url") or "")
+        entry_host = _normalize_opt_out_host(entry.get("host") or "")
+        info_host = _normalize_opt_out_host(info.get("calendar_page_url") or "")
         # Different school sharing the same external .ics URL -> isolate under the school's own website key
-        if entry_host and ex_page and entry_host not in ex_page:
+        if ex_host and entry_host and ex_host != entry_host and (not info_host or ex_host != info_host):
             site_key = make_school_key(entry["url"])
             return site_key, db.get_school(site_key)
     return cand_key, existing
@@ -237,6 +273,9 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
     now_local = get_local_now()
 
     if status == "ics_cycle_ok":
+        # Never downgrade an existing hybrid school to plain ics
+        if existing and existing.get("calendar_mode") == "hybrid" and existing.get("cycle_ics_url"):
+            return None
         merged_off = dict(prev_off)
         merged_off["directory_source"] = "ics_cycle"
         if entry.get("level"):
@@ -369,9 +408,10 @@ def scan_and_populate(
     saved_counts = {"ics_cycle_ok": 0, "ics_events_only": 0, "web_calendar_only": 0}
     done = 0
 
+    opt_out = load_opt_out_hosts()
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, 40))) as pool:
-            futs = [pool.submit(_probe_one, e) for e in entries]
+            futs = [pool.submit(_probe_one, e, opt_out_hosts=opt_out) for e in entries]
             for fut in concurrent.futures.as_completed(futs):
                 res = fut.result()
                 done += 1

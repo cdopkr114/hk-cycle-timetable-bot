@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 *.pyc
@@ -7,6 +9,8 @@ __pycache__/
 *.db-shm
 *.db-wal
 *.db.tmp
+*.db.bak
+*.db.bak.*
 *.tmp
 *.sqlite3
 *.sqlite3-wal

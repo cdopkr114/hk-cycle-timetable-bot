@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 from copy import deepcopy
+from datetime import date
 from typing import Any
 
 from db import TimetableDB
@@ -139,13 +141,14 @@ def sync_member_to_class(
     cls: dict[str, Any],
     *,
     force_apply_calibration: bool = False,
+    bump_join_count: bool = False,
 ) -> dict[str, Any]:
     """
     Sync a single student profile to the latest managed class version while preserving:
     - personal elective selections
     - custom non-auto day reminders
     - interface language & nightly DM push settings
-    - explicit personal calibration overrides (unless force_apply_calibration=True)
+    - explicit personal calibration overrides (unless force_apply_calibration=True or school/class changed)
     """
     uid = str(user_id)
     existing = db.get_user(uid)
@@ -167,27 +170,49 @@ def sync_member_to_class(
             if not _matches_any_auto_tip(tip_clean, old_days.get(dk_s) or []):
                 merged_tips[dk_s] = tip_clean
 
-    # Smart calibration inheritance
+    target_school = str(cls.get("school_key") or "").strip()
+    existing_school = str((existing or {}).get("school_key") or "").strip()
+    school_changed = existing is not None and existing_school != target_school
+    class_changed = existing is not None and str(existing.get("managed_class_id") or "").upper() != str(cls["class_id"]).upper()
+
+    # Smart calibration inheritance (reset stale personal override on school/class switch; respect explicit personal_cleared)
     cls_cal = cls.get("class_calibration")
     preserved_personal_cal = False
     cal_kwargs: dict[str, Any] = {}
     existing_cal = (existing or {}).get("calibration")
     existing_src = str((existing or {}).get("calibration_source") or "personal")
-    if force_apply_calibration or existing is None or existing_src == "class" or existing_cal is None:
+    if (
+        not force_apply_calibration
+        and not school_changed
+        and not class_changed
+        and existing is not None
+        and existing_src == "personal_cleared"
+    ):
+        preserved_personal_cal = True
+        cal_kwargs = {"calibration": None, "clear_calibration": True, "calibration_source": "personal_cleared"}
+        next_cal_source = "personal_cleared"
+    elif (
+        force_apply_calibration
+        or existing is None
+        or school_changed
+        or class_changed
+        or existing_src == "class"
+        or existing_cal is None
+    ):
         if cls_cal is not None:
-            cal_kwargs = {"calibration": deepcopy(cls_cal), "clear_calibration": False}
+            cal_kwargs = {"calibration": deepcopy(cls_cal), "clear_calibration": False, "calibration_source": "class"}
             next_cal_source = "class"
         else:
-            cal_kwargs = {"calibration": None, "clear_calibration": True}
+            cal_kwargs = {"calibration": None, "clear_calibration": True, "calibration_source": "personal"}
             next_cal_source = "personal"
     else:
         preserved_personal_cal = True
         next_cal_source = existing_src
+        cal_kwargs = {"calibration_source": existing_src}
 
-    target_school = cls.get("school_key")
     updated_user = db.upsert_user(
         uid,
-        school_key=target_school if target_school else None,
+        school_key=(target_school if target_school else ""),
         class_name=resolved["class_name"],
         homeroom=resolved["homeroom"],
         electives_summary=resolved["electives_summary"],
@@ -202,7 +227,7 @@ def sync_member_to_class(
         uid,
         cls["class_id"],
         int(cls["version"]),
-        bump_join_count=False,
+        bump_join_count=bump_join_count,
         calibration_source=next_cal_source,
     )
     refreshed = db.get_user(uid) or updated_user
@@ -219,15 +244,19 @@ def sync_all_class_members(
     class_id: str,
     *,
     force_apply_calibration: bool = False,
+    exclude_user_id: str | int | None = None,
 ) -> dict[str, int]:
-    """Propagate the latest version of *class_id* to every synced member."""
+    """Propagate the latest version of *class_id* to every synced member (optionally excluding the manager)."""
     cls = db.get_managed_class(class_id)
     if cls is None:
         return {"synced": 0, "preserved_personal_cal": 0}
+    excl = str(exclude_user_id) if exclude_user_id is not None else ""
     member_ids = db.get_managed_class_member_ids(class_id)
     synced = 0
     preserved = 0
     for mid in member_ids:
+        if excl and str(mid) == excl:
+            continue
         res = sync_member_to_class(
             db,
             mid,
@@ -297,17 +326,21 @@ def publish_class_from_manager(
     if str(existing_cls["manager_user_id"]) != uid:
         raise PermissionError("只有班別管理者可以發布班別更新。")
 
-    updated = db.update_managed_class(
-        class_id,
-        uid,
-        school_key=school_key,
-        school_name=school_name,
-        class_name=template.get("class_name", ""),
-        homeroom=template.get("homeroom", ""),
-        template=template,
-        last_change_note=clean_note or f"班別課表已更新至 v{int(existing_cls['version']) + 1}",
-        bump_version=True,
-    )
+    school_changed = str(existing_cls.get("school_key") or "") != str(school_key or "")
+    upd_kwargs: dict[str, Any] = {
+        "school_key": school_key,
+        "school_name": school_name,
+        "class_name": template.get("class_name", ""),
+        "homeroom": template.get("homeroom", ""),
+        "template": template,
+        "last_change_note": clean_note or f"班別課表已更新至 v{int(existing_cls['version']) + 1}",
+        "bump_version": True,
+    }
+    if school_changed:
+        # Reset/replace old school's class calibration so it cannot bleed onto the new school
+        upd_kwargs["class_calibration"] = deepcopy(manager.get("calibration"))
+
+    updated = db.update_managed_class(class_id, uid, **upd_kwargs)
     if updated is None:
         raise PermissionError("只有班別管理者可以發布班別更新。")
     # Ensure manager stays attached as a member so counts remain accurate
@@ -316,12 +349,13 @@ def publish_class_from_manager(
         class_id,
         int(updated["version"]),
         bump_join_count=False,
+        calibration_source=("class" if updated.get("class_calibration") is not None and school_changed else None),
     )
-    sync_stats = sync_all_class_members(db, class_id)
+    sync_stats = sync_all_class_members(db, class_id, exclude_user_id=uid)
     return {
         "created": False,
         "class": updated,
-        "synced_members": sync_stats["synced"],
+        "synced_members": sync_stats["synced"] + 1,
         "preserved_personal_cal": sync_stats["preserved_personal_cal"],
     }
 
@@ -334,7 +368,7 @@ def publish_class_calibration(
     *,
     change_note: str = "",
 ) -> dict[str, Any]:
-    """Broadcast a class-wide typhoon/rainstorm calibration (or reset) to all members."""
+    """Broadcast a class-wide typhoon/rainstorm calibration (or reset) to all members without overwriting manager's unpushed edits."""
     uid = str(manager_user_id)
     existing_cls = db.get_managed_class(class_id)
     if existing_cls is None:
@@ -365,12 +399,14 @@ def publish_class_calibration(
     if updated is None:
         raise PermissionError("只有班別管理者可以發布全班校準。")
 
-    # Manager's own calibration always follows the broadcast; members with explicit personal overrides stay protected
-    db.update_user_calibration(uid, calibration, source=("class" if calibration is not None else "personal"))
-    sync_stats = sync_all_class_members(db, class_id)
+    # Update only manager's calibration & version — never overwrite manager's unpushed local timetable/school edits
+    mgr_cal_src = "class" if calibration is not None else "personal"
+    db.update_user_calibration(uid, calibration, source=mgr_cal_src)
+    db.bind_user_to_managed_class(uid, class_id, int(updated["version"]), bump_join_count=False, calibration_source=mgr_cal_src)
+    sync_stats = sync_all_class_members(db, class_id, exclude_user_id=uid)
     return {
         "class": updated,
-        "synced_members": sync_stats["synced"],
+        "synced_members": sync_stats["synced"] + 1,
         "preserved_personal_cal": sync_stats["preserved_personal_cal"],
     }
 
@@ -385,16 +421,12 @@ def join_managed_class(
     cls = db.get_managed_class_by_join_code(raw_join_code)
     if cls is None:
         return None
+    own_classes = db.list_managed_classes_by_manager(uid)
+    if own_classes and all(str(c["class_id"]).upper() != str(cls["class_id"]).upper() for c in own_classes):
+        raise ValueError("你目前已管理自己的託管班別，請先在 `/class` 解散現有班別後再加入其他班別。")
     existing = db.get_user(uid)
-    already_in = bool(existing and existing.get("managed_class_id") == cls["class_id"])
-    sync_res = sync_member_to_class(db, uid, cls)
-    if not already_in:
-        db.bind_user_to_managed_class(
-            uid,
-            cls["class_id"],
-            int(cls["version"]),
-            bump_join_count=True,
-        )
+    already_in = bool(existing and str(existing.get("managed_class_id") or "").upper() == str(cls["class_id"]).upper())
+    sync_res = sync_member_to_class(db, uid, cls, bump_join_count=True)
     refreshed_cls = db.get_managed_class(cls["class_id"]) or cls
     return {
         "class": refreshed_cls,
@@ -406,7 +438,7 @@ def join_managed_class(
 
 
 def leave_managed_class_keep_personal(db: TimetableDB, user_id: str | int) -> bool:
-    """Detach a student from their managed class while keeping their full personal timetable."""
+    """Detach a non-manager student from their managed class while keeping their full personal timetable."""
     return db.leave_managed_class(user_id)
 
 
@@ -456,16 +488,25 @@ def export_class_pack_json(
     if school is not None:
         off_cfg = deepcopy(school.get("offline_config") or {})
         off_cfg.pop("user_submitted_ics", None)
+        s_mode = school.get("calendar_mode") or "offline"
         school_payload = {
             "name": school.get("name") or "",
             "short_name": school.get("short_name") or "",
-            "calendar_mode": school.get("calendar_mode") or "offline",
+            "calendar_mode": s_mode,
             "cycle_length": int(school.get("cycle_length") or 6),
             "calendar_page_url": school.get("calendar_page_url") or "",
             "cycle_ics_url": school.get("cycle_ics_url") or "",
             "events_ics_url": school.get("events_ics_url") or "",
             "offline_config": off_cfg,
         }
+        # Preserve cached snapshot / static school calendar data across export/import
+        if s_mode == "snapshot" or (not school.get("cycle_ics_url") and school.get("cache_cycle_days")):
+            raw_cd = school.get("cache_cycle_days") or {}
+            raw_ev = school.get("cache_events") or []
+            school_payload["snapshot_cache"] = {
+                "cycle_days": {str(k): int(v) for k, v in list(raw_cd.items())[:1000] if str(v).isdigit()},
+                "event_ranges": deepcopy(list(raw_ev)[:1000]),
+            }
 
     tpl = deepcopy(cls.get("template") or {})
     tpl.pop("selected_electives", None)
@@ -481,10 +522,194 @@ def export_class_pack_json(
     return json.dumps(pack, ensure_ascii=False, indent=2)
 
 
-def _sanitize_pack_url(raw_url: Any) -> str:
+def _parse_iso_date_strict(raw_val: Any, field_name: str) -> str:
+    if not isinstance(raw_val, str):
+        raise ValueError(f"`{field_name}` 必須是 YYYY-MM-DD 字串。")
+    s = raw_val.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        raise ValueError(f"`{field_name}` 日期格式必須為 YYYY-MM-DD。")
+    try:
+        date.fromisoformat(s)
+    except ValueError as err:
+        raise ValueError(f"`{field_name}` 包含無效日期：{s}") from err
+    return s
+
+
+def _validate_class_calibration(raw_cal: Any) -> dict[str, Any] | None:
+    if raw_cal is None:
+        return None
+    if not isinstance(raw_cal, dict):
+        raise ValueError("`class_calibration` 必須是 JSON 物件或 null。")
+    out: dict[str, Any] = {}
+    raw_ad = raw_cal.get("anchor_date", "")
+    if raw_ad in (None, ""):
+        out["anchor_date"] = ""
+    else:
+        out["anchor_date"] = _parse_iso_date_strict(raw_ad, "class_calibration.anchor_date")
+
+    raw_day = raw_cal.get("anchor_day")
+    if raw_day is None:
+        out["anchor_day"] = None
+    elif isinstance(raw_day, bool) or not isinstance(raw_day, int) or not (1 <= raw_day <= 14):
+        raise ValueError("`class_calibration.anchor_day` 必須是 1 到 14 的整數或 null。")
+    else:
+        out["anchor_day"] = raw_day
+
+    raw_week = raw_cal.get("anchor_week")
+    if raw_week is not None and raw_week != "":
+        if not isinstance(raw_week, str) or raw_week.strip().upper() not in ("A", "B"):
+            raise ValueError("`class_calibration.anchor_week` 只接受 'A' 或 'B'。")
+        out["anchor_week"] = raw_week.strip().upper()
+
+    raw_clen = raw_cal.get("cycle_length", 6)
+    if isinstance(raw_clen, bool) or not isinstance(raw_clen, int) or not (1 <= raw_clen <= 14):
+        raise ValueError("`class_calibration.cycle_length` 必須是 1 到 14 的整數。")
+    out["cycle_length"] = raw_clen
+
+    raw_susp = raw_cal.get("suspended_dates", [])
+    if not isinstance(raw_susp, list):
+        raise ValueError("`class_calibration.suspended_dates` 必須是日期陣列。")
+    if len(raw_susp) > 366:
+        raise ValueError("`class_calibration.suspended_dates` 不可超過 366 天。")
+    out["suspended_dates"] = sorted({_parse_iso_date_strict(d, "suspended_dates[]") for d in raw_susp})
+
+    raw_note = raw_cal.get("note", "")
+    if raw_note is not None and not isinstance(raw_note, str):
+        raise ValueError("`class_calibration.note` 必須是字串。")
+    out["note"] = (raw_note or "").strip()[:120]
+    return out
+
+
+def _validate_range_list(raw_list: Any, field_name: str, *, max_items: int = 200) -> list[dict[str, str]]:
+    if raw_list is None:
+        return []
+    if not isinstance(raw_list, list):
+        raise ValueError(f"`offline_config.{field_name}` 必須是陣列。")
+    if len(raw_list) > max_items:
+        raise ValueError(f"`offline_config.{field_name}` 不可超過 {max_items} 筆。")
+    cleaned: list[dict[str, str]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            raise ValueError(f"`offline_config.{field_name}[]` 必須是物件。")
+        s_iso = _parse_iso_date_strict(item.get("start"), f"{field_name}.start")
+        e_iso = _parse_iso_date_strict(item.get("end", s_iso), f"{field_name}.end")
+        sd, ed = date.fromisoformat(s_iso), date.fromisoformat(e_iso)
+        if ed < sd or (ed - sd).days > 400:
+            raise ValueError(f"`offline_config.{field_name}` 日期區間無效（{s_iso}..{e_iso}）。")
+        entry: dict[str, str] = {"start": s_iso, "end": e_iso}
+        if "summary" in item or "label" in item:
+            lbl = item.get("label") if "label" in item else item.get("summary")
+            if lbl is not None and not isinstance(lbl, str):
+                raise ValueError(f"`offline_config.{field_name}` 標題必須是字串。")
+            entry["label"] = (lbl or "").strip()[:100]
+        cleaned.append(entry)
+    return cleaned
+
+
+def _validate_offline_config(raw_off: Any) -> dict[str, Any]:
+    if raw_off is None:
+        return {}
+    if not isinstance(raw_off, dict):
+        raise ValueError("`school.offline_config` 必須是 JSON 物件。")
+    out: dict[str, Any] = {}
+    if "calendar_mode" in raw_off:
+        cm = str(raw_off.get("calendar_mode") or "").strip().lower()
+        if cm and cm not in ("offline", "weekly", "odd_even", "ics", "hybrid", "snapshot"):
+            raise ValueError("`offline_config.calendar_mode` 無效。")
+        if cm:
+            out["calendar_mode"] = cm
+    if "cycle_length" in raw_off:
+        cl = raw_off["cycle_length"]
+        if isinstance(cl, bool) or not isinstance(cl, int) or not (1 <= cl <= 14):
+            raise ValueError("`offline_config.cycle_length` 必須是 1 到 14 的整數。")
+        out["cycle_length"] = cl
+    if "anchor_date" in raw_off:
+        ad = raw_off["anchor_date"]
+        out["anchor_date"] = "" if ad in (None, "") else _parse_iso_date_strict(ad, "offline_config.anchor_date")
+    if "anchor_day" in raw_off:
+        aday = raw_off["anchor_day"]
+        if aday is None:
+            out["anchor_day"] = None
+        elif isinstance(aday, bool) or not isinstance(aday, int) or not (1 <= aday <= 14):
+            raise ValueError("`offline_config.anchor_day` 必須是 1 到 14 的整數或 null。")
+        else:
+            out["anchor_day"] = aday
+    if "anchor_week" in raw_off and raw_off["anchor_week"] not in (None, ""):
+        aw = str(raw_off["anchor_week"]).strip().upper()
+        if aw not in ("A", "B"):
+            raise ValueError("`offline_config.anchor_week` 只接受 'A' 或 'B'。")
+        out["anchor_week"] = aw
+    if "use_hk_holidays" in raw_off:
+        if not isinstance(raw_off["use_hk_holidays"], bool):
+            raise ValueError("`offline_config.use_hk_holidays` 必須是布林值。")
+        out["use_hk_holidays"] = raw_off["use_hk_holidays"]
+    if "school_weekdays" in raw_off:
+        wds = raw_off["school_weekdays"]
+        if not isinstance(wds, list) or not wds or len(wds) > 7:
+            raise ValueError("`offline_config.school_weekdays` 必須是 1 到 7 個星期索引（0–6）的陣列。")
+        clean_wds: list[int] = []
+        for wd in wds:
+            if isinstance(wd, bool) or not isinstance(wd, int) or not (0 <= wd <= 6):
+                raise ValueError("`offline_config.school_weekdays` 元素必須是 0 到 6 的整數。")
+            if wd not in clean_wds:
+                clean_wds.append(wd)
+        out["school_weekdays"] = sorted(clean_wds)
+    for rk in ("holidays", "exams", "compressed"):
+        if rk in raw_off:
+            out[rk] = _validate_range_list(raw_off[rk], rk)
+    if "school_level" in raw_off and isinstance(raw_off["school_level"], str):
+        lvl = raw_off["school_level"].strip().upper()
+        if lvl in ("PRIMARY", "SECONDARY", ""):
+            out["school_level"] = lvl
+    if "term_start" in raw_off and raw_off["term_start"] not in (None, ""):
+        out["term_start"] = _parse_iso_date_strict(raw_off["term_start"], "offline_config.term_start")
+    if "term_end" in raw_off and raw_off["term_end"] not in (None, ""):
+        out["term_end"] = _parse_iso_date_strict(raw_off["term_end"], "offline_config.term_end")
+    return out
+
+
+def _validate_snapshot_cache(raw_cache: Any) -> tuple[dict[str, int], list[dict[str, Any]]] | None:
+    if not isinstance(raw_cache, dict):
+        return None
+    clean_days: dict[str, int] = {}
+    raw_days = raw_cache.get("cycle_days") or {}
+    if not isinstance(raw_days, dict) or len(raw_days) > 1000:
+        raise ValueError("`school.snapshot_cache.cycle_days` 格式無效或超過 1000 筆。")
+    for k, v in raw_days.items():
+        ds = _parse_iso_date_strict(k, "snapshot_cache.cycle_days")
+        if isinstance(v, bool) or not isinstance(v, int) or not (1 <= v <= 14):
+            raise ValueError("`school.snapshot_cache.cycle_days` 日數必須為 1 到 14。")
+        clean_days[ds] = v
+    clean_events: list[dict[str, Any]] = []
+    raw_evs = raw_cache.get("event_ranges") or []
+    if not isinstance(raw_evs, list) or len(raw_evs) > 1000:
+        raise ValueError("`school.snapshot_cache.event_ranges` 格式無效或超過 1000 筆。")
+    for ev in raw_evs:
+        if not isinstance(ev, dict):
+            raise ValueError("`school.snapshot_cache.event_ranges[]` 必須是物件。")
+        s_iso = _parse_iso_date_strict(ev.get("start"), "snapshot_cache.event_ranges.start")
+        e_iso = _parse_iso_date_strict(ev.get("end", s_iso), "snapshot_cache.event_ranges.end")
+        if date.fromisoformat(e_iso) < date.fromisoformat(s_iso):
+            raise ValueError("`school.snapshot_cache.event_ranges` 結束日不可早於開始日。")
+        tags = ev.get("tags") if isinstance(ev.get("tags"), list) else []
+        clean_tags = [str(t)[:24] for t in tags[:6] if isinstance(t, str)]
+        clean_events.append({
+            "start": s_iso,
+            "end": e_iso,
+            "summary": str(ev.get("summary") or "")[:160],
+            "tags": clean_tags,
+        })
+    return clean_days, clean_events
+
+
+def _sanitize_pack_url(raw_url: Any, *, allow_http_upgrade: bool = False) -> str:
     u = str(raw_url or "").strip()
     if not u:
         return ""
+    if allow_http_upgrade and u.lower().startswith("http://"):
+        from ics_utils import _upgrade_http_to_https
+
+        u = _upgrade_http_to_https(u)
     return validate_public_https_url(u, resolve_dns=False)
 
 
@@ -498,6 +723,9 @@ def import_class_pack_json(
     school row (with SSRF-validated public HTTPS URLs) and a ready-to-share CLS-XXXXXX class.
     """
     uid = str(manager_user_id)
+    if db.list_managed_classes_by_manager(uid):
+        raise ValueError("你目前已管理一個託管班別，請先在 `/class` 解散現有班別後再匯入新的部署包。")
+
     cleaned = (raw_json_text or "").strip().lstrip("\ufeff")
     if not cleaned:
         raise ValueError("班別部署包 JSON 是空的。")
@@ -523,6 +751,8 @@ def import_class_pack_json(
     template = parsed_tpl["template"]
     template["day_tips"] = {}
 
+    cls_cal = _validate_class_calibration(data.get("class_calibration"))
+
     raw_sch = data.get("school")
     school_key: str | None = None
     school_name = ""
@@ -530,27 +760,30 @@ def import_class_pack_json(
         school_name = str(raw_sch.get("name") or raw_sch.get("short_name") or "").strip()[:80]
         short_name = str(raw_sch.get("short_name") or school_name[:18]).strip()[:30]
         cal_mode = str(raw_sch.get("calendar_mode") or "offline").strip().lower()
-        if cal_mode not in ("ics", "offline", "weekly", "odd_even", "hybrid"):
+        if cal_mode not in ("ics", "offline", "weekly", "odd_even", "hybrid", "snapshot"):
             cal_mode = "offline"
         c_len = raw_sch.get("cycle_length")
+        tpl_max_day = max(
+            (int(k) for k in (template.get("grid") or {}).keys() if str(k).isdigit()),
+            default=1,
+        )
         try:
             cycle_len = int(c_len) if not isinstance(c_len, bool) and c_len is not None else int(template.get("cycle_length") or 6)
         except (TypeError, ValueError):
             cycle_len = int(template.get("cycle_length") or 6)
-        cycle_len = max(1, min(14, cycle_len))
+        cycle_len = max(1, min(14, max(cycle_len, int(template.get("cycle_length") or 1), tpl_max_day)))
 
         try:
-            page_url = _sanitize_pack_url(raw_sch.get("calendar_page_url"))
+            page_url = _sanitize_pack_url(raw_sch.get("calendar_page_url"), allow_http_upgrade=True)
             cycle_url = _sanitize_pack_url(raw_sch.get("cycle_ics_url"))
             events_url = _sanitize_pack_url(raw_sch.get("events_ics_url"))
         except SSRFBlockedError as err:
             raise ValueError(f"部署包內的校曆網址未通過安全檢查：{err}") from err
 
-        off_cfg = raw_sch.get("offline_config") if isinstance(raw_sch.get("offline_config"), dict) else {}
-        off_cfg = deepcopy(off_cfg)
-        off_cfg.pop("directory_source", None)
-
-        import secrets
+        off_cfg = _validate_offline_config(raw_sch.get("offline_config"))
+        snap_cache = _validate_snapshot_cache(raw_sch.get("snapshot_cache")) if raw_sch.get("snapshot_cache") is not None else None
+        if cal_mode == "snapshot" and snap_cache is None:
+            cal_mode = "offline"
 
         slug = re.sub(r"[^a-z0-9]+", "-", (short_name or "pack").lower()).strip("-")[:18] or "school"
         school_key = f"pack-{slug}-{secrets.token_hex(3)}"
@@ -565,10 +798,16 @@ def import_class_pack_json(
             cycle_length=cycle_len,
             offline_config=off_cfg,
         )
-
-    cls_cal = data.get("class_calibration")
-    if cls_cal is not None and not isinstance(cls_cal, dict):
-        cls_cal = None
+        if snap_cache is not None:
+            c_days, ev_ranges = snap_cache
+            db.update_school_cache(
+                school_key,
+                cycle_days=c_days,
+                event_ranges=ev_ranges,
+                synced_at_ts=0.0,
+                synced_at_local="pack-import",
+                last_error="",
+            )
 
     cls = db.create_managed_class(
         uid,
@@ -580,13 +819,7 @@ def import_class_pack_json(
         class_calibration=cls_cal,
         last_change_note="由班別部署包匯入建立",
     )
-    sync_member_to_class(db, uid, cls, force_apply_calibration=True)
-    db.bind_user_to_managed_class(
-        uid,
-        cls["class_id"],
-        int(cls["version"]),
-        bump_join_count=True,
-    )
+    sync_member_to_class(db, uid, cls, force_apply_calibration=True, bump_join_count=True)
     return {
         "class": db.get_managed_class(cls["class_id"]) or cls,
         "school_key": school_key,

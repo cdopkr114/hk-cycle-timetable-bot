@@ -80,8 +80,8 @@ _HANT_TO_HANS_PHRASES: list[tuple[str, str]] = [
     ("體育", "体育"),
 ]
 
-# Phrases whose '著' must remain '著' (not converted to '着')
-_PROTECTED_ZHU_PHRASES: tuple[str, ...] = ("著名", "著作", "顯著", "執著")
+# Phrases protected from naive character/substring replacement (e.g. '著' -> '着', '下拉表格' -> '下拉菜单格')
+_PROTECTED_ZHU_PHRASES: tuple[str, ...] = ("著名", "著作", "顯著", "執著", "下拉表格")
 
 # Explicit 1-to-1 Traditional -> Simplified character dictionary (zero parallel-string drift!)
 _TRAD_TO_SIMP: dict[str, str] = {
@@ -208,6 +208,7 @@ _TRAD_TO_SIMP: dict[str, str] = {
     "狀": "状", "紉": "纫", "紋": "纹", "薦": "荐", "蹤": "踪", "銷": "销", "陣": "阵",
     "飪": "饪", "驟": "骤",
     "車": "车", "樓": "楼", "屆": "届", "頒": "颁", "誦": "诵", "彌": "弥", "奧": "奥",
+    "佈": "布", "佔": "占",
     "積": "积", "裏": "里", "戶": "户", "衞": "卫", "爲": "为", "啓": "启", "衆": "众",
     "綫": "线", "峯": "峰", "滙": "汇", "説": "说", "録": "录", "緑": "绿", "歳": "岁",
     "産": "产", "係": "系", "鍾": "钟", "瑪": "玛", "銅": "铜", "鑼": "锣", "鯉": "鲤",
@@ -286,9 +287,14 @@ def localize_event_text(text: str | None, lang: str | None = "zh-Hant") -> str:
     m_paren = re.search(r"[(（]([A-Za-z '&.,/–-]{3,})[)）]", s)
     if m_paren and re.search(r"[\u4e00-\u9fff]", s[:m_paren.start()]):
         inner = m_paren.group(1).strip()
+        venue_only = {
+            "hall", "gym", "gymnasium", "auditorium", "library", "playground",
+            "covered playground", "chapel", "canteen", "campus", "lab", "laboratory", "room",
+        }
         if (
             re.search(r"[a-z]{3,}", inner)
             and not re.search(r"\d", inner)
+            and inner.lower() not in venue_only
             and not re.fullmatch(r"Day\s*\d*", inner, re.I)
         ):
             return inner

@@ -3281,6 +3281,87 @@ class TestUIAndBot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave9_ui_bot_dm_rollover_ephemeral_default_and_expired_routing(self) -> None:
+        from ui_setup_common import is_bot_dm
+        from ui_embeds import build_timetable_embed
+        from bot import _msg_is_ephemeral
+
+        # 1. discord.py 2.7.1 unset AppCommandContext (all three flags False) falls through cleanly
+        unset_ctx = types.SimpleNamespace(guild=False, dm_channel=False, private_channel=False)
+        self.assertTrue(is_bot_dm(types.SimpleNamespace(guild=None, guild_id=None, channel=None, context=unset_ctx)))
+        self.assertFalse(is_bot_dm(types.SimpleNamespace(guild=object(), guild_id=123, channel=None, context=unset_ctx)))
+
+        # 2. _msg_is_ephemeral defaults safely to private outside DMs when message is None
+        self.assertTrue(_msg_is_ephemeral(types.SimpleNamespace(message=None, guild=object(), context=None)))
+        self.assertFalse(_msg_is_ephemeral(types.SimpleNamespace(message=None, guild=None, guild_id=None, channel=None, context=None)))
+
+        # 3. Error embed localizes '未知' -> 'Unknown' in English
+        err_emb = build_timetable_embed({"kind": "error", "language": "en", "message": "Invalid", "synced_at_local": "未知"}, None)
+        self.assertIn("Unknown", err_emb.footer.text or "")
+        self.assertNotIn("未知", err_emb.footer.text or "")
+
+        # 4. Midnight rollover DM push targets target_date + 1 (not current + 1)
+        async def _run() -> None:
+            client = TimetableBotClient(db=self.db, cooldowns=CooldownManager())
+            self.db.upsert_school(school_key="w9-dm", name="W9 DM School", short_name="W9D", calendar_mode="weekly", cycle_length=5)
+            self.db.upsert_user("3001", school_key="w9-dm", class_name="4A", cycle_days={"5": [{"period": 1, "subject": "FRI_SUBJ"}], "1": [{"period": 1, "subject": "MON_SUBJ"}]})
+            self.db.update_user_dm_push("3001", enabled=True, push_time="23:55")
+            sent_embeds: list[discord.Embed] = []
+
+            class _FakeReceiver:
+                async def send(self, content: str = "", *, embed: discord.Embed) -> None:
+                    sent_embeds.append(embed)
+
+            hkt = timezone(timedelta(hours=8))
+            # 2026-12-12 00:05 HKT (Saturday) -> target_date=2026-12-11 (Friday) -> tomorrow=2026-12-12 (Saturday, rest day!)
+            with patch.object(client, "get_user", return_value=_FakeReceiver()):
+                st_sat = await client.dispatch_due_dm_pushes(now_dt=datetime(2026, 12, 12, 0, 5, tzinfo=hkt))
+            self.assertEqual(st_sat["sent"], 0)
+            self.assertEqual(st_sat["skipped"], 1)
+
+            # Reset & check 2026-12-11 00:05 HKT (Friday) -> target_date=2026-12-10 (Thu) -> tomorrow=2026-12-11 (Friday!)
+            with self.db._lock:
+                self.db._conn.execute("UPDATE users SET dm_last_pushed_date = '' WHERE discord_user_id = '3001'")
+                self.db._conn.commit()
+            with patch.object(client, "get_user", return_value=_FakeReceiver()):
+                st_fri = await client.dispatch_due_dm_pushes(now_dt=datetime(2026, 12, 11, 0, 5, tzinfo=hkt))
+            self.assertEqual(st_fri["sent"], 1)
+            self.assertIn("2026-12-11", sent_embeds[0].footer.text or "")
+
+            # 5. Expired /class panel revives into ClassAdminDashboardView (not /setup!)
+            edits: list[dict] = []
+
+            class _ExpResp:
+                def is_done(self) -> bool:
+                    return False
+
+                async def edit_message(self, **kwargs) -> None:
+                    edits.append(kwargs)
+
+            exp_msg = types.SimpleNamespace(
+                id=999,
+                embeds=[types.SimpleNamespace(title="🏫 B2C2B 班別同步控制台")],
+                content="",
+                components=[object()],
+                flags=types.SimpleNamespace(ephemeral=True),
+                interaction_metadata=None,
+            )
+            exp_inter = types.SimpleNamespace(
+                type=discord.InteractionType.component,
+                user=types.SimpleNamespace(id="3001"),
+                data={"custom_id": "expired_cls_btn", "component_type": 2},
+                message=exp_msg,
+                guild=object(),
+                locale="zh-TW",
+                response=_ExpResp(),
+            )
+            await client.on_interaction(exp_inter)
+            self.assertEqual(len(edits), 1)
+            self.assertIn("班別同步控制台", edits[0]["content"])
+            await client.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
