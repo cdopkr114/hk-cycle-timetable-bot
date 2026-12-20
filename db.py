@@ -8,6 +8,7 @@ Zero chat logs, real names, or student IDs are ever stored.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from i18n import normalize_lang
 
@@ -28,22 +30,30 @@ SHARE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 PUSH_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
+def _local_tz() -> timezone | ZoneInfo:
+    name = (os.getenv("TIMEZONE") or "Asia/Hong_Kong").strip()
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        return timezone(timedelta(hours=8), name="HKT")
+
+
 def infer_academic_year(ref_date: date | None = None) -> str:
     """Infer Hong Kong academic year string (e.g. '2026-27') from September start."""
-    d = ref_date if ref_date is not None else datetime.now(timezone(timedelta(hours=8))).date()
+    d = ref_date if ref_date is not None else datetime.now(_local_tz()).date()
     start_year = d.year if d.month >= 9 else d.year - 1
     return f"{start_year}-{(start_year + 1) % 100:02d}"
 
 
 def normalize_academic_year(raw: str | None) -> str:
-    """Normalize '2026-2027', '2026/2027', or '2026/27' into canonical '2026-27'."""
+    """Normalize '2026-2027', '2026–27', '2026/2027', or '2026／27' into canonical '2026-27'."""
     s = (raw or "").strip()
     if not s:
         return ""
-    m_long = re.fullmatch(r"(\d{4})\s*[-/]\s*(\d{4})", s)
+    m_long = re.fullmatch(r"(\d{4})\s*[-–—/／]\s*(\d{4})", s)
     if m_long:
         return f"{m_long.group(1)}-{m_long.group(2)[-2:]}"
-    m_short = re.fullmatch(r"(\d{4})\s*[-/]\s*(\d{2})", s)
+    m_short = re.fullmatch(r"(\d{4})\s*[-–—/／]\s*(\d{2})", s)
     if m_short:
         return f"{m_short.group(1)}-{m_short.group(2)}"
     return s
@@ -53,43 +63,65 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _parse_utc_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _escape_sql_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _json_dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
 def _json_loads(raw: str | None, default: Any) -> Any:
     if not raw:
-        return default
+        return copy.copy(default)
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
+        if default is not None and not isinstance(parsed, type(default)):
+            return copy.copy(default)
+        return parsed
     except Exception:
-        return default
+        return copy.copy(default)
 
 
 class CooldownManager:
-    """Lightweight in-memory per-(user, action) rate limiter."""
+    """Lightweight in-memory per-(user, action) rate limiter with bounded memory."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._last_used: dict[tuple[str, str], float] = {}
+        self._expires_at: dict[tuple[str, str], float] = {}
+        self._last_prune_ts: float = 0.0
 
     def check_and_touch(self, user_id: str, action: str, cooldown_seconds: float) -> float:
         """
-        Return 0.0 if allowed (and record current timestamp), or remaining wait seconds > 0.
+        Return 0.0 if allowed (and record expiry timestamp), or remaining wait seconds > 0.
         """
         now = time.monotonic()
         key = (str(user_id), action)
         with self._lock:
-            prev = self._last_used.get(key)
-            if prev is not None:
-                elapsed = now - prev
-                if elapsed < cooldown_seconds:
-                    return round(cooldown_seconds - elapsed, 1)
-            self._last_used[key] = now
-            # Prune stale entries periodically to keep memory tiny
-            if len(self._last_used) > 2048:
-                cutoff = now - 3600
-                self._last_used = {k: v for k, v in self._last_used.items() if v >= cutoff}
+            exp = self._expires_at.get(key)
+            if exp is not None and now < exp:
+                return max(0.1, round(exp - now, 1))
+            self._expires_at[key] = now + max(0.0, float(cooldown_seconds))
+            # Prune expired entries lazily without O(N^2) copy storms on every touch
+            n = len(self._expires_at)
+            if n > 4096 or (n > 2048 and now - self._last_prune_ts >= 30.0):
+                self._expires_at = {k: v for k, v in self._expires_at.items() if v > now}
+                if len(self._expires_at) > 4096:
+                    keep = sorted(self._expires_at.items(), key=lambda kv: kv[1], reverse=True)[:3072]
+                    self._expires_at = dict(keep)
+                self._last_prune_ts = now
             return 0.0
 
 
@@ -98,25 +130,32 @@ class TimetableDB:
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         raw_path = db_path or os.getenv("DB_PATH") or DEFAULT_DB_PATH
-        p = Path(raw_path)
-        if not p.is_absolute():
-            p = BASE_DIR / p
-        p.parent.mkdir(parents=True, exist_ok=True)
-        self.db_path = p
+        raw_str = str(raw_path).strip()
+        self._is_special_uri = raw_str == ":memory:" or raw_str.startswith("file:")
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        if self._is_special_uri:
+            self.db_path = Path(raw_str)
+            self._conn = sqlite3.connect(raw_str, check_same_thread=False, uri=raw_str.startswith("file:"))
+        else:
+            p = Path(raw_str)
+            if not p.is_absolute():
+                p = BASE_DIR / p
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self.db_path = p
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
-        for p_item in (
-            self.db_path,
-            Path(f"{self.db_path}-wal"),
-            Path(f"{self.db_path}-shm"),
-        ):
-            try:
-                if p_item.exists():
-                    os.chmod(p_item, 0o600)
-            except OSError:
-                pass
+        if not self._is_special_uri:
+            for p_item in (
+                self.db_path,
+                Path(f"{self.db_path}-wal"),
+                Path(f"{self.db_path}-shm"),
+            ):
+                try:
+                    if p_item.exists():
+                        os.chmod(p_item, 0o600)
+                except OSError:
+                    pass
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -297,7 +336,7 @@ class TimetableDB:
             ).fetchone()
             return self._row_to_school(row)
 
-    def upsert_school(
+    def _upsert_school_unlocked(
         self,
         *,
         school_key: str,
@@ -312,71 +351,131 @@ class TimetableDB:
         cache_ttl_seconds: int = 21600,
     ) -> dict[str, Any]:
         now = _utc_now_iso()
-        with self._lock:
-            existing = self.get_school(school_key)
-            if existing is None:
-                self._conn.execute(
-                    """
-                    INSERT INTO schools (
-                        school_key, name, short_name, calendar_mode,
-                        calendar_page_url, cycle_ics_url, events_ics_url,
-                        cycle_length, offline_config_json, cache_ttl_seconds, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        school_key,
-                        name,
-                        short_name,
-                        calendar_mode,
-                        calendar_page_url or "",
-                        cycle_ics_url or "",
-                        events_ics_url or "",
-                        int(cycle_length),
-                        _json_dumps(offline_config or {}),
-                        int(cache_ttl_seconds),
-                        now,
-                    ),
-                )
+        existing = self._row_to_school(
+            self._conn.execute("SELECT * FROM schools WHERE school_key = ?", (school_key,)).fetchone()
+        )
+        if existing is None:
+            next_name = name
+            next_short = short_name
+            next_page_url = calendar_page_url or ""
+            next_cycle_url = "" if (cycle_ics_url is None and calendar_mode in ("offline", "weekly", "odd_even")) else (cycle_ics_url or "")
+            next_events_url = events_ics_url or ""
+            next_off_cfg = _json_dumps(offline_config or {})
+        else:
+            next_name = name or existing["name"]
+            next_short = short_name or existing["short_name"]
+            next_page_url = existing["calendar_page_url"] if calendar_page_url is None else calendar_page_url
+            if cycle_ics_url is not None:
+                next_cycle_url = cycle_ics_url
+            elif calendar_mode in ("offline", "weekly", "odd_even"):
+                next_cycle_url = ""
             else:
-                next_page_url = existing["calendar_page_url"] if calendar_page_url is None else calendar_page_url
-                if cycle_ics_url is not None:
-                    next_cycle_url = cycle_ics_url
-                elif calendar_mode in ("offline", "weekly", "odd_even"):
-                    next_cycle_url = ""
-                else:
-                    next_cycle_url = existing["cycle_ics_url"]
-                next_events_url = existing["events_ics_url"] if events_ics_url is None else events_ics_url
-                self._conn.execute(
-                    """
-                    UPDATE schools
-                    SET name = ?,
-                        short_name = ?,
-                        calendar_mode = ?,
-                        calendar_page_url = ?,
-                        cycle_ics_url = ?,
-                        events_ics_url = ?,
-                        cycle_length = ?,
-                        offline_config_json = ?,
-                        cache_ttl_seconds = ?,
-                        updated_at = ?
-                    WHERE school_key = ?
-                    """,
-                    (
-                        name or existing["name"],
-                        short_name or existing["short_name"],
-                        calendar_mode,
-                        next_page_url,
-                        next_cycle_url,
-                        next_events_url,
-                        int(cycle_length),
-                        _json_dumps(offline_config if offline_config is not None else existing["offline_config"]),
-                        int(cache_ttl_seconds),
-                        now,
-                        school_key,
-                    ),
+                next_cycle_url = existing["cycle_ics_url"]
+            next_events_url = existing["events_ics_url"] if events_ics_url is None else events_ics_url
+            next_off_cfg = _json_dumps(offline_config if offline_config is not None else existing["offline_config"])
+
+        self._conn.execute(
+            """
+            INSERT INTO schools (
+                school_key, name, short_name, calendar_mode,
+                calendar_page_url, cycle_ics_url, events_ics_url,
+                cycle_length, offline_config_json, cache_ttl_seconds, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(school_key) DO UPDATE SET
+                name = excluded.name,
+                short_name = excluded.short_name,
+                calendar_mode = excluded.calendar_mode,
+                calendar_page_url = excluded.calendar_page_url,
+                cycle_ics_url = excluded.cycle_ics_url,
+                events_ics_url = excluded.events_ics_url,
+                cycle_length = excluded.cycle_length,
+                offline_config_json = excluded.offline_config_json,
+                cache_ttl_seconds = excluded.cache_ttl_seconds,
+                updated_at = excluded.updated_at
+            """,
+            (
+                school_key,
+                next_name,
+                next_short,
+                calendar_mode,
+                next_page_url,
+                next_cycle_url,
+                next_events_url,
+                int(cycle_length),
+                next_off_cfg,
+                int(cache_ttl_seconds),
+                now,
+            ),
+        )
+        return self._row_to_school(
+            self._conn.execute("SELECT * FROM schools WHERE school_key = ?", (school_key,)).fetchone()
+        )  # type: ignore[return-value]
+
+    def upsert_school(
+        self,
+        *,
+        school_key: str,
+        name: str = "",
+        short_name: str = "",
+        calendar_mode: str = "ics",
+        calendar_page_url: str | None = None,
+        cycle_ics_url: str | None = None,
+        events_ics_url: str | None = None,
+        cycle_length: int = 6,
+        offline_config: dict[str, Any] | None = None,
+        cache_ttl_seconds: int = 21600,
+    ) -> dict[str, Any]:
+        with self._lock:
+            try:
+                rec = self._upsert_school_unlocked(
+                    school_key=school_key,
+                    name=name,
+                    short_name=short_name,
+                    calendar_mode=calendar_mode,
+                    calendar_page_url=calendar_page_url,
+                    cycle_ics_url=cycle_ics_url,
+                    events_ics_url=events_ics_url,
+                    cycle_length=cycle_length,
+                    offline_config=offline_config,
+                    cache_ttl_seconds=cache_ttl_seconds,
                 )
-            self._conn.commit()
-            return self.get_school(school_key)  # type: ignore[return-value]
+                self._conn.commit()
+                return rec
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def _update_school_cache_unlocked(
+        self,
+        school_key: str,
+        *,
+        cycle_days: dict[str, int],
+        event_ranges: list[dict[str, Any]],
+        synced_at_ts: float,
+        synced_at_local: str,
+        last_error: str = "",
+    ) -> None:
+        self._conn.execute(
+            """
+            UPDATE schools
+            SET cache_cycle_days_json = ?,
+                cache_events_json = ?,
+                synced_at_ts = ?,
+                synced_at_local = ?,
+                last_error = ?,
+                updated_at = ?
+            WHERE school_key = ?
+            """,
+            (
+                _json_dumps(cycle_days),
+                _json_dumps(event_ranges),
+                float(synced_at_ts),
+                synced_at_local,
+                last_error,
+                _utc_now_iso(),
+                school_key,
+            ),
+        )
 
     def update_school_cache(
         self,
@@ -389,28 +488,19 @@ class TimetableDB:
         last_error: str = "",
     ) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                UPDATE schools
-                SET cache_cycle_days_json = ?,
-                    cache_events_json = ?,
-                    synced_at_ts = ?,
-                    synced_at_local = ?,
-                    last_error = ?,
-                    updated_at = ?
-                WHERE school_key = ?
-                """,
-                (
-                    _json_dumps(cycle_days),
-                    _json_dumps(event_ranges),
-                    float(synced_at_ts),
-                    synced_at_local,
-                    last_error,
-                    _utc_now_iso(),
+            try:
+                self._update_school_cache_unlocked(
                     school_key,
-                ),
-            )
-            self._conn.commit()
+                    cycle_days=cycle_days,
+                    event_ranges=event_ranges,
+                    synced_at_ts=synced_at_ts,
+                    synced_at_local=synced_at_local,
+                    last_error=last_error,
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def list_active_ics_schools(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -448,7 +538,7 @@ class TimetableDB:
     )
 
     def count_directory_schools(self) -> dict[str, int]:
-        """Count pre-indexed schools in `schools` table broken down by source type."""
+        """Count pre-indexed schools in `schools` table broken down by mutually-exclusive source type."""
         ex = self._DIR_EXCLUDE_SQL
         with self._lock:
             ics_cycle = int(
@@ -458,14 +548,16 @@ class TimetableDB:
             )
             ics_events = int(
                 self._conn.execute(
-                    f"SELECT COUNT(*) FROM schools WHERE {ex} AND cycle_ics_url = '' AND events_ics_url != ''"
+                    f"SELECT COUNT(*) FROM schools "
+                    f"WHERE {ex} AND NOT (calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != '') "
+                    "AND events_ics_url != ''"
                 ).fetchone()[0]
             )
             web_cal = int(
                 self._conn.execute(
                     f"SELECT COUNT(*) FROM schools "
-                    f"WHERE {ex} AND cycle_ics_url = '' AND events_ics_url = '' "
-                    "AND calendar_page_url != '' AND calendar_mode != 'snapshot'"
+                    f"WHERE {ex} AND NOT (calendar_mode IN ('ics', 'hybrid') AND cycle_ics_url != '') "
+                    "AND events_ics_url = '' AND calendar_page_url != '' AND calendar_mode != 'snapshot'"
                 ).fetchone()[0]
             )
             return {
@@ -480,10 +572,10 @@ class TimetableDB:
         clauses = [self._DIR_EXCLUDE_SQL, "calendar_mode IN ('ics', 'hybrid')", "cycle_ics_url != ''"]
         params: list[Any] = []
         if q:
-            like = f"%{q}%"
+            like = f"%{_escape_sql_like(q)}%"
             clauses.append(
-                "(LOWER(name) LIKE LOWER(?) OR LOWER(short_name) LIKE LOWER(?) "
-                "OR LOWER(calendar_page_url) LIKE LOWER(?) OR LOWER(school_key) LIKE LOWER(?))"
+                "(LOWER(name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(short_name) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(calendar_page_url) LIKE LOWER(?) ESCAPE '\\' OR LOWER(school_key) LIKE LOWER(?) ESCAPE '\\')"
             )
             params.extend([like, like, like, like])
         sql = (
@@ -512,10 +604,10 @@ class TimetableDB:
         ]
         params: list[Any] = []
         if q:
-            like = f"%{q}%"
+            like = f"%{_escape_sql_like(q)}%"
             clauses.append(
-                "(LOWER(name) LIKE LOWER(?) OR LOWER(short_name) LIKE LOWER(?) "
-                "OR LOWER(calendar_page_url) LIKE LOWER(?) OR LOWER(school_key) LIKE LOWER(?))"
+                "(LOWER(name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(short_name) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(calendar_page_url) LIKE LOWER(?) ESCAPE '\\' OR LOWER(school_key) LIKE LOWER(?) ESCAPE '\\')"
             )
             params.extend([like, like, like, like])
         sql = (
@@ -568,12 +660,17 @@ class TimetableDB:
             ).fetchone()
             if other_user is not None:
                 return True
-            now_iso = _utc_now_iso()
-            active_code = self._conn.execute(
-                "SELECT 1 FROM share_codes WHERE school_key = ? AND creator_user_id != ? AND expires_at >= ? LIMIT 1",
-                (skey, uid, now_iso),
-            ).fetchone()
-            return active_code is not None
+            # Include creator's own active share codes so edits never poison an unredeemed link
+            now_utc = datetime.now(timezone.utc)
+            sc_rows = self._conn.execute(
+                "SELECT expires_at FROM share_codes WHERE school_key = ?",
+                (skey,),
+            ).fetchall()
+            for r in sc_rows:
+                exp_dt = _parse_utc_dt(r["expires_at"])
+                if exp_dt is not None and exp_dt >= now_utc:
+                    return True
+            return False
 
     # ---------- User operations ----------
 
@@ -586,7 +683,7 @@ class TimetableDB:
             ).fetchone()
             return self._row_to_user(row)
 
-    def upsert_user(
+    def _upsert_user_unlocked(
         self,
         discord_user_id: str | int,
         *,
@@ -606,83 +703,131 @@ class TimetableDB:
         uid = str(discord_user_id)
         now = _utc_now_iso()
         norm_lang = normalize_lang(language) if language is not None else None
-        with self._lock:
-            school_key_supplied = school_key is not None
-            resolved_school_key: str | None = None
-            if school_key_supplied:
-                cleaned_sk = str(school_key or "").strip()
-                if cleaned_sk and self.get_school(cleaned_sk) is not None:
-                    resolved_school_key = cleaned_sk
-            existing = self.get_user(uid)
-            if existing is None:
-                self._conn.execute(
-                    """
-                    INSERT INTO users (
-                        discord_user_id, school_key, class_name, homeroom,
-                        electives_summary, bell_schedule_json, subjects_json,
-                        cycle_days_json, raw_class_template_json, day_tips_json,
-                        calibration_json, language, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        uid,
-                        resolved_school_key,
-                        class_name or "",
-                        homeroom or "",
-                        electives_summary or "",
-                        _json_dumps(bell_schedule or {}),
-                        _json_dumps(subjects or {}),
-                        _json_dumps(cycle_days or {}),
-                        _json_dumps(raw_class_template or {}),
-                        _json_dumps(day_tips or {}),
-                        "" if clear_calibration or calibration is None else _json_dumps(calibration),
-                        norm_lang or "zh-Hant",
-                        now,
-                        now,
-                    ),
-                )
+        existing = self._row_to_user(
+            self._conn.execute("SELECT * FROM users WHERE discord_user_id = ?", (uid,)).fetchone()
+        )
+        school_key_supplied = school_key is not None
+        if school_key_supplied:
+            cleaned_sk = str(school_key or "").strip()
+            if not cleaned_sk:
+                resolved_school_key: str | None = None
+            elif self._conn.execute("SELECT 1 FROM schools WHERE school_key = ?", (cleaned_sk,)).fetchone() is not None:
+                resolved_school_key = cleaned_sk
             else:
-                next_cal = (
-                    ""
-                    if clear_calibration
-                    else (_json_dumps(calibration) if calibration is not None else (_json_dumps(existing["calibration"]) if existing["calibration"] is not None else ""))
+                # Nonexistent non-empty key: preserve existing binding rather than silently clearing to NULL
+                resolved_school_key = existing["school_key"] if existing is not None else None
+        else:
+            resolved_school_key = existing["school_key"] if existing is not None else None
+
+        if existing is None:
+            next_cal = "" if clear_calibration or calibration is None else _json_dumps(calibration)
+            next_cls = class_name or ""
+            next_hr = homeroom or ""
+            next_elec = electives_summary or ""
+            next_bell = _json_dumps(bell_schedule or {})
+            next_subj = _json_dumps(subjects or {})
+            next_cd = _json_dumps(cycle_days or {})
+            next_tpl = _json_dumps(raw_class_template or {})
+            next_tips = _json_dumps(day_tips or {})
+            next_lang = norm_lang or "zh-Hant"
+        else:
+            next_cal = (
+                ""
+                if clear_calibration
+                else (_json_dumps(calibration) if calibration is not None else (_json_dumps(existing["calibration"]) if existing["calibration"] is not None else ""))
+            )
+            next_cls = class_name if class_name is not None else existing["class_name"]
+            next_hr = homeroom if homeroom is not None else existing["homeroom"]
+            next_elec = electives_summary if electives_summary is not None else existing["electives_summary"]
+            next_bell = _json_dumps(bell_schedule if bell_schedule is not None else existing["bell_schedule"])
+            next_subj = _json_dumps(subjects if subjects is not None else existing["subjects"])
+            next_cd = _json_dumps(cycle_days if cycle_days is not None else existing["cycle_days"])
+            next_tpl = _json_dumps(raw_class_template if raw_class_template is not None else existing["raw_class_template"])
+            next_tips = _json_dumps(day_tips if day_tips is not None else existing["day_tips"])
+            next_lang = norm_lang if norm_lang is not None else existing.get("language", "zh-Hant")
+
+        self._conn.execute(
+            """
+            INSERT INTO users (
+                discord_user_id, school_key, class_name, homeroom,
+                electives_summary, bell_schedule_json, subjects_json,
+                cycle_days_json, raw_class_template_json, day_tips_json,
+                calibration_json, language, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(discord_user_id) DO UPDATE SET
+                school_key = excluded.school_key,
+                class_name = excluded.class_name,
+                homeroom = excluded.homeroom,
+                electives_summary = excluded.electives_summary,
+                bell_schedule_json = excluded.bell_schedule_json,
+                subjects_json = excluded.subjects_json,
+                cycle_days_json = excluded.cycle_days_json,
+                raw_class_template_json = excluded.raw_class_template_json,
+                day_tips_json = excluded.day_tips_json,
+                calibration_json = excluded.calibration_json,
+                language = excluded.language,
+                updated_at = excluded.updated_at
+            """,
+            (
+                uid,
+                resolved_school_key,
+                next_cls,
+                next_hr,
+                next_elec,
+                next_bell,
+                next_subj,
+                next_cd,
+                next_tpl,
+                next_tips,
+                next_cal,
+                next_lang,
+                now,
+                now,
+            ),
+        )
+        return self._row_to_user(
+            self._conn.execute("SELECT * FROM users WHERE discord_user_id = ?", (uid,)).fetchone()
+        )  # type: ignore[return-value]
+
+    def upsert_user(
+        self,
+        discord_user_id: str | int,
+        *,
+        school_key: str | None = None,
+        class_name: str | None = None,
+        homeroom: str | None = None,
+        electives_summary: str | None = None,
+        bell_schedule: dict[str, Any] | None = None,
+        subjects: dict[str, Any] | None = None,
+        cycle_days: dict[str, Any] | None = None,
+        raw_class_template: dict[str, Any] | None = None,
+        day_tips: dict[str, Any] | None = None,
+        calibration: dict[str, Any] | None = None,
+        clear_calibration: bool = False,
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            try:
+                rec = self._upsert_user_unlocked(
+                    discord_user_id,
+                    school_key=school_key,
+                    class_name=class_name,
+                    homeroom=homeroom,
+                    electives_summary=electives_summary,
+                    bell_schedule=bell_schedule,
+                    subjects=subjects,
+                    cycle_days=cycle_days,
+                    raw_class_template=raw_class_template,
+                    day_tips=day_tips,
+                    calibration=calibration,
+                    clear_calibration=clear_calibration,
+                    language=language,
                 )
-                next_school_key = resolved_school_key if school_key_supplied else existing["school_key"]
-                self._conn.execute(
-                    """
-                    UPDATE users
-                    SET school_key = ?,
-                        class_name = ?,
-                        homeroom = ?,
-                        electives_summary = ?,
-                        bell_schedule_json = ?,
-                        subjects_json = ?,
-                        cycle_days_json = ?,
-                        raw_class_template_json = ?,
-                        day_tips_json = ?,
-                        calibration_json = ?,
-                        language = ?,
-                        updated_at = ?
-                    WHERE discord_user_id = ?
-                    """,
-                    (
-                        next_school_key,
-                        class_name if class_name is not None else existing["class_name"],
-                        homeroom if homeroom is not None else existing["homeroom"],
-                        electives_summary if electives_summary is not None else existing["electives_summary"],
-                        _json_dumps(bell_schedule if bell_schedule is not None else existing["bell_schedule"]),
-                        _json_dumps(subjects if subjects is not None else existing["subjects"]),
-                        _json_dumps(cycle_days if cycle_days is not None else existing["cycle_days"]),
-                        _json_dumps(raw_class_template if raw_class_template is not None else existing["raw_class_template"]),
-                        _json_dumps(day_tips if day_tips is not None else existing["day_tips"]),
-                        next_cal,
-                        norm_lang if norm_lang is not None else existing.get("language", "zh-Hant"),
-                        now,
-                        uid,
-                    ),
-                )
-            self._conn.commit()
-            return self.get_user(uid)  # type: ignore[return-value]
+                self._conn.commit()
+                return rec
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def update_user_language(self, discord_user_id: str | int, language: str) -> dict[str, Any]:
         uid = str(discord_user_id)
@@ -747,34 +892,45 @@ class TimetableDB:
         *,
         max_lag_minutes: int = 45,
     ) -> list[dict[str, Any]]:
+        hm_clean = (current_hm or "").strip()
+        if not PUSH_TIME_RE.fullmatch(hm_clean):
+            return []
         try:
-            cur_h, cur_m = (int(x) for x in current_hm.strip().split(":", 1))
+            ref_date = date.fromisoformat(local_date_iso)
+            cur_h, cur_m = (int(x) for x in hm_clean.split(":", 1))
             cur_mins = cur_h * 60 + cur_m
         except Exception:
             return []
 
+        yesterday_iso = (ref_date - timedelta(days=1)).isoformat()
         with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT * FROM users
-                WHERE dm_push_enabled = 1
-                  AND dm_last_pushed_date != ?
-                  AND dm_push_time <= ?
-                """,
-                (local_date_iso, current_hm),
+                "SELECT * FROM users WHERE dm_push_enabled = 1"
             ).fetchall()
             due: list[dict[str, Any]] = []
             for r in rows:
                 if r is None:
                     continue
-                try:
-                    ph, pm = (int(x) for x in str(r["dm_push_time"]).strip().split(":", 1))
-                    lag = cur_mins - (ph * 60 + pm)
-                except Exception:
+                p_time = str(r["dm_push_time"] or "").strip()
+                if not PUSH_TIME_RE.fullmatch(p_time):
                     continue
-                if 0 <= lag <= max_lag_minutes:
+                ph, pm = (int(x) for x in p_time.split(":", 1))
+                p_mins = ph * 60 + pm
+                last_pushed = str(r["dm_last_pushed_date"] or "").strip()
+
+                target_push_date = ""
+                lag = cur_mins - p_mins
+                if 0 <= lag <= max_lag_minutes and last_pushed != local_date_iso:
+                    target_push_date = local_date_iso
+                elif cur_mins < max_lag_minutes and last_pushed != yesterday_iso:
+                    # Handle midnight rollover (e.g. scheduled 23:55, checked at 00:05)
+                    wrap_lag = (cur_mins + 1440) - p_mins
+                    if 0 <= wrap_lag <= max_lag_minutes:
+                        target_push_date = yesterday_iso
+                if target_push_date:
                     user_obj = self._row_to_user(r)
                     if user_obj is not None:
+                        user_obj["_push_target_date"] = target_push_date
                         due.append(user_obj)
             return due
 
@@ -791,18 +947,26 @@ class TimetableDB:
 
     @staticmethod
     def normalize_source_url(url: str) -> tuple[str, str]:
-        """Normalize source URL (auto-prepending https:// for bare domains & stripping fragment); return (url, lower_host)."""
+        """Normalize source URL (auto-prepending https://, stripping credentials/fragment/trailing slashes/default ports)."""
         raw = (url or "").strip()
         if not raw:
             return "", ""
         if "://" not in raw and re.match(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/.*)?$", raw):
             raw = "https://" + raw
-        parsed = urllib.parse.urlsplit(raw)
-        clean_path = parsed.path.rstrip("/") if parsed.path and parsed.path != "/" else parsed.path
-        clean_url = urllib.parse.urlunsplit(
-            (parsed.scheme.lower(), parsed.netloc.lower(), clean_path, parsed.query, "")
-        )
-        host = (parsed.hostname or "").strip().lower()
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+            port = parsed.port
+        except ValueError:
+            return "", ""
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return "", ""
+        netloc = f"[{host}]" if ":" in host else host
+        if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+            netloc = f"{netloc}:{port}"
+        clean_path = parsed.path.rstrip("/")
+        clean_url = urllib.parse.urlunsplit((scheme, netloc, clean_path, parsed.query, ""))
         return clean_url, host
 
     def create_calendar_snapshot(
@@ -932,9 +1096,10 @@ class TimetableDB:
         clauses: list[str] = []
         params: list[Any] = []
         if q:
-            like = f"%{q}%"
+            like = f"%{_escape_sql_like(q)}%"
             clauses.append(
-                "(LOWER(school_name) LIKE LOWER(?) OR LOWER(school_domain) LIKE LOWER(?) OR LOWER(snapshot_id) LIKE LOWER(?))"
+                "(LOWER(school_name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(school_domain) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(snapshot_id) LIKE LOWER(?) ESCAPE '\\')"
             )
             params.extend([like, like, like])
         if year_clean:
@@ -963,42 +1128,51 @@ class TimetableDB:
                 return None
 
             payload = snap.get("calendar_payload") or {}
+            if not isinstance(payload, dict):
+                payload = {}
+            raw_cd = payload.get("cycle_days") or {}
+            if not isinstance(raw_cd, dict):
+                raise ValueError("Invalid snapshot cycle_days payload.")
+            cycle_days = {str(k): int(v) for k, v in raw_cd.items()}
+            raw_ev = payload.get("event_ranges") or []
+            event_ranges = list(raw_ev) if isinstance(raw_ev, list) else []
+            off_cfg = payload.get("offline_config") if isinstance(payload.get("offline_config"), dict) else {}
+
             school_key = f"snap-{snap['snapshot_id'].lower()}"
             existing_user = self.get_user(uid)
             prev_school_key = (existing_user or {}).get("school_key")
 
-            self.upsert_school(
-                school_key=school_key,
-                name=snap["school_name"],
-                short_name=snap["school_name"][:18],
-                calendar_mode=snap["calendar_mode"],
-                calendar_page_url=snap["source_url"],
-                cycle_length=snap["cycle_length"],
-                offline_config=payload.get("offline_config") or {},
-            )
-            cycle_days = {
-                str(k): int(v)
-                for k, v in (payload.get("cycle_days") or {}).items()
-            }
-            event_ranges = list(payload.get("event_ranges") or [])
-            self.update_school_cache(
-                school_key,
-                cycle_days=cycle_days,
-                event_ranges=event_ranges,
-                synced_at_ts=time.time(),
-                synced_at_local=f"校曆快照 {snap['snapshot_id']} ({snap['academic_year']})",
-                last_error="",
-            )
-
-            user_rec = self.upsert_user(uid, school_key=school_key, clear_calibration=True)
-            if prev_school_key != school_key:
-                self._conn.execute(
-                    "UPDATE calendar_snapshots SET adopt_count = adopt_count + 1 WHERE snapshot_id = ?",
-                    (snap["snapshot_id"],),
+            try:
+                self._upsert_school_unlocked(
+                    school_key=school_key,
+                    name=snap["school_name"],
+                    short_name=snap["school_name"][:18],
+                    calendar_mode=snap["calendar_mode"],
+                    calendar_page_url=snap["source_url"],
+                    cycle_length=snap["cycle_length"],
+                    offline_config=off_cfg,
                 )
+                self._update_school_cache_unlocked(
+                    school_key,
+                    cycle_days=cycle_days,
+                    event_ranges=event_ranges,
+                    synced_at_ts=time.time(),
+                    synced_at_local=f"校曆快照 {snap['snapshot_id']} ({snap['academic_year']})",
+                    last_error="",
+                )
+                user_rec = self._upsert_user_unlocked(uid, school_key=school_key, clear_calibration=True)
+                is_creator_repeat = bool(uid and uid == snap.get("creator_user_id") and int(snap.get("adopt_count") or 0) >= 1)
+                if prev_school_key != school_key and not is_creator_repeat:
+                    self._conn.execute(
+                        "UPDATE calendar_snapshots SET adopt_count = adopt_count + 1 WHERE snapshot_id = ?",
+                        (snap["snapshot_id"],),
+                    )
                 self._conn.commit()
                 snap = self.get_calendar_snapshot(snap["snapshot_id"]) or snap
-            return snap, user_rec
+                return snap, user_rec
+            except Exception:
+                self._conn.rollback()
+                raise
 
     # ---------- Share codes ----------
 
@@ -1111,94 +1285,101 @@ class TimetableDB:
         uid = str(discord_user_id)
         with self._lock:
             cur = self._conn.cursor()
-            cur.execute("DELETE FROM users WHERE discord_user_id = ?", (uid,))
-            deleted_users = cur.rowcount
+            try:
+                now_utc = datetime.now(timezone.utc)
+                # 1. Record candidate schools referenced by this user before deleting user / share codes
+                cand_schools: set[str] = set()
+                u_row = cur.execute("SELECT school_key FROM users WHERE discord_user_id = ?", (uid,)).fetchone()
+                if u_row and u_row["school_key"]:
+                    cand_schools.add(str(u_row["school_key"]))
+                if delete_created_share_codes:
+                    for sr in cur.execute("SELECT school_key FROM share_codes WHERE creator_user_id = ?", (uid,)).fetchall():
+                        if sr["school_key"]:
+                            cand_schools.add(str(sr["school_key"]))
 
-            deleted_codes = 0
-            if delete_created_share_codes:
-                cur.execute("DELETE FROM share_codes WHERE creator_user_id = ?", (uid,))
-                deleted_codes = cur.rowcount
+                cur.execute("DELETE FROM users WHERE discord_user_id = ?", (uid,))
+                deleted_users = cur.rowcount
 
-            if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'").fetchone():
-                cur.execute("DELETE FROM ai_usage_log WHERE discord_user_id = ?", (uid,))
+                deleted_codes = 0
+                if delete_created_share_codes:
+                    cur.execute("DELETE FROM share_codes WHERE creator_user_id = ?", (uid,))
+                    deleted_codes = cur.rowcount
 
-            # Preserve snapshots still used/adopted by other students or active share codes (anonymize creator),
-            # otherwise remove unreferenced snapshots created by the deleted user.
-            snap_rows = cur.execute(
-                "SELECT snapshot_id, adopt_count FROM calendar_snapshots WHERE creator_user_id = ?",
-                (uid,),
-            ).fetchall()
-            deleted_snapshots = 0
-            now_utc = datetime.now(timezone.utc)
-            for sr in snap_rows:
-                sid = sr["snapshot_id"]
-                adopt_cnt = int(sr["adopt_count"] or 0)
-                expected_skey = f"snap-{sid.lower()}"
-                ref = cur.execute(
-                    "SELECT 1 FROM users WHERE school_key = ? LIMIT 1",
-                    (expected_skey,),
-                ).fetchone()
-                sc_ref = cur.execute(
-                    "SELECT 1 FROM share_codes WHERE school_key = ? AND expires_at >= ? LIMIT 1",
-                    (expected_skey, now_utc.isoformat()),
-                ).fetchone()
-                if ref is not None or sc_ref is not None or adopt_cnt > 1:
-                    cur.execute(
-                        "UPDATE calendar_snapshots SET creator_user_id = '' WHERE snapshot_id = ?",
-                        (sid,),
-                    )
-                else:
-                    cur.execute(
-                        "DELETE FROM calendar_snapshots WHERE snapshot_id = ?",
-                        (sid,),
-                    )
-                    deleted_snapshots += cur.rowcount
+                # 2. Prune remaining expired / malformed share codes (other users) using Python UTC parsing
+                sc_rows = cur.execute("SELECT code, expires_at FROM share_codes").fetchall()
+                for sr in sc_rows:
+                    exp_dt = _parse_utc_dt(sr["expires_at"])
+                    if exp_dt is None or exp_dt < now_utc:
+                        cur.execute("DELETE FROM share_codes WHERE code = ?", (sr["code"],))
 
-            # Prune expired share codes first so they never pin orphaned school rows
-            sc_rows = cur.execute("SELECT code, expires_at FROM share_codes").fetchall()
-            for sr in sc_rows:
-                try:
-                    exp_dt = datetime.fromisoformat(sr["expires_at"])
-                    if exp_dt.tzinfo is None:
-                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-                    is_exp = exp_dt < now_utc
-                except Exception:
-                    is_exp = True
-                if is_exp:
-                    cur.execute("DELETE FROM share_codes WHERE code = ?", (sr["code"],))
+                if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'").fetchone():
+                    cur.execute("DELETE FROM ai_usage_log WHERE discord_user_id = ?", (uid,))
 
-            # Clean up orphaned user-created schools not referenced by any remaining user or active share code.
-            # IMPORTANT: Never delete pre-indexed HK directory schools (tagged with `directory_source`).
-            orphan_rows = cur.execute(
-                """
-                SELECT school_key, offline_config_json FROM schools
-                WHERE school_key NOT IN (
-                    SELECT DISTINCT school_key FROM users WHERE school_key IS NOT NULL
-                    UNION
-                    SELECT DISTINCT school_key FROM share_codes WHERE school_key != ''
-                )
-                """
-            ).fetchall()
-            removable_keys: list[str] = []
-            for row in orphan_rows:
-                off_cfg = _json_loads(row["offline_config_json"], {})
-                if isinstance(off_cfg, dict) and off_cfg.get("directory_source"):
-                    continue
-                removable_keys.append(row["school_key"])
-            cleaned_schools = 0
-            if removable_keys:
-                cur.executemany(
-                    "DELETE FROM schools WHERE school_key = ?",
-                    [(k,) for k in removable_keys],
-                )
-                cleaned_schools = cur.rowcount
-            self._conn.commit()
-            return {
-                "deleted_users": deleted_users,
-                "deleted_share_codes": deleted_codes,
-                "deleted_snapshots": deleted_snapshots,
-                "cleaned_orphan_schools": cleaned_schools,
-            }
+                # 3. Preserve snapshots still used/adopted by other students or valid share codes
+                snap_rows = cur.execute(
+                    "SELECT snapshot_id, adopt_count FROM calendar_snapshots WHERE creator_user_id = ?",
+                    (uid,),
+                ).fetchall()
+                deleted_snapshots = 0
+                for sr in snap_rows:
+                    sid = sr["snapshot_id"]
+                    adopt_cnt = int(sr["adopt_count"] or 0)
+                    expected_skey = f"snap-{sid.lower()}"
+                    cand_schools.add(expected_skey)
+                    ref = cur.execute(
+                        "SELECT 1 FROM users WHERE school_key = ? LIMIT 1",
+                        (expected_skey,),
+                    ).fetchone()
+                    sc_ref = cur.execute(
+                        "SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1",
+                        (expected_skey,),
+                    ).fetchone()
+                    if ref is not None or sc_ref is not None or adopt_cnt > 1:
+                        cur.execute(
+                            "UPDATE calendar_snapshots SET creator_user_id = '' WHERE snapshot_id = ?",
+                            (sid,),
+                        )
+                    else:
+                        cur.execute(
+                            "DELETE FROM calendar_snapshots WHERE snapshot_id = ?",
+                            (sid,),
+                        )
+                        deleted_snapshots += cur.rowcount
+
+                # 4. Garbage-collect ONLY candidate non-directory schools formerly tied to this user
+                cleaned_schools = 0
+                for skey in cand_schools:
+                    if not skey or skey == "demo-example-school":
+                        continue
+                    s_row = cur.execute(
+                        "SELECT offline_config_json FROM schools WHERE school_key = ?",
+                        (skey,),
+                    ).fetchone()
+                    if s_row is None:
+                        continue
+                    off_cfg = _json_loads(s_row["offline_config_json"], {})
+                    if isinstance(off_cfg, dict) and off_cfg.get("directory_source"):
+                        continue
+                    still_used = cur.execute(
+                        "SELECT 1 FROM users WHERE school_key = ? LIMIT 1", (skey,)
+                    ).fetchone()
+                    still_shared = cur.execute(
+                        "SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1", (skey,)
+                    ).fetchone()
+                    if still_used is None and still_shared is None:
+                        cur.execute("DELETE FROM schools WHERE school_key = ?", (skey,))
+                        cleaned_schools += cur.rowcount
+
+                self._conn.commit()
+                return {
+                    "deleted_users": deleted_users,
+                    "deleted_share_codes": deleted_codes,
+                    "deleted_snapshots": deleted_snapshots,
+                    "cleaned_orphan_schools": cleaned_schools,
+                }
+            except Exception:
+                self._conn.rollback()
+                raise
 
     # ---------- Safe online WAL backup ----------
 
@@ -1218,7 +1399,7 @@ class TimetableDB:
         return latest
 
     def backup_to(self, dest_dir: Path | str | None = None, *, keep_count: int = 7) -> Path:
-        """Create a consistent online SQLite backup snapshot and prune old backups."""
+        """Create a consistent 0600 online SQLite backup snapshot atomically without stalling the event loop."""
         target_dir = Path(dest_dir) if dest_dir is not None else (self.db_path.parent / "backups")
         target_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -1228,22 +1409,56 @@ class TimetableDB:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         backup_path = target_dir / f"timetable-{stamp}.db"
         suffix_idx = 1
-        while backup_path.exists():
+        while backup_path.exists() or backup_path.with_suffix(".db.tmp").exists():
             backup_path = target_dir / f"timetable-{stamp}-{suffix_idx}.db"
             suffix_idx += 1
-        with self._lock:
-            dst_conn = sqlite3.connect(str(backup_path))
-            try:
-                self._conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
+        tmp_path = backup_path.with_suffix(".db.tmp")
+
+        # Create temp file with 0600 atomically before writing any bytes
+        fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        os.close(fd)
+
+        src_conn: sqlite3.Connection | None = None
+        dst_conn: sqlite3.Connection | None = None
         try:
-            os.chmod(backup_path, 0o600)
-        except OSError:
-            pass
+            dst_conn = sqlite3.connect(str(tmp_path))
+            if not self._is_special_uri and self.db_path.exists():
+                # Separate read-only connection allows WAL snapshot copy without blocking main self._lock
+                src_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+                src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0)
+                src_conn.backup(dst_conn, pages=64, sleep=0.01)
+            else:
+                with self._lock:
+                    self._conn.backup(dst_conn)
+            dst_conn.close()
+            dst_conn = None
+            if src_conn is not None:
+                src_conn.close()
+                src_conn = None
+            os.replace(tmp_path, backup_path)
+            try:
+                os.chmod(backup_path, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            if dst_conn is not None:
+                dst_conn.close()
+            if src_conn is not None:
+                src_conn.close()
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
         if keep_count > 0:
-            existing = sorted(target_dir.glob("timetable-*.db"))
+            def _backup_sort_key(p: Path) -> tuple[float, str]:
+                try:
+                    return (p.stat().st_mtime, p.name)
+                except OSError:
+                    return (0.0, p.name)
+
+            existing = sorted(target_dir.glob("timetable-*.db"), key=_backup_sort_key)
             for stale in existing[:-keep_count]:
                 try:
                     stale.unlink()

@@ -13,29 +13,38 @@ SERVICE_DEST="$SYSTEMD_USER_DIR/$SERVICE_NAME"
 cd "$APP_DIR"
 
 lock_perms() {
-  [[ -f "$ENV_FILE" ]] && chmod 600 "$ENV_FILE" || true
+  [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]] && chmod 600 "$ENV_FILE" || true
   local db_rel="data/timetable.db"
   if [[ -f "$ENV_FILE" ]]; then
     local env_db
-    env_db="$(grep -E '^DB_PATH=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '"\r' | xargs || true)"
+    env_db="$(grep -E '^DB_PATH=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+    env_db="${env_db#"${env_db%%[![:space:]]*}"}"
+    env_db="${env_db%"${env_db##*[![:space:]]}"}"
+    env_db="${env_db#\"}"
+    env_db="${env_db%\"}"
+    env_db="${env_db#\'}"
+    env_db="${env_db%\'}"
     [[ -n "$env_db" ]] && db_rel="$env_db"
   fi
   local db_abs="$db_rel"
   [[ "$db_abs" != /* ]] && db_abs="$APP_DIR/$db_abs"
   for dbf in "$db_abs" "${db_abs}-wal" "${db_abs}-shm"; do
-    [[ -f "$dbf" ]] && chmod 600 "$dbf" || true
+    [[ -f "$dbf" && ! -L "$dbf" ]] && chmod 600 "$dbf" || true
   done
-  local bk_dir
-  bk_dir="$(dirname "$db_abs")/backups"
-  [[ -d "$bk_dir" ]] && chmod 700 "$bk_dir" || true
+  local data_dir bk_dir
+  data_dir="$(dirname "$db_abs")"
+  [[ -d "$data_dir" && ! -L "$data_dir" ]] && chmod 700 "$data_dir" || true
+  bk_dir="$data_dir/backups"
+  [[ -d "$bk_dir" && ! -L "$bk_dir" ]] && chmod 700 "$bk_dir" || true
 }
 
 rotate_logs() {
-  if [[ -f "$LOG_FILE" ]]; then
+  if [[ -f "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
     local sz
     sz="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
     if [[ "$sz" -gt 2097152 ]]; then
-      cp -f "$LOG_FILE" "${LOG_FILE}.1"
+      cp -f -- "$LOG_FILE" "${LOG_FILE}.1"
+      chmod 600 "${LOG_FILE}.1" || true
       : > "$LOG_FILE"
     fi
   fi
@@ -61,7 +70,9 @@ PY
 
 install_service() {
   mkdir -p "$SYSTEMD_USER_DIR"
-  sed "s|/path/to/hk-cycle-timetable-bot|$APP_DIR|g" \
+  local safe_dir
+  safe_dir="$(printf '%s' "$APP_DIR" | sed 's/[&|\\]/\\&/g')"
+  sed "s|/path/to/hk-cycle-timetable-bot|$safe_dir|g" \
     "$APP_DIR/deploy/hk-timetable-bot.service.example" > "$SERVICE_DEST"
   systemctl --user daemon-reload
   echo "Installed $SERVICE_DEST"
@@ -69,13 +80,15 @@ install_service() {
 
 install_timers() {
   mkdir -p "$SYSTEMD_USER_DIR"
+  local safe_dir
+  safe_dir="$(printf '%s' "$APP_DIR" | sed 's/[&|\\]/\\&/g')"
   for unit in \
     hk-timetable-backup.service \
     hk-timetable-backup.timer \
     hk-timetable-rescan.service \
     hk-timetable-rescan.timer
   do
-    sed "s|/path/to/hk-cycle-timetable-bot|$APP_DIR|g" \
+    sed "s|/path/to/hk-cycle-timetable-bot|$safe_dir|g" \
       "$APP_DIR/deploy/${unit}.example" > "$SYSTEMD_USER_DIR/$unit"
   done
   systemctl --user daemon-reload

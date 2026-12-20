@@ -11,6 +11,7 @@ Mobile-friendly trilingual Discord Embed builders for HK Primary & Secondary Tim
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import discord
@@ -29,9 +30,41 @@ def _clamp(text: str, limit: int) -> str:
 
 
 def _add_clamped_field(embed: discord.Embed, *, name: str, value: str, inline: bool = False) -> None:
-    safe_name = _clamp(name, 256) or "—"
-    safe_val = _clamp(value, 1024) or "—"
+    if len(embed.fields) >= 25:
+        return
+    safe_name = _clamp(name, 256).strip() or "—"
+    safe_val = _clamp(value, 1024).strip() or "—"
     embed.add_field(name=safe_name, value=safe_val, inline=inline)
+
+
+def _add_chunked_field(embed: discord.Embed, *, name: str, lines: list[str]) -> None:
+    """Split long lesson lists (>1024 chars) across continuation fields within Discord's 25-field cap."""
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for ln in lines:
+        add_len = len(ln) + (1 if cur else 0)
+        if cur and cur_len + add_len > 1000:
+            chunks.append("\n".join(cur))
+            cur = [ln]
+            cur_len = len(ln)
+        else:
+            cur.append(ln)
+            cur_len += add_len
+    if cur:
+        chunks.append("\n".join(cur))
+    for idx, chunk in enumerate(chunks):
+        fld_name = name if idx == 0 else f"{_clamp(name, 240)} ({idx + 1})"
+        _add_clamped_field(embed, name=fld_name, value=chunk, inline=False)
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _enforce_embed_budget(embed: discord.Embed, max_total: int = 5900) -> discord.Embed:
@@ -95,16 +128,21 @@ def _format_lesson_row(
 ) -> str:
     norm = normalize_lang(lang)
     subjects_cfg = config.get("subjects") or {}
-    homeroom = (config.get("student") or {}).get("homeroom", "")
-    subj = str(lesson["subject"] or "")
-    disp_subj = to_zh_hans(subj) if norm == "zh-Hans" else subj
+    homeroom = str((config.get("student") or {}).get("homeroom") or "").strip()
+    subj = str(lesson["subject"] or "").strip()
     meta = lookup_subject_meta(subj, subjects_cfg, lang=norm)
-    zh = meta.get("name", disp_subj)
+    zh = meta.get("name", subj)
     emoji = meta.get("emoji", "📘")
-    zh_part = f" {zh}" if zh and to_zh_hans(zh).upper() != to_zh_hans(disp_subj).upper() else ""
-    room = lesson.get("room", "")
-    teacher = lesson.get("teacher", "")
-    room_badge = f"**`📍{room}`**" if room and room != homeroom else (f"`{room}`" if room else "")
+    if norm == "en" and re.search(r"[\u4e00-\u9fff]", subj) and zh and not re.search(r"[\u4e00-\u9fff]", zh):
+        disp_subj = zh
+        zh_part = ""
+    else:
+        disp_subj = to_zh_hans(subj) if norm == "zh-Hans" else subj
+        zh_part = f" {zh}" if zh and to_zh_hans(zh).upper() != to_zh_hans(disp_subj).upper() else ""
+    room = str(lesson.get("room") or "").strip()
+    teacher = str(lesson.get("teacher") or "").strip()
+    is_special_room = bool(room and homeroom and room.upper() != homeroom.upper())
+    room_badge = f"**`📍{room}`**" if is_special_room else (f"`{room}`" if room else "")
     room_part = f" · {room_badge}" if room_badge else ""
     teacher_part = f" · {teacher}" if teacher else ""
     p_badge = f"P{lesson['period']} {lesson['time']}" if lesson.get("time") else f"P{lesson['period']}"
@@ -203,13 +241,15 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         start_s = str(payload.get("start_date", ""))[5:]
         end_s = str(payload.get("end_date", ""))[5:]
         if lang == "en":
+            room_suffix = f" · Room `{homeroom}`" if homeroom else ""
             desc = f"{class_name or 'Personal'} Timetable" + (
-                f" (Electives: `{electives_str}` · Room `{homeroom}`)" if electives_str else ""
+                f" (Electives: `{electives_str}`{room_suffix})" if electives_str else ""
             )
         else:
+            room_suffix = f" · 班房 `{homeroom}`" if homeroom else ""
             desc = tr(
                 lang,
-                f"{class_name or '個人'}課表" + (f"（選修：`{electives_str}` · 班房 `{homeroom}`）" if electives_str else ""),
+                f"{class_name or '個人'}課表" + (f"（選修：`{electives_str}`{room_suffix}）" if electives_str else ""),
                 "",
             )
         embed = discord.Embed(
@@ -256,7 +296,12 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             if info["lessons"]:
                 val_lines.append(f"📚 {compact_lesson_chain(info['lessons'], subjects_cfg, lang=lang)}")
             if not val_lines:
-                val_lines.append(tr(lang, "🛏️ 休息日", "🛏️ Rest Day"))
+                if info["cycle_day"]:
+                    val_lines.append(
+                        tr(lang, "📄 尚未匯入課表／今日無排課", "📄 No timetable imported / No lessons scheduled")
+                    )
+                else:
+                    val_lines.append(tr(lang, "🛏️ 休息日", "🛏️ Rest Day"))
 
             hdr = f"{icon} {short_d} ({wd}{today_mark}) | {tag_txt}" if lang == "en" else f"{icon} {short_d}（{wd}{today_mark}）｜ {tag_txt}"
             _add_clamped_field(embed, name=hdr, value="\n".join(val_lines), inline=False)
@@ -281,7 +326,8 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         lessons = payload.get("lessons") or []
         has_pe = any(is_pe_subject(x["subject"]) for x in lessons)
         reg = bell_cfg.get("regular") or {}
-        split_p = int(reg.get("afternoon_start_period") or 6)
+        split_p = _safe_int(reg.get("afternoon_start_period"), 6)
+        cls_disp = class_name or tr(lang, "個人", "Personal")
         embed = discord.Embed(
             title=_clamp(
                 tr(lang, f"📚 {slot_label} 完整課表", f"📚 {slot_label} Full Timetable") + (" 👕" if has_pe else ""),
@@ -289,7 +335,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             ),
             description=(
                 _clamp(
-                    tr(lang, f"{class_name} 班選修組合：`{electives_str}`", f"{class_name} Electives: `{electives_str}`"),
+                    tr(lang, f"{cls_disp} 選修組合：`{electives_str}`", f"{cls_disp} Electives: `{electives_str}`"),
                     1024,
                 )
                 if electives_str
@@ -301,17 +347,22 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         morning = [_format_lesson_row(x, cfg, lang=lang) for x in lessons if x["period"] < split_p]
         afternoon = [_format_lesson_row(x, cfg, lang=lang) for x in lessons if x["period"] >= split_p]
         if morning:
-            _add_clamped_field(
+            _add_chunked_field(
                 embed,
                 name=_localize_bell_label(reg.get("morning_label", ""), "☀️ 上午課表", "☀️ Morning Lessons", lang),
-                value="\n".join(morning),
-                inline=False,
+                lines=morning,
             )
         if afternoon:
-            _add_clamped_field(
+            _add_chunked_field(
                 embed,
                 name=_localize_bell_label(reg.get("afternoon_label", ""), "🌤️ 下午課表", "🌤️ Afternoon Lessons", lang),
-                value="\n".join(afternoon),
+                lines=afternoon,
+            )
+        if not morning and not afternoon:
+            _add_clamped_field(
+                embed,
+                name=tr(lang, "🗓️ 課表內容", "🗓️ Lessons"),
+                value=tr(lang, "📄 這一天暫無排課。", "📄 No lessons scheduled for this day yet."),
                 inline=False,
             )
         if payload.get("tip"):
@@ -365,11 +416,16 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     if sync_banner:
         b_mode = sync_banner.get("calendar_mode")
         has_live_ics = bool(
-            sync_banner.get("has_live_ics")
-            or b_mode in (None, "ics", "hybrid")
-            or sync_banner.get("cycle_days_count")
+            b_mode != "snapshot"
+            and (
+                sync_banner.get("has_live_ics")
+                or b_mode in (None, "ics", "hybrid")
+                or sync_banner.get("cycle_days_count")
+            )
         )
-        if has_live_ics:
+        if b_mode == "snapshot":
+            desc_parts.append(tr(lang, "🏫 **當前使用校級不可變校曆快照**（免重複解析官網）", "🏫 **Using Shared School Calendar Snapshot**"))
+        elif has_live_ics:
             if sync_banner.get("live_ok"):
                 if b_mode in ("weekly", "offline", "odd_even") and not sync_banner.get("cycle_days_count"):
                     desc_parts.append(
@@ -401,8 +457,6 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             desc_parts.append(tr(lang, "📆 **當前使用離線循環周推算引擎**（無需依賴學校官網 `.ics`）", "📆 **Using Offline Cycle Engine** (no school `.ics` needed)"))
         elif b_mode == "odd_even":
             desc_parts.append(tr(lang, "🗓️ **當前使用固定單雙周引擎**（Week A / Week B · 假期不順延）", "🗓️ **Using Odd/Even Week Engine** (Week A / B · fixed weekdays)"))
-        elif b_mode == "snapshot":
-            desc_parts.append(tr(lang, "🏫 **當前使用校級不可變校曆快照**（免重複解析官網）", "🏫 **Using Shared School Calendar Snapshot**"))
 
     meta_badges: list[str] = []
     if rel_label and rel_label not in prefix:
@@ -424,10 +478,10 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     if isinstance(live_status, dict) and live_status.get("banner"):
         desc_parts.append(str(live_status["banner"]))
 
-    off_cfg = school_cfg.get("offline_config") or {}
+    off_cfg = cfg.get("offline_config") or school_cfg.get("offline_config") or {}
     cal_mode_cfg = school_cfg.get("calendar_mode", "")
     needs_calibration = bool(
-        (school_cfg.get("school_key") or school_cfg.get("name"))
+        school_cfg.get("school_key")
         and cal_mode_cfg in ("offline", "odd_even")
         and not off_cfg.get("anchor_date")
         and not cfg.get("calibration")
@@ -496,36 +550,40 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         if info["is_compressed"] and (bell_cfg.get("compressed") or {}).get("sections"):
             covered_periods: set[int] = set()
             for idx_s, sec in enumerate(bell_cfg["compressed"]["sections"], start=1):
-                p_set = set(sec.get("periods") or [])
+                if not isinstance(sec, dict):
+                    continue
+                p_set = {
+                    p_val for p_val in (_safe_int(x, -1) for x in (sec.get("periods") or []))
+                    if p_val > 0
+                }
                 covered_periods.update(p_set)
                 rows = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] in p_set]
                 if rows:
                     sec_lbl = _localize_bell_label(sec.get("label", ""), sec.get("label", ""), f"⏱️ Session {idx_s}", lang)
-                    _add_clamped_field(embed, name=sec_lbl, value="\n".join(rows), inline=False)
+                    _add_chunked_field(embed, name=sec_lbl, lines=rows)
             extra_rows = [
                 _format_lesson_row(x, cfg, live_status=live_status, lang=lang)
                 for x in lessons
                 if x["period"] not in covered_periods
             ]
             if extra_rows:
-                _add_clamped_field(
+                _add_chunked_field(
                     embed,
                     name=tr(lang, "📌 其他節次", "📌 Other Periods"),
-                    value="\n".join(extra_rows),
-                    inline=False,
+                    lines=extra_rows,
                 )
         else:
             reg = bell_cfg.get("regular") or {}
-            split_p = int(reg.get("afternoon_start_period") or 6)
+            split_p = _safe_int(reg.get("afternoon_start_period"), 6)
             morning = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] < split_p]
             afternoon = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] >= split_p]
             fallback_suffix = tr(lang, "（暫按常規鐘點）", " (Regular times)") if info["is_compressed"] else ""
             if morning:
                 m_base = _localize_bell_label(reg.get("morning_label", ""), "☀️ 上午課表", "☀️ Morning Lessons", lang)
-                _add_clamped_field(embed, name=f"{m_base}{fallback_suffix}", value="\n".join(morning), inline=False)
+                _add_chunked_field(embed, name=f"{m_base}{fallback_suffix}", lines=morning)
             if afternoon:
                 a_base = _localize_bell_label(reg.get("afternoon_label", ""), "🌤️ 下午課表", "🌤️ Afternoon Lessons", lang)
-                _add_clamped_field(embed, name=f"{a_base}{fallback_suffix}", value="\n".join(afternoon), inline=False)
+                _add_chunked_field(embed, name=f"{a_base}{fallback_suffix}", lines=afternoon)
         if info.get("tip"):
             tip_s = to_zh_hans(str(info["tip"])) if lang == "zh-Hans" else str(info["tip"])
             _add_clamped_field(embed, name=tr(lang, "💡 課表小提醒", "💡 Reminders"), value=tip_s, inline=False)
@@ -675,8 +733,12 @@ def build_setup_dashboard_embed(
             if (user and user.get("electives_summary"))
             else (
                 tr(lang, "無須分組選修", "No elective splits needed")
-                if has_timetable
-                else tr(lang, "匯入課表後點選下拉選單", "Available after importing class timetable")
+                if has_electives
+                else (
+                    tr(lang, "待點選修分組", "Pending selection")
+                    if has_timetable
+                    else tr(lang, "匯入課表後點選下拉選單", "Available after importing class timetable")
+                )
             )
         ),
         f"{'🔔' if has_dm else '🔕'} **" + tr(lang, "4. 每晚私訊推送", "4. Nightly DM Reminder") + "**" + (": " if lang == "en" else "：")

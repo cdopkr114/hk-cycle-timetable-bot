@@ -18,14 +18,23 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import os
+import re
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
+
 from db import TimetableDB
+from ics_utils import make_school_key
 from schedule_engine import discover_school_ics, get_local_now
 from ssrf_guard import FetchBlockedError, SSRFBlockedError, safe_fetch_text
+
+BASE_DIR = Path(__file__).resolve().parent
+OPT_OUT_PATH = BASE_DIR / "opt_out_hosts.json"
+GENERIC_HK_HOLIDAY_TOKEN = "holiday%40group.v.calendar.google.com"
 
 EDB_OPEN_DATA_URL = (
     "https://www.edb.gov.hk/attachment/en/student-parents/sch-info/"
@@ -33,8 +42,67 @@ EDB_OPEN_DATA_URL = (
 )
 
 
+def load_opt_out_hosts() -> set[str]:
+    """Load optional excluded hostnames from OPT_OUT_HOSTS env or opt_out_hosts.json."""
+    excluded: set[str] = set()
+    raw_env = os.getenv("OPT_OUT_HOSTS", "")
+    for item in re.split(r"[,;\s]+", raw_env):
+        h = item.strip().lower().removeprefix("www.")
+        if h:
+            excluded.add(h)
+    if OPT_OUT_PATH.exists():
+        try:
+            data = json.loads(OPT_OUT_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                for item in data:
+                    h = str(item or "").strip().lower().removeprefix("www.")
+                    if h:
+                        excluded.add(h)
+        except Exception:
+            pass
+    return excluded
+
+
+def _is_generic_holiday_feed(url: str) -> bool:
+    low = urllib.parse.unquote((url or "").lower())
+    return "holiday@group.v.calendar.google.com" in low or GENERIC_HK_HOLIDAY_TOKEN in (url or "").lower()
+
+
+def _normalize_edb_url(raw_web: str) -> tuple[str, str, str] | None:
+    """Clean raw EDB website field; return (normalized_url, bare_host, path_key) or None."""
+    s = (raw_web or "").strip()
+    if not s or s.lower() in ("n.a.", "na", "-", "nil", "none", "tbc"):
+        return None
+    s = re.split(r"[\s;]+", s, maxsplit=1)[0].strip()
+    if not s:
+        return None
+    if s.startswith("//"):
+        s = "https:" + s
+    elif s.lower().startswith("http://"):
+        s = "https://" + s[7:]
+    elif not s.lower().startswith("https://"):
+        s = "https://" + s
+    try:
+        parsed = urllib.parse.urlsplit(s)
+        port = parsed.port
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").strip().lower().removeprefix("www.")
+    if not host or "." not in host:
+        return None
+    # Strip explicit :80 when upgrading http:// -> https://
+    raw_host = (parsed.hostname or "").strip().lower()
+    netloc = f"[{raw_host}]" if ":" in raw_host else raw_host
+    if port is not None and port not in (80, 443):
+        netloc = f"{netloc}:{port}"
+    norm_path = parsed.path.rstrip("/")
+    norm_url = urllib.parse.urlunsplit(("https", netloc, parsed.path, parsed.query, ""))
+    return norm_url, host, norm_path.lower()
+
+
 def fetch_edb_school_entries(level_filter: str = "all") -> list[dict[str, str]]:
     """Fetch and deduplicate official HK Primary/Secondary school websites from EDB open data."""
+    opt_out = load_opt_out_hosts()
     res = safe_fetch_text(EDB_OPEN_DATA_URL, timeout=30, max_bytes=12 * 1024 * 1024)
     rows = json.loads(res.body.lstrip("\ufeff"))
 
@@ -45,23 +113,21 @@ def fetch_edb_school_entries(level_filter: str = "all") -> list[dict[str, str]]:
     }.get(level_filter.lower(), {"SECONDARY", "PRIMARY"})
 
     entries: list[dict[str, str]] = []
-    seen_hosts: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
     for row in rows:
         lvl = str(row.get("SCHOOL LEVEL") or "").strip().upper()
         if lvl not in allowed_levels:
             continue
-        raw_web = str(row.get("WEBSITE") or "").strip()
-        if not raw_web or raw_web.lower() in ("n.a.", "na", "-", "nil", "none", "tbc"):
+        cleaned = _normalize_edb_url(str(row.get("WEBSITE") or ""))
+        if cleaned is None:
             continue
-        if raw_web.lower().startswith("http://"):
-            raw_web = "https://" + raw_web[7:]
-        elif not raw_web.lower().startswith("https://"):
-            raw_web = "https://" + raw_web
-        parsed = urllib.parse.urlsplit(raw_web)
-        host = (parsed.hostname or "").strip().lower().removeprefix("www.")
-        if not host or "." not in host or host in seen_hosts:
+        norm_url, host, path_key = cleaned
+        if host in opt_out or any(host.endswith(f".{ex}") for ex in opt_out):
             continue
-        seen_hosts.add(host)
+        dedup_key = (host, path_key)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
 
         zh_name = str(row.get("中文名稱") or "").strip()
         en_name = str(row.get("ENGLISH NAME") or "").strip()
@@ -70,7 +136,7 @@ def fetch_edb_school_entries(level_filter: str = "all") -> list[dict[str, str]]:
             {
                 "level": lvl,
                 "host": host,
-                "url": raw_web,
+                "url": norm_url,
                 "zh_name": zh_name,
                 "en_name": en_name,
                 "district": district,
@@ -106,8 +172,13 @@ def _probe_one(entry: dict[str, str], *, min_cycle_days: int = 15) -> dict[str, 
         if src_type == "ics_cycle":
             if int(info.get("cycle_days_count", 0)) >= min_cycle_days:
                 return {"status": "ics_cycle_ok", "entry": entry, "info": info}
-            # Stray 1-2 day sports/camp "Day 1/2" match: fall back to events-only if events exist
-            ev_url = info.get("events_ics_url") or info.get("cycle_ics_url") or ""
+            # Stray 1-2 day sports/camp "Day 1/2" match: fall back to events-only (preferring school-owned feed over generic HK holidays)
+            raw_ev_url = info.get("events_ics_url") or ""
+            raw_cyc_url = info.get("cycle_ics_url") or ""
+            if raw_ev_url and _is_generic_holiday_feed(raw_ev_url) and raw_cyc_url and not _is_generic_holiday_feed(raw_cyc_url):
+                ev_url = raw_cyc_url
+            else:
+                ev_url = raw_ev_url or raw_cyc_url or ""
             ev_ranges = info.get("event_ranges") or []
             if ev_url and ev_ranges:
                 info = dict(info)
@@ -116,6 +187,7 @@ def _probe_one(entry: dict[str, str], *, min_cycle_days: int = 15) -> dict[str, 
                 info["events_ics_url"] = ev_url
                 info["cycle_days"] = {}
                 info["cycle_days_count"] = 0
+                info["school_key"] = make_school_key(entry["url"]) if _is_generic_holiday_feed(ev_url) else info["school_key"]
                 return {"status": "ics_events_only", "entry": entry, "info": info}
             return {"status": "no_ics_found", "entry": entry, "detail": "too_few_cycle_days"}
         if src_type == "ics_events":
@@ -134,18 +206,38 @@ def _probe_one(entry: dict[str, str], *, min_cycle_days: int = 15) -> dict[str, 
         return {"status": "error", "entry": entry, "detail": f"{type(err).__name__}: {err}"}
 
 
+def _resolve_directory_school_key(db: TimetableDB, entry: dict[str, str], info: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    """Avoid cross-school collisions on shared generic holiday feeds while staying compatible with existing rows."""
+    cand_key = info["school_key"]
+    ev_url = info.get("events_ics_url") or ""
+    if _is_generic_holiday_feed(ev_url) and not info.get("cycle_ics_url"):
+        site_key = make_school_key(entry["url"])
+        return site_key, db.get_school(site_key)
+
+    existing = db.get_school(cand_key)
+    if existing is not None:
+        ex_page = (existing.get("calendar_page_url") or "").lower()
+        entry_host = (entry.get("host") or "").lower()
+        # Different school sharing the same external .ics URL -> isolate under the school's own website key
+        if entry_host and ex_page and entry_host not in ex_page:
+            site_key = make_school_key(entry["url"])
+            return site_key, db.get_school(site_key)
+    return cand_key, existing
+
+
 def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str], info: dict[str, Any]) -> str | None:
     """Persist discovered cycle .ics, events-only .ics, or web calendar into SQLite `schools` table."""
-    s_key = info["school_key"]
-    existing = db.get_school(s_key)
+    s_key, existing = _resolve_directory_school_key(db, entry, info)
     bilingual_name, bilingual_short = _format_bilingual_names(entry, info.get("name_hint", ""))
-    keep_name = existing["name"] if (existing and existing.get("name")) else bilingual_name
-    keep_short = existing["short_name"] if (existing and existing.get("short_name")) else bilingual_short
+    prev_off = dict((existing or {}).get("offline_config") or {})
+    was_user_submitted = bool(prev_off.pop("user_submitted_ics", False))
+    keep_name = bilingual_name if was_user_submitted else (existing["name"] if (existing and existing.get("name")) else bilingual_name)
+    keep_short = bilingual_short if was_user_submitted else (existing["short_name"] if (existing and existing.get("short_name")) else bilingual_short)
     is_primary = entry.get("level", "").upper() == "PRIMARY"
     now_local = get_local_now()
 
     if status == "ics_cycle_ok":
-        merged_off = dict((existing or {}).get("offline_config") or {})
+        merged_off = dict(prev_off)
         merged_off["directory_source"] = "ics_cycle"
         if entry.get("level"):
             merged_off["school_level"] = entry.get("level", "")
@@ -170,23 +262,26 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
         )
         return s_key
 
-    # Never downgrade an existing full live cycle .ics school
-    if existing and existing.get("calendar_mode") == "ics" and existing.get("cycle_ics_url"):
+    # Never downgrade an existing full live cycle .ics or hybrid school
+    if existing and existing.get("calendar_mode") in ("ics", "hybrid") and existing.get("cycle_ics_url"):
         return None
 
     if status == "ics_events_only":
-        mode = "weekly" if is_primary else "offline"
-        c_len = 5 if is_primary else 6
+        mode = existing.get("calendar_mode") if (existing and existing.get("calendar_mode") in ("offline", "odd_even", "weekly")) else ("weekly" if is_primary else "offline")
+        c_len = int(existing.get("cycle_length") or 0) if existing else 0
+        if c_len < 2:
+            c_len = 5 if is_primary else 6
         off_cfg: dict[str, Any] = {
             "calendar_mode": mode,
             "cycle_length": c_len,
             "use_hk_holidays": True,
             "school_weekdays": [0, 1, 2, 3, 4],
-            "directory_source": "ics_events",
-            "school_level": entry.get("level", ""),
             "holidays": [],
             "exams": [],
             "compressed": [],
+            **prev_off,
+            "directory_source": "ics_events",
+            "school_level": entry.get("level", ""),
         }
         db.upsert_school(
             school_key=s_key,
@@ -213,18 +308,21 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
         # Never downgrade an existing events .ics school to plain web_calendar
         if existing and existing.get("events_ics_url"):
             return None
-        mode = "weekly" if is_primary else "offline"
-        c_len = 5 if is_primary else 6
+        mode = existing.get("calendar_mode") if (existing and existing.get("calendar_mode") in ("offline", "odd_even", "weekly")) else ("weekly" if is_primary else "offline")
+        c_len = int(existing.get("cycle_length") or 0) if existing else 0
+        if c_len < 2:
+            c_len = 5 if is_primary else 6
         off_cfg = {
             "calendar_mode": mode,
             "cycle_length": c_len,
             "use_hk_holidays": True,
             "school_weekdays": [0, 1, 2, 3, 4],
-            "directory_source": "web_calendar",
-            "school_level": entry.get("level", ""),
             "holidays": [],
             "exams": [],
             "compressed": [],
+            **prev_off,
+            "directory_source": "web_calendar",
+            "school_level": entry.get("level", ""),
         }
         db.upsert_school(
             school_key=s_key,
@@ -250,6 +348,7 @@ def scan_and_populate(
     limit: int = 0,
 ) -> dict[str, Any]:
     """Run polite concurrent scan across HK schools and upsert all 3 calendar categories into SQLite."""
+    load_dotenv(BASE_DIR / ".env")
     t0 = time.monotonic()
     entries = fetch_edb_school_entries(level_filter=level)
     if limit > 0:
@@ -280,9 +379,16 @@ def scan_and_populate(
                 counts[st] = counts.get(st, 0) + 1
 
                 if st in ("ics_cycle_ok", "ics_events_only", "web_calendar_only") and "info" in res:
-                    saved_key = _save_discovered_school(db, st, res["entry"], res["info"])
-                    if saved_key:
-                        saved_counts[st] += 1
+                    try:
+                        saved_key = _save_discovered_school(db, st, res["entry"], res["info"])
+                        if saved_key:
+                            saved_counts[st] += 1
+                    except Exception as save_err:
+                        counts["error"] = counts.get("error", 0) + 1
+                        print(
+                            f"[WARN] Failed saving {res['entry'].get('host', '?')}: {type(save_err).__name__}: {save_err}",
+                            flush=True,
+                        )
 
                 if done % 100 == 0 or done == total:
                     elapsed = time.monotonic() - t0
@@ -310,6 +416,7 @@ def scan_and_populate(
 
 
 def main() -> None:
+    load_dotenv(BASE_DIR / ".env")
     parser = argparse.ArgumentParser(description="Scan HK schools for .ics & web calendars and save to SQLite.")
     parser.add_argument("--level", choices=["all", "secondary", "primary"], default="all")
     parser.add_argument("--workers", type=int, default=28)

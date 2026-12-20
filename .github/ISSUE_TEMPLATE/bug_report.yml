@@ -41,5 +41,5 @@ body:
     id: logs
     attributes:
       label: Error code or sanitized logs / 錯誤碼或脫敏日誌 (Optional)
-      description: Paste any error code shown by the bot (e.g., E-XXXX) or anonymized traceback.
+      description: Paste any error code shown by the bot (e.g., ERR-XXXX) or anonymized traceback.
       render: text

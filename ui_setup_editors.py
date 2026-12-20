@@ -22,11 +22,65 @@ from hk_holidays import (
 from i18n import normalize_lang, to_zh_hans, tr
 from schedule_engine import format_cycle_slot_label
 from timetable_parser import (
+    _normalize_group_key,
     build_bell_schedule_from_periods,
     format_bell_periods_text,
     parse_bell_periods_text,
 )
-from ui_setup_common import _OwnerScopedSubMenu, _dashboard_for_user, _user_lang, handle_ui_error
+from ui_setup_common import (
+    _OwnerScopedSubMenu,
+    _dashboard_for_user,
+    _user_lang,
+    edit_or_send_modal_response,
+    handle_ui_error,
+)
+
+
+def _matches_any_auto_tip(tip_text: str, lessons: list[dict[str, Any]]) -> bool:
+    clean = (tip_text or "").strip()
+    if not clean:
+        return False
+    return clean in {
+        build_auto_day_reminders(lessons, lang=cand_l)
+        for cand_l in ("zh-Hant", "zh-Hans", "en")
+    }
+
+
+def _sync_raw_template_lesson(
+    user: dict[str, Any],
+    day_key: str,
+    period_num: int,
+    new_entry: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Keep non-elective slots inside raw_class_template['grid'] in sync with manual edits."""
+    raw_tpl = user.get("raw_class_template")
+    if not isinstance(raw_tpl, dict) or not isinstance(raw_tpl.get("grid"), dict):
+        return None
+    tpl_copy = dict(raw_tpl)
+    grid_copy = {str(k): list(v) for k, v in raw_tpl["grid"].items()}
+    elec_keys = {_normalize_group_key(k) for k in (raw_tpl.get("elective_groups") or {}).keys()}
+    day_rows = [dict(it) for it in grid_copy.get(day_key, [])]
+    idx = next((i for i, it in enumerate(day_rows) if int(it.get("period", -1)) == period_num), None)
+    if idx is not None and _normalize_group_key(str(day_rows[idx].get("subject") or "")) in elec_keys:
+        return None
+    if new_entry is None:
+        if idx is None:
+            return None
+        day_rows.pop(idx)
+        if day_rows:
+            grid_copy[day_key] = day_rows
+        else:
+            grid_copy.pop(day_key, None)
+    else:
+        entry_copy = dict(new_entry)
+        if idx is not None:
+            day_rows[idx] = entry_copy
+        else:
+            day_rows.append(entry_copy)
+        day_rows.sort(key=lambda x: int(x.get("period", 0)))
+        grid_copy[day_key] = day_rows
+    tpl_copy["grid"] = grid_copy
+    return tpl_copy
 
 
 def _editor_day_list_and_mode(db: TimetableDB, user: dict[str, Any] | None) -> tuple[list[int], str]:
@@ -80,8 +134,7 @@ def _build_day_editor_embed(
         lines.append(f"`{p_badge}` {emoji} **{disp_subj}**{zh_part}{room_badge}{teacher_part}")
 
     tip_txt = str(((user or {}).get("day_tips") or {}).get(str(day_num)) or "").strip()
-    auto_hant = build_auto_day_reminders(lessons, lang="zh-Hant")
-    is_custom_tip = bool(tip_txt and tip_txt != auto_hant)
+    is_custom_tip = bool(tip_txt and not _matches_any_auto_tip(tip_txt, lessons))
     auto_tip_txt = build_auto_day_reminders(lessons, lang=lang)
     body = "\n".join(lines) if lines else tr(
         lang,
@@ -153,19 +206,19 @@ class EditLessonDetailModal(discord.ui.Modal):
         cur = next((it for it in day_list if int(it.get("period", -1)) == self.period_num), {})
 
         self.subject_input = discord.ui.TextInput(
-            default=str(cur.get("subject") or ""),
+            default=str(cur.get("subject") or "")[:32],
             placeholder=tr(lang, "例如：CHEM、ENG 或 中文（留空＝刪除此節）", "e.g. CHEM, ENG, or MATH (leave blank to delete)"),
             required=False,
             max_length=32,
         )
         self.teacher_input = discord.ui.TextInput(
-            default=str(cur.get("teacher") or ""),
+            default=str(cur.get("teacher") or "")[:24],
             placeholder=tr(lang, "例如：T05（選填，留空則不顯示老師）", "e.g. T05 (optional)"),
             required=False,
             max_length=24,
         )
         self.room_input = discord.ui.TextInput(
-            default=str(cur.get("room") or ""),
+            default=str(cur.get("room") or "")[:24],
             placeholder=tr(lang, "例如：C.LAB 或 R301（選填，留空則不顯示課室）", "e.g. C.LAB or R301 (optional)"),
             required=False,
             max_length=24,
@@ -198,7 +251,7 @@ class EditLessonDetailModal(discord.ui.Modal):
 
         day_tips = dict(user.get("day_tips") or {})
         cur_tip = str(day_tips.get(day_key) or "").strip()
-        was_auto_tip = bool(cur_tip and cur_tip == build_auto_day_reminders(old_day_list, lang="zh-Hant"))
+        was_auto_tip = _matches_any_auto_tip(cur_tip, old_day_list)
 
         subj_raw = self.subject_input.value.strip()
         if not subj_raw:
@@ -208,11 +261,14 @@ class EditLessonDetailModal(discord.ui.Modal):
                     cycle_days[day_key] = day_list
                 else:
                     cycle_days.pop(day_key, None)
+                upd_kwargs: dict[str, Any] = {"cycle_days": cycle_days}
                 if was_auto_tip:
                     day_tips.pop(day_key, None)
-                    self.db.upsert_user(self.user_id, cycle_days=cycle_days, day_tips=day_tips)
-                else:
-                    self.db.upsert_user(self.user_id, cycle_days=cycle_days)
+                    upd_kwargs["day_tips"] = day_tips
+                synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, None)
+                if synced_tpl is not None:
+                    upd_kwargs["raw_class_template"] = synced_tpl
+                self.db.upsert_user(self.user_id, **upd_kwargs)
                 msg = tr(
                     lang,
                     f"🗑️ **已刪除 `{self.slot_label} P{self.period_num}`**（設為空堂）。",
@@ -231,7 +287,7 @@ class EditLessonDetailModal(discord.ui.Modal):
             new_subj = _normalize_subject_code(subj_raw)
             new_room = self.room_input.value.strip()
             old_note = str(existing_item.get("note") or "")
-            if old_note.startswith("特例課室 ") and (
+            if (old_note.startswith("特例課室 ") or old_note.startswith("特例课室 ")) and (
                 new_subj != str(existing_item.get("subject") or "")
                 or new_room != str(existing_item.get("room") or "")
             ):
@@ -250,11 +306,14 @@ class EditLessonDetailModal(discord.ui.Modal):
                 day_list.append(new_entry)
             day_list.sort(key=lambda x: int(x["period"]))
             cycle_days[day_key] = day_list
+            upd_kwargs = {"cycle_days": cycle_days}
             if was_auto_tip:
                 day_tips.pop(day_key, None)
-                self.db.upsert_user(self.user_id, cycle_days=cycle_days, day_tips=day_tips)
-            else:
-                self.db.upsert_user(self.user_id, cycle_days=cycle_days)
+                upd_kwargs["day_tips"] = day_tips
+            synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, new_entry)
+            if synced_tpl is not None:
+                upd_kwargs["raw_class_template"] = synced_tpl
+            self.db.upsert_user(self.user_id, **upd_kwargs)
             detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
             if lang == "en":
                 detail_s = f" ({' · '.join(detail_parts)})" if detail_parts else ""
@@ -267,7 +326,8 @@ class EditLessonDetailModal(discord.ui.Modal):
             )
 
         embed, _, _ = _build_day_editor_embed(self.db, self.user_id, self.day_num)
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=msg,
             embed=embed,
             view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=self.day_num),
@@ -323,7 +383,7 @@ class AddLessonModal(discord.ui.Modal):
             max_length=24,
         )
         self.room_input = discord.ui.TextInput(
-            default=str((user or {}).get("homeroom") or ""),
+            default=str((user or {}).get("homeroom") or "")[:24],
             placeholder=tr(lang, "例如：C.LAB 或班房（選填）", "e.g. C.LAB or Homeroom (optional)"),
             required=False,
             max_length=24,
@@ -365,7 +425,7 @@ class AddLessonModal(discord.ui.Modal):
         day_list = [dict(it) for it in old_day_list]
         day_tips = dict(user.get("day_tips") or {})
         cur_tip = str(day_tips.get(day_key) or "").strip()
-        was_auto_tip = bool(cur_tip and cur_tip == build_auto_day_reminders(old_day_list, lang="zh-Hant"))
+        was_auto_tip = _matches_any_auto_tip(cur_tip, old_day_list)
         existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == p_num), None)
         bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
         time_str = str(bell_reg.get(str(p_num)) or "")
@@ -383,11 +443,14 @@ class AddLessonModal(discord.ui.Modal):
             day_list.append(new_entry)
         day_list.sort(key=lambda x: int(x["period"]))
         cycle_days[day_key] = day_list
+        upd_kwargs: dict[str, Any] = {"cycle_days": cycle_days}
         if was_auto_tip:
             day_tips.pop(day_key, None)
-            self.db.upsert_user(self.user_id, cycle_days=cycle_days, day_tips=day_tips)
-        else:
-            self.db.upsert_user(self.user_id, cycle_days=cycle_days)
+            upd_kwargs["day_tips"] = day_tips
+        synced_tpl = _sync_raw_template_lesson(user, day_key, p_num, new_entry)
+        if synced_tpl is not None:
+            upd_kwargs["raw_class_template"] = synced_tpl
+        self.db.upsert_user(self.user_id, **upd_kwargs)
 
         detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
         if lang == "en":
@@ -395,7 +458,8 @@ class AddLessonModal(discord.ui.Modal):
         else:
             detail_s = f"（{' · '.join(detail_parts)}）" if detail_parts else ""
         embed, _, _ = _build_day_editor_embed(self.db, self.user_id, self.day_num)
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=tr(
                 lang,
                 f"✅ **已新增 `{self.slot_label} P{p_num}`**：**{subj}**{detail_s}",
@@ -436,7 +500,7 @@ class EditDayTipModal(discord.ui.Modal):
 
         cur_tip = str(((user or {}).get("day_tips") or {}).get(str(self.day_num)) or "")
         day_lessons = list(((user or {}).get("cycle_days") or {}).get(str(self.day_num)) or [])
-        if cur_tip and cur_tip.strip() == build_auto_day_reminders(day_lessons, lang="zh-Hant"):
+        if cur_tip and _matches_any_auto_tip(cur_tip, day_lessons):
             cur_tip = ""
         self.tip_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
@@ -559,8 +623,15 @@ class CustomBellModal(discord.ui.Modal):
         from ui_setup import SetupDashboardView
 
         lang = _user_lang(self.db, self.user_id)
+        user = self.db.get_user(self.user_id)
+        if user is None:
+            await interaction.response.send_message(
+                tr(lang, "請先匯入課表後再設定鐘點哦！", "Please import your timetable before editing bell times!"),
+                ephemeral=True,
+            )
+            return
         try:
-            reg_map = parse_bell_periods_text(self.regular_input.value)
+            reg_map = parse_bell_periods_text(self.regular_input.value, lang=lang)
             if not reg_map:
                 raise ValueError(
                     tr(
@@ -569,7 +640,7 @@ class CustomBellModal(discord.ui.Modal):
                         "Please enter at least one regular period time (e.g. `08:30-09:15`).",
                     )
                 )
-            cmp_map = parse_bell_periods_text(self.compressed_input.value)
+            cmp_map = parse_bell_periods_text(self.compressed_input.value, lang=lang)
         except ValueError as err:
             await interaction.response.send_message(
                 tr(lang, f"⚠️ 時間格式有誤：{err}", f"⚠️ Invalid time format: {err}"),
@@ -578,8 +649,7 @@ class CustomBellModal(discord.ui.Modal):
             return
 
         bell = build_bell_schedule_from_periods(reg_map, cmp_map or None)
-        user = self.db.get_user(self.user_id)
-        raw_tpl = dict((user or {}).get("raw_class_template") or {})
+        raw_tpl = dict(user.get("raw_class_template") or {})
         if raw_tpl:
             raw_tpl["bell_schedule"] = bell
             raw_tpl["bell_from_source"] = True
@@ -602,7 +672,8 @@ class CustomBellModal(discord.ui.Modal):
             cmp_span = ""
 
         embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=tr(
                 lang,
                 f"⏱️ **已更新貴校鐘點時間表！**（共 `{len(sorted_reg)}` 節 · 常規 `{reg_span}`{cmp_span}）",

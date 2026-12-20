@@ -13,8 +13,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=botuser:botuser . .
 
-RUN mkdir -p /app/data && chown -R botuser:botuser /app/data
+RUN mkdir -p /app/data && chown -R botuser:botuser /app/data && chmod 700 /app/data
 
 USER botuser
+
+STOPSIGNAL SIGTERM
 
 CMD ["python", "bot.py"]

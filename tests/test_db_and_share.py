@@ -191,6 +191,78 @@ class TestDBAndShare(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_wave7_wave8_db_and_scanner_regressions(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from unittest.mock import patch
+        import scan_hk_schools
+
+        # In-memory DB does not create a literal ':memory:' file on disk
+        mem_db = TimetableDB(":memory:")
+        try:
+            self.assertFalse(Path(":memory:").exists())
+            mem_db.upsert_school(
+                school_key="like-test-pct",
+                name="100% Example_School",
+                short_name="EX",
+                calendar_mode="offline",
+                calendar_page_url="https://example.edu.hk/cal",
+                offline_config={"directory_source": "web_calendar"},
+            )
+            mem_db.upsert_school(
+                school_key="like-test-other",
+                name="1000 ExampleXSchool",
+                short_name="EX2",
+                calendar_mode="offline",
+                calendar_page_url="https://example.edu.hk/cal",
+                offline_config={"directory_source": "web_calendar"},
+            )
+            hits = mem_db.search_directory_schools("100% Example_School")
+            self.assertEqual([h["school_key"] for h in hits], ["like-test-pct"])
+
+            # upsert_user preserves existing school_key when given nonexistent non-empty key; "" unbinds
+            mem_db.upsert_user("u_keep", school_key="like-test-pct", class_name="4A")
+            mem_db.upsert_user("u_keep", school_key="nonexistent-key")
+            self.assertEqual(mem_db.get_user("u_keep")["school_key"], "like-test-pct")
+            mem_db.upsert_user("u_keep", school_key="")
+            self.assertIsNone(mem_db.get_user("u_keep")["school_key"])
+
+            # Midnight rollover: 23:55 push checked at 00:05 marks previous day in _push_target_date
+            mem_db.upsert_user("u_mid", school_key="like-test-pct", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+            mem_db.update_user_dm_push("u_mid", enabled=True, push_time="23:55")
+            due = mem_db.list_due_dm_push_users("2026-12-08", "00:05")
+            self.assertEqual(len(due), 1)
+            self.assertEqual(due[0]["_push_target_date"], "2026-12-07")
+        finally:
+            mem_db.close()
+
+        # CooldownManager lazy expiry cleanup
+        cd = CooldownManager()
+        self.assertEqual(cd.check_and_touch("u1", "act", 10.0), 0.0)
+        self.assertGreater(cd.check_and_touch("u1", "act", 10.0), 0.0)
+
+        # scan_hk_schools helpers
+        self.assertEqual(
+            scan_hk_schools._normalize_edb_url("http://www.example.edu.hk:80/cal/"),
+            ("https://www.example.edu.hk/cal/", "example.edu.hk", "/cal"),
+        )
+        shared_hol = "https://calendar.google.com/calendar/ical/en.hong_kong%23holiday%40group.v.calendar.google.com/public/basic.ics"
+        k1, _ = scan_hk_schools._resolve_directory_school_key(
+            self.db,
+            {"url": "https://a.edu.hk", "name_en": "Alpha School", "host": "a.edu.hk"},
+            {"school_key": "shared-hol", "events_ics_url": shared_hol},
+        )
+        k2, _ = scan_hk_schools._resolve_directory_school_key(
+            self.db,
+            {"url": "https://b.edu.hk", "name_en": "Beta School", "host": "b.edu.hk"},
+            {"school_key": "shared-hol", "events_ics_url": shared_hol},
+        )
+        self.assertNotEqual(k1, k2)
+        with patch.dict("os.environ", {"OPT_OUT_HOSTS": "optout.edu.hk, blocked.edu.hk"}):
+            hosts = scan_hk_schools.load_opt_out_hosts()
+            self.assertIn("optout.edu.hk", hosts)
+            self.assertIn("blocked.edu.hk", hosts)
+
 
 if __name__ == "__main__":
     unittest.main()

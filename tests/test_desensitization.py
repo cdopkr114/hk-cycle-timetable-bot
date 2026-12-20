@@ -21,11 +21,11 @@ LOCAL_PATH_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Hardcoded Windows C:\\Users\\<user> path", re.compile(r"C:\\Users\\[a-zA-Z0-9._-]+\\")),
 ]
 
-FORBIDDEN_TRACKED_FILENAMES = {".env", "config.json", ".calendar_cache.json"}
-FORBIDDEN_TRACKED_SUFFIXES = {".db", ".db-shm", ".db-wal", ".sqlite3", ".pdf", ".log"}
+FORBIDDEN_TRACKED_FILENAMES = {".env", "config.json", ".calendar_cache.json", "opt_out_hosts.json", ".safe_push.py"}
+FORBIDDEN_TRACKED_SUFFIXES = {".db", ".db-shm", ".db-wal", ".tmp", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".pdf", ".log"}
 
 SKIP_DIRS = {".git", ".venv", "__pycache__", "data"}
-TEXT_SUFFIXES = {".py", ".md", ".json", ".txt", ".sh", ".example", ".yml", ".yaml", ".toml", ""}
+TEXT_SUFFIXES = {".py", ".md", ".json", ".txt", ".sh", ".example", ".yml", ".yaml", ".toml", ".service", ".timer", ""}
 
 
 class TestRepositorySecurityHygiene(unittest.TestCase):

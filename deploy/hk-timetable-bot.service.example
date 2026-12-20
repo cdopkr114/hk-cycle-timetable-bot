@@ -6,9 +6,14 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/path/to/hk-cycle-timetable-bot
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/path/to/hk-cycle-timetable-bot/.venv/bin/python /path/to/hk-cycle-timetable-bot/bot.py
 Restart=on-failure
 RestartSec=10
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
 StandardOutput=append:/path/to/hk-cycle-timetable-bot/bot.log
 StandardError=append:/path/to/hk-cycle-timetable-bot/bot.log
 

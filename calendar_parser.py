@@ -8,6 +8,7 @@ holidays, exams, and compressed timetable dates).
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import urllib.parse
@@ -36,9 +37,13 @@ def _parse_cycle_day_value(raw: Any) -> int | None:
     s = str(raw).strip()
     if not s:
         return None
-    m_num = re.fullmatch(r"(?:cycle\s*\d*\s*[-:/]?\s*)?(?:day\s*|d\s*)?(\d{1,2})", s, re.I)
+    m_num = re.fullmatch(
+        r"(?:(?:cycle\s*\d*\s*[-:/]?\s*)?(?:day|d)\s*(\d{1,2})|cycle\s*\d+\s*[-:/]\s*(\d{1,2})|(\d{1,2}))",
+        s,
+        re.I,
+    )
     if m_num:
-        return int(m_num.group(1))
+        return int(next(g for g in m_num.groups() if g is not None))
     m_rom = re.fullmatch(r"(?:(?:c(?:ycle)?\s*)?\d{1,2}\s*[-/]\s*|(?:cycle\s*day\s*|day\s*))(viii|vii|vi|iv|ix|iii|ii|i|v|x)", s, re.I)
     if m_rom:
         return ROMAN_DAY_MAP.get(m_rom.group(1).upper())
@@ -59,6 +64,7 @@ WEEKDAY_TOKEN_MAP: dict[str, int] = {
     "周一": 0,
     "星期一": 0,
     "禮拜一": 0,
+    "礼拜一": 0,
     "一": 0,
     "tue": 1,
     "tues": 1,
@@ -67,6 +73,7 @@ WEEKDAY_TOKEN_MAP: dict[str, int] = {
     "周二": 1,
     "星期二": 1,
     "禮拜二": 1,
+    "礼拜二": 1,
     "二": 1,
     "wed": 2,
     "wednesday": 2,
@@ -74,6 +81,7 @@ WEEKDAY_TOKEN_MAP: dict[str, int] = {
     "周三": 2,
     "星期三": 2,
     "禮拜三": 2,
+    "礼拜三": 2,
     "三": 2,
     "thu": 3,
     "thur": 3,
@@ -83,6 +91,7 @@ WEEKDAY_TOKEN_MAP: dict[str, int] = {
     "周四": 3,
     "星期四": 3,
     "禮拜四": 3,
+    "礼拜四": 3,
     "四": 3,
     "fri": 4,
     "friday": 4,
@@ -90,6 +99,7 @@ WEEKDAY_TOKEN_MAP: dict[str, int] = {
     "周五": 4,
     "星期五": 4,
     "禮拜五": 4,
+    "礼拜五": 4,
     "五": 4,
     "sat": 5,
     "saturday": 5,
@@ -97,14 +107,20 @@ WEEKDAY_TOKEN_MAP: dict[str, int] = {
     "周六": 5,
     "星期六": 5,
     "禮拜六": 5,
+    "礼拜六": 5,
     "六": 5,
     "sun": 6,
     "sunday": 6,
     "週日": 6,
     "周日": 6,
+    "週天": 6,
+    "周天": 6,
     "星期日": 6,
     "星期天": 6,
     "禮拜日": 6,
+    "礼拜日": 6,
+    "禮拜天": 6,
+    "礼拜天": 6,
     "日": 6,
     "天": 6,
 }
@@ -156,24 +172,66 @@ def parse_weekday_token(raw: str) -> int | None:
     cleaned = re.sub(r"[\s.,()（）]+", "", (raw or "").strip().lower())
     if not cleaned:
         return None
-    if cleaned in WEEKDAY_TOKEN_MAP:
-        return WEEKDAY_TOKEN_MAP[cleaned]
-    if len(cleaned) >= 3 and cleaned[:3] in WEEKDAY_TOKEN_MAP:
-        return WEEKDAY_TOKEN_MAP[cleaned[:3]]
-    return None
+    return WEEKDAY_TOKEN_MAP.get(cleaned)
 
 
 def _normalize_academic_year(raw: str) -> str:
     s = (raw or "").strip()
     if not s:
         return infer_academic_year()
-    m_long = re.fullmatch(r"(\d{4})\s*[-/]\s*(\d{4})", s)
+    m_long = re.fullmatch(r"(\d{4})\s*[-–—/／]\s*(\d{4})", s)
     if m_long:
-        return f"{m_long.group(1)}-{m_long.group(2)[-2:]}"
-    m_short = re.fullmatch(r"(\d{4})\s*[-/]\s*(\d{2})", s)
+        y1, y2 = int(m_long.group(1)), int(m_long.group(2))
+        if y2 != y1 + 1:
+            raise ValueError(f"`academic_year` 必須為連續學年：{s!r}（應為如 `2026-27`）")
+        return f"{y1}-{y2 % 100:02d}"
+    m_short = re.fullmatch(r"(\d{4})\s*[-–—/／]\s*(\d{2})", s)
     if m_short:
-        return f"{m_short.group(1)}-{m_short.group(2)}"
+        y1, y2_s = int(m_short.group(1)), int(m_short.group(2))
+        if y2_s != (y1 + 1) % 100:
+            raise ValueError(f"`academic_year` 必須為連續學年：{s!r}（應為如 `2026-27`）")
+        return f"{y1}-{y2_s:02d}"
     raise ValueError(f"`academic_year` 格式無效：{s!r}（應為如 `2026-27`）")
+
+
+def _parse_bool_flag(raw: Any, default: bool = True) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    tok = str(raw).strip().lower()
+    if tok in ("false", "0", "no", "n", "off", "否"):
+        return False
+    if tok in ("true", "1", "yes", "y", "on", "是"):
+        return True
+    return default
+
+
+def _sanitize_cal_source_url(raw_candidate: Any) -> str:
+    s = str(raw_candidate or "").strip()[:300]
+    if not s or any(ch.isspace() or ch in "()[]" for ch in s):
+        return ""
+    if "://" not in s and re.match(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/.*)?$", s):
+        s = "https://" + s
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
+        return ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".localhost")):
+        return ""
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if not ip_obj.is_global:
+            return ""
+    except ValueError:
+        if "." not in host:
+            return ""
+    return s
 
 
 def _parse_range_list(
@@ -187,6 +245,8 @@ def _parse_range_list(
         return []
     if not isinstance(raw_items, list):
         raise ValueError(f"`{section_name}` 欄位必須為陣列 `[...]`。")
+    if len(raw_items) > 200:
+        raise ValueError(f"`{section_name}` 項目數超過 200 筆上限，請確認內容。")
 
     out: list[dict[str, str]] = []
     for idx, entry in enumerate(raw_items):
@@ -204,12 +264,13 @@ def _parse_range_list(
             raise ValueError(f"`{section_name}[{idx}]` 的結束日期 `{end_d}` 早於開始日期 `{start_d}`。")
         if (end_d - start_d).days > 120:
             raise ValueError(f"`{section_name}[{idx}]` 區間超過 120 天上限（請檢查日期是否寫錯）。")
-        label = str(entry.get("label") or entry.get("summary") or default_label).strip()[:120]
+        label = (str(entry.get("label") or "").strip() or str(entry.get("summary") or "").strip() or default_label)[:120]
         out.append({"start": start_d.isoformat(), "end": end_d.isoformat(), "label": label})
 
-        if entry.get("weekday"):
+        wd_str = str(entry.get("weekday") or "").strip()
+        if wd_str:
             weekday_claims.append(
-                (start_d, str(entry["weekday"]), f"{section_name}[{idx}] ({start_d.isoformat()})")
+                (start_d, wd_str, f"{section_name}[{idx}] ({start_d.isoformat()})")
             )
     return out
 
@@ -240,7 +301,8 @@ def validate_calendar_json_with_weekday_crosscheck(
     if not isinstance(data, dict):
         return {"ok": False, "error": "校曆 JSON 最外層必須是物件 `{...}`。", "mismatches": [], "warnings": []}
 
-    school_name = str(data.get("school_name") or "").strip()
+    raw_school_name = data.get("school_name")
+    school_name = raw_school_name.strip() if isinstance(raw_school_name, str) else ""
     if not school_name or len(school_name) > 80:
         has_timetable_cycle_days = isinstance(data.get("cycle_days"), dict) and any(
             isinstance(v, list) for v in data["cycle_days"].values()
@@ -282,10 +344,16 @@ def validate_calendar_json_with_weekday_crosscheck(
     elif raw_mode == "weekly":
         cycle_len = 5
     else:
-        try:
-            cycle_len = int(data.get("cycle_length") or 6)
-        except (TypeError, ValueError):
+        raw_cl = data.get("cycle_length")
+        if raw_cl is None or (isinstance(raw_cl, str) and not raw_cl.strip()):
+            cycle_len = 6
+        elif isinstance(raw_cl, bool) or isinstance(raw_cl, float):
             return {"ok": False, "error": "`cycle_length` 必須為 2 到 14 的整數。", "mismatches": [], "warnings": []}
+        else:
+            try:
+                cycle_len = int(raw_cl)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "`cycle_length` 必須為 2 到 14 的整數。", "mismatches": [], "warnings": []}
         if not (2 <= cycle_len <= 14):
             return {"ok": False, "error": "`cycle_length` 超出合理範圍（需介於 2 到 14）。", "mismatches": [], "warnings": []}
 
@@ -324,6 +392,8 @@ def validate_calendar_json_with_weekday_crosscheck(
     if raw_cycle_days is not None:
         if not isinstance(raw_cycle_days, dict):
             return {"ok": False, "error": "`cycle_days` 必須是日期對應物件 `{...}`。", "mismatches": [], "warnings": []}
+        if len(raw_cycle_days) > 450:
+            return {"ok": False, "error": "`cycle_days` 條目超過 450 天上限，請確認內容。", "mismatches": [], "warnings": []}
         max_slot = 5 if raw_mode == "weekly" else (10 if raw_mode == "odd_even" else 14)
         for raw_d, val in raw_cycle_days.items():
             try:
@@ -331,28 +401,66 @@ def validate_calendar_json_with_weekday_crosscheck(
             except ValueError as err:
                 return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
             if isinstance(val, dict):
-                raw_day_val = val.get("day") if val.get("day") is not None else val.get("week")
-                if val.get("weekday"):
-                    weekday_claims.append((d_obj, str(val["weekday"]), f"cycle_days[{d_obj.isoformat()}]"))
+                raw_day_field = val.get("day")
+                raw_day_val = (
+                    raw_day_field
+                    if (raw_day_field is not None and str(raw_day_field).strip() != "")
+                    else val.get("week")
+                )
+                wd_obj_s = str(val.get("weekday") or "").strip()
+                if wd_obj_s:
+                    weekday_claims.append((d_obj, wd_obj_s, f"cycle_days[{d_obj.isoformat()}]"))
             else:
                 raw_day_val = val
             day_num: int | None = None
-            if raw_mode == "odd_even" and isinstance(raw_day_val, str):
-                m_oe_val = re.match(
-                    r"^\s*(?:(?:week|wk|周|週)\s*([ab])|([ab])|([單单])[週周]?|([雙双])[週周]?)\b",
-                    raw_day_val,
-                    re.I,
-                )
-                if m_oe_val and d_obj.weekday() < 5:
-                    wk_tok = (m_oe_val.group(1) or m_oe_val.group(2) or m_oe_val.group(3) or m_oe_val.group(4) or "").upper()
-                    day_num = (5 if wk_tok in ("B", "雙", "双") else 0) + d_obj.weekday() + 1
-            if day_num is None:
+            if raw_mode == "odd_even":
+                if isinstance(raw_day_val, str):
+                    s_oe = raw_day_val.strip()
+                    m_oe_val = re.fullmatch(
+                        r"(?:(?:week|wk|周|週)\s*([ab])|([ab])|([單单])[週周]?|([雙双])[週周]?|(odd|even)(?:\s*week)?)\s*"
+                        r"(?:[-_/（(:：\s]*([1-5]|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|[週周星期禮礼]{0,2}[一二三四五])[）)]?)?",
+                        s_oe,
+                        re.I,
+                    )
+                    if m_oe_val and d_obj.weekday() < 5:
+                        wk_tok = (
+                            m_oe_val.group(1)
+                            or m_oe_val.group(2)
+                            or m_oe_val.group(3)
+                            or m_oe_val.group(4)
+                            or m_oe_val.group(5)
+                            or ""
+                        ).upper()
+                        wd_suffix = (m_oe_val.group(6) or "").strip()
+                        if wd_suffix and not wd_suffix.isdigit():
+                            weekday_claims.append((d_obj, wd_suffix, f"cycle_days[{d_obj.isoformat()}]"))
+                        elif wd_suffix.isdigit() and (int(wd_suffix) - 1) != d_obj.weekday():
+                            return {
+                                "ok": False,
+                                "error": f"`cycle_days[{d_obj.isoformat()}]` 的星期槽位 `{wd_suffix}` 與萬年曆（{WEEKDAY_ZH[d_obj.weekday()]}）不符。",
+                                "mismatches": [],
+                                "warnings": [],
+                            }
+                        day_num = (5 if wk_tok in ("B", "雙", "双", "EVEN") else 0) + d_obj.weekday() + 1
+                elif isinstance(raw_day_val, int) and not isinstance(raw_day_val, bool):
+                    day_num = raw_day_val
+                if day_num is None and isinstance(raw_day_val, str) and not re.match(r"^(?:cycle\s*day\s*|day\s*)[a-h]$", raw_day_val.strip(), re.I):
+                    day_num = _parse_cycle_day_value(raw_day_val)
+            else:
                 day_num = _parse_cycle_day_value(raw_day_val)
             if day_num is None:
                 return {"ok": False, "error": f"`cycle_days[{d_obj.isoformat()}]` 的循環日數值無效。", "mismatches": [], "warnings": []}
             if not (1 <= day_num <= max_slot):
                 return {"ok": False, "error": f"`cycle_days[{d_obj.isoformat()}]` 的值 `{day_num}` 超出範圍（1–{max_slot}）。", "mismatches": [], "warnings": []}
-            norm_cycle_days[d_obj.isoformat()] = day_num
+            iso_k = d_obj.isoformat()
+            if iso_k in norm_cycle_days and norm_cycle_days[iso_k] != day_num:
+                return {
+                    "ok": False,
+                    "error": f"`cycle_days` 內 `{iso_k}` 出現衝突的重複定義（{norm_cycle_days[iso_k]} vs {day_num}）。",
+                    "mismatches": [],
+                    "warnings": [],
+                }
+            norm_cycle_days[iso_k] = day_num
         if raw_mode not in ("odd_even", "weekly") and norm_cycle_days:
             cycle_len = max(cycle_len, max(norm_cycle_days.values()))
 
@@ -360,19 +468,27 @@ def validate_calendar_json_with_weekday_crosscheck(
     anchor_date_iso = ""
     anchor_day_int: int | None = None
     anchor_week = ""
+    if raw_mode == "cycle" and data.get("anchor_week"):
+        return {
+            "ok": False,
+            "error": "`calendar_mode` 為 `cycle` 時不應同時填寫單雙周 `anchor_week`（如為單雙周請改填 `odd_even`）。",
+            "mismatches": [],
+            "warnings": [],
+        }
     if data.get("anchor_date"):
         try:
             a_d = parse_flexible_date(str(data["anchor_date"]))
             anchor_date_iso = a_d.isoformat()
         except ValueError as err:
             return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
-        if raw_mode == "odd_even" or data.get("anchor_week"):
+        if raw_mode == "odd_even":
             try:
                 raw_wk = str(data.get("anchor_week") or "")
-                if not raw_wk and data.get("anchor_day"):
+                if not raw_wk and data.get("anchor_day") is not None:
                     parsed_ad = _parse_cycle_day_value(data["anchor_day"])
-                    if parsed_ad is not None:
-                        raw_wk = "A" if parsed_ad <= 5 else "B"
+                    if parsed_ad is None or not (1 <= parsed_ad <= 10):
+                        raise ValueError("`anchor_day` 在單雙周模式下必須介於 1 到 10。")
+                    raw_wk = "A" if parsed_ad <= 5 else "B"
                 anchor_week = normalize_week_parity(raw_wk)
             except (TypeError, ValueError) as err:
                 return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
@@ -391,6 +507,13 @@ def validate_calendar_json_with_weekday_crosscheck(
                     "mismatches": [],
                     "warnings": [],
                 }
+    elif raw_mode == "odd_even" and norm_cycle_days:
+        for iso_k in sorted(norm_cycle_days):
+            d_cand = date.fromisoformat(iso_k)
+            if d_cand.weekday() < 5:
+                anchor_date_iso = iso_k
+                anchor_week = "A" if norm_cycle_days[iso_k] <= 5 else "B"
+                break
 
     # Weekday cross-check fingerprints
     raw_checks = data.get("weekday_checks")
@@ -477,6 +600,16 @@ def validate_calendar_json_with_weekday_crosscheck(
     if holiday_overlap:
         warnings.append(f"有 {len(holiday_overlap)} 個循環日與假期重疊（例如 `{holiday_overlap[0]}`），請確認是否調課。")
 
+    m_ay = re.match(r"^(\d{4})-", academic_year)
+    if m_ay:
+        ay_start = date(int(m_ay.group(1)), 7, 1).isoformat()
+        ay_end = date(int(m_ay.group(1)) + 1, 9, 30).isoformat()
+        all_dates = list(norm_cycle_days.keys()) + ([anchor_date_iso] if anchor_date_iso else []) + [
+            r["start"] for r in (holidays + exams + compressed + special_events)
+        ]
+        if all_dates and all(d_s < ay_start or d_s > ay_end for d_s in all_dates):
+            warnings.append(f"此校曆的所有日期均落在學年 `{academic_year}`（{ay_start}～{ay_end}）以外，請確認 `academic_year` 是否正確。")
+
     if not norm_cycle_days and not anchor_date_iso and not event_ranges and raw_mode != "weekly":
         return {
             "ok": False,
@@ -498,22 +631,14 @@ def validate_calendar_json_with_weekday_crosscheck(
             "anchor_date": anchor_date_iso,
             "anchor_day": anchor_day_int,
             "anchor_week": anchor_week,
-            "use_hk_holidays": bool(data.get("use_hk_holidays", True)),
+            "use_hk_holidays": _parse_bool_flag(data.get("use_hk_holidays"), True),
             "school_weekdays": [0, 1, 2, 3, 4],
             "holidays": holidays,
             "exams": exams,
             "compressed": compressed,
         }
 
-    raw_source_url = str(data.get("source_url") or default_source_url or "").strip()[:300]
-    source_url = ""
-    if raw_source_url:
-        cand_url = raw_source_url
-        if "://" not in cand_url and re.match(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/.*)?$", cand_url):
-            cand_url = "https://" + cand_url
-        parsed_src = urllib.parse.urlsplit(cand_url)
-        if parsed_src.scheme.lower() in ("https", "http") and parsed_src.netloc and "." in (parsed_src.hostname or ""):
-            source_url = cand_url
+    source_url = _sanitize_cal_source_url(data.get("source_url")) or _sanitize_cal_source_url(default_source_url)
     draft = {
         "school_name": school_name,
         "academic_year": academic_year,

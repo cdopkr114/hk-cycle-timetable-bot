@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sys
 import time
 import traceback
@@ -42,7 +43,7 @@ from ui_setup import (
     build_share_bot_payload,
     resolve_interaction_client_id,
 )
-from ui_setup_common import handle_ui_error, resolve_locale_lang
+from ui_setup_common import handle_ui_error, is_bot_dm, resolve_locale_lang
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
     ("next_school", "下一個上課天（預設）", "🎒", "自動定位最近一個上課日（放學後自動切換下一天）"),
@@ -134,10 +135,8 @@ def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str |
         return str(interaction.user.id) == str(fallback_owner_id)
     if bool(getattr(getattr(msg, "flags", None), "ephemeral", False)):
         return True
-    if getattr(interaction, "guild", None) is None:
-        ch_type = getattr(getattr(interaction, "channel", None), "type", None)
-        if ch_type in (None, discord.ChannelType.private):
-            return True
+    if is_bot_dm(interaction):
+        return True
     return False
 
 
@@ -278,7 +277,7 @@ class PersistentTimetableSelect(discord.ui.Select):
                 active_mode=next_active,
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
-                show_publish=bool(is_ephemeral and select_interaction.guild is not None),
+                show_publish=bool(is_ephemeral and not is_bot_dm(select_interaction)),
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
                 timeout=900,
@@ -375,10 +374,10 @@ class QuickLookupModal(discord.ui.Modal):
                 db=self.db,
                 cooldowns=self.cooldowns,
                 owner_id=self.user_id,
-                active_mode=("week" if payload.get("kind") == "week" else "next_school"),
+                active_mode=("week" if payload.get("kind") == "week" else "custom"),
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
-                show_publish=bool(is_ephemeral and interaction.guild is not None),
+                show_publish=bool(is_ephemeral and not is_bot_dm(interaction)),
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
                 timeout=900,
@@ -449,7 +448,7 @@ class PersistentTimetableView(discord.ui.View):
             )
             return
         kind, cur = _extract_card_cursor(interaction.message)
-        next_active_mode = "next_school"
+        next_active_mode = "custom"
         if kind == "week" and isinstance(cur, date):
             query = f"week:{(cur + timedelta(days=7 * delta)).isoformat()}"
             next_active_mode = "week"
@@ -487,6 +486,15 @@ class PersistentTimetableView(discord.ui.View):
         is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
         cal_mode = payload.get("calendar_mode")
         user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
+        if payload.get("kind") == "unconfigured":
+            unconf_view = discord.ui.View(timeout=60)
+            await _edit_or_followup_timetable(
+                interaction,
+                embed=embed,
+                view=unconf_view,
+                ephemeral=is_ephemeral,
+            )
+            return
         await _edit_or_followup_timetable(
             interaction,
             embed=embed,
@@ -497,7 +505,7 @@ class PersistentTimetableView(discord.ui.View):
                 active_mode=next_active_mode,
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
-                show_publish=bool(is_ephemeral and interaction.guild is not None),
+                show_publish=bool(is_ephemeral and not is_bot_dm(interaction)),
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
                 timeout=900,
@@ -599,7 +607,7 @@ class PersistentTimetableView(discord.ui.View):
         raw_footer = str(getattr(getattr(pub_embed, "footer", None), "text", "") or "")
         if raw_footer:
             clean_footer = re.sub(
-                r"\s*·\s*(?:下方拉表可隨時切換|下方拉表可随时切换|Use menu below to switch)\s*$",
+                r"\s*·\s*(?:下方(?:拉表|下拉菜單|下拉菜单)可[隨随][時时]切[換换]|Use menu below to switch)\s*$",
                 "",
                 raw_footer,
             ).strip()
@@ -632,6 +640,7 @@ class TimetableBotClient(discord.Client):
         self._synced = False
         self._views_registered = False
         self._last_backup_ts = self.db.latest_backup_mtime()
+        self._last_maint_ts = 0.0
         self._bg_task: asyncio.Task[Any] | None = None
         self._dm_task: asyncio.Task[Any] | None = None
         self._register_commands()
@@ -700,7 +709,7 @@ class TimetableBotClient(discord.Client):
                 is_msg_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
                 embed = build_setup_dashboard_embed(user, school, lang_override=lang)
                 view = SetupDashboardView(db, self.owner_id, cooldowns, lang_override=lang)
-                if interaction.guild is not None and not is_msg_ephemeral:
+                if not is_bot_dm(interaction) and not is_msg_ephemeral:
                     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
                 else:
                     await interaction.response.edit_message(content=None, embed=embed, view=view)
@@ -714,7 +723,8 @@ class TimetableBotClient(discord.Client):
                         ephemeral=True,
                     )
                     return
-                apply_demo_profile(db, self.owner_id)
+                await interaction.response.defer()
+                await asyncio.to_thread(apply_demo_profile, db, self.owner_id)
                 payload, runtime_cfg = await asyncio.to_thread(
                     build_user_schedule_payload,
                     db,
@@ -724,25 +734,27 @@ class TimetableBotClient(discord.Client):
                 )
                 is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
                 user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
-                await interaction.response.edit_message(
-                    content=tr(
-                        user_lang,
-                        "✨ **已載入示例課表！** 隨時可敲 `/setup` 換成你自己的學校與課表。",
-                        "✨ **Loaded sample timetable!** Run `/setup` anytime to switch to your own school & timetable.",
-                    ),
-                    embed=build_timetable_embed(payload, runtime_cfg),
-                    view=PersistentTimetableView(
-                        db=db,
-                        cooldowns=cooldowns,
-                        owner_id=self.owner_id,
-                        active_mode="next_school",
-                        calendar_mode="offline",
-                        show_publish=bool(interaction.guild is not None and is_ephemeral),
-                        show_calibrate=True,
-                        lang=user_lang,
-                        timeout=900,
-                    ),
+                demo_view = PersistentTimetableView(
+                    db=db,
+                    cooldowns=cooldowns,
+                    owner_id=self.owner_id,
+                    active_mode="next_school",
+                    calendar_mode="offline",
+                    show_publish=bool(not is_bot_dm(interaction) and is_ephemeral),
+                    show_calibrate=True,
+                    lang=user_lang,
+                    timeout=900,
                 )
+                demo_content = tr(
+                    user_lang,
+                    "✨ **已載入示例課表！** 隨時可敲 `/setup` 換成你自己的學校與課表。",
+                    "✨ **Loaded sample timetable!** Run `/setup` anytime to switch to your own school & timetable.",
+                )
+                demo_embed = build_timetable_embed(payload, runtime_cfg)
+                try:
+                    await interaction.edit_original_response(content=demo_content, embed=demo_embed, view=demo_view)
+                except discord.HTTPException:
+                    await interaction.followup.send(content=demo_content, embed=demo_embed, view=demo_view, ephemeral=is_ephemeral)
 
             async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
                 await handle_ui_error(db, interaction, error, source="UnconfiguredView")
@@ -767,7 +779,7 @@ class TimetableBotClient(discord.Client):
                 return
 
             # In private DMs, keep setup messages persistent so switching apps to ask AI never loses context
-            is_ephemeral = interaction.guild is not None
+            is_ephemeral = not is_bot_dm(interaction)
             user = db.get_user(uid)
             school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
             await interaction.response.send_message(
@@ -821,8 +833,9 @@ class TimetableBotClient(discord.Client):
                 return
 
             mode_val = option.value if option is not None else "next_school"
-            is_ephemeral = (interaction.guild is not None) if private is None else private
-            if not is_ephemeral and interaction.guild is not None:
+            in_non_dm = not is_bot_dm(interaction)
+            is_ephemeral = in_non_dm if private is None else private
+            if not is_ephemeral and in_non_dm:
                 user_pre = db.get_user(uid)
                 if user_pre is None or (
                     not user_pre.get("school_key")
@@ -870,7 +883,7 @@ class TimetableBotClient(discord.Client):
                     active_mode=active,
                     calendar_mode=cal_mode,
                     has_live_ics=bool(payload.get("has_live_ics")),
-                    show_publish=bool(is_ephemeral and interaction.guild is not None),
+                    show_publish=bool(is_ephemeral and not is_bot_dm(interaction)),
                     show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                     lang=user_lang,
                     timeout=900,
@@ -942,12 +955,12 @@ class TimetableBotClient(discord.Client):
                     cooldowns,
                     uid,
                     client_id=cid,
-                    in_guild=(interaction.guild is not None),
+                    in_guild=(not is_bot_dm(interaction)),
                     from_setup=False,
                     public_card=False,
                     lang_override=lang,
                 ),
-                ephemeral=(interaction.guild is not None),
+                ephemeral=(not is_bot_dm(interaction)),
             )
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
@@ -960,9 +973,10 @@ class TimetableBotClient(discord.Client):
             conn = getattr(self, "_connection", None)
             view_store = getattr(conn, "_view_store", None) if conn is not None else None
             if view_store is not None:
-                modals_map = getattr(view_store, "_modals", None)
-                if isinstance(modals_map, dict) and custom_id in modals_map:
-                    return
+                for map_name in ("_modals", "_recent_modals"):
+                    modals_map = getattr(view_store, map_name, None)
+                    if isinstance(modals_map, dict) and custom_id in modals_map:
+                        return
             lang = _resolve_interaction_lang(self.db, interaction)
             try:
                 await interaction.response.send_message(
@@ -998,10 +1012,22 @@ class TimetableBotClient(discord.Client):
             ):
                 return
             for dyn_key in getattr(view_store, "_dynamic_items", ()):
-                if isinstance(dyn_key, tuple) and len(dyn_key) == 2 and dyn_key[0] == comp_type:
+                if isinstance(dyn_key, re.Pattern):
+                    if dyn_key.fullmatch(custom_id):
+                        return
+                elif isinstance(dyn_key, tuple) and len(dyn_key) == 2 and dyn_key[0] == comp_type:
                     pat = dyn_key[1]
                     if hasattr(pat, "fullmatch") and pat.fullmatch(custom_id):
                         return
+        msg_obj = getattr(interaction, "message", None)
+        if (
+            msg_obj is not None
+            and hasattr(msg_obj, "components")
+            and isinstance(msg_obj.components, list)
+            and len(msg_obj.components) == 0
+        ):
+            # Ignore stray double-click events arriving after a view was already cleared
+            return
 
         uid = str(interaction.user.id)
         lang = _resolve_interaction_lang(self.db, interaction)
@@ -1019,7 +1045,7 @@ class TimetableBotClient(discord.Client):
             embed = build_setup_dashboard_embed(user, school, lang_override=lang)
             view = SetupDashboardView(self.db, uid, self.cooldowns, lang_override=lang)
             try:
-                if interaction.guild is None or is_msg_ephemeral:
+                if is_bot_dm(interaction) or is_msg_ephemeral:
                     await interaction.response.edit_message(content=revive_msg, embed=embed, view=view)
                 else:
                     await interaction.response.send_message(
@@ -1035,7 +1061,7 @@ class TimetableBotClient(discord.Client):
                             content=revive_msg,
                             embed=embed,
                             view=view,
-                            ephemeral=(interaction.guild is not None),
+                            ephemeral=(not is_bot_dm(interaction)),
                         )
                 except discord.HTTPException:
                     pass
@@ -1071,16 +1097,21 @@ class TimetableBotClient(discord.Client):
             except Exception as err:
                 print(f"⚠️ Background sync list warning: {type(err).__name__}: {err}", file=sys.stderr)
 
-            # Daily maintenance isolated from per-school sync so backups always run on schedule
+            # Daily maintenance isolated from per-school sync so backups & pruning run reliably
             now_ts = time.time()
-            if now_ts - self._last_backup_ts >= 24 * 3600:
+            if now_ts - self._last_maint_ts >= 24 * 3600:
                 try:
                     await asyncio.to_thread(self.db.prune_expired_share_codes)
                     await asyncio.to_thread(rotate_log_file_if_needed)
-                    await asyncio.to_thread(self.db.backup_to)
-                    self._last_backup_ts = now_ts
+                    self._last_maint_ts = now_ts
                 except Exception as maint_err:
                     print(f"⚠️ Daily maintenance warning: {type(maint_err).__name__}: {maint_err}", file=sys.stderr)
+            if now_ts - self._last_backup_ts >= 24 * 3600:
+                try:
+                    await asyncio.to_thread(self.db.backup_to)
+                    self._last_backup_ts = now_ts
+                except Exception as bk_err:
+                    print(f"⚠️ Daily backup warning: {type(bk_err).__name__}: {bk_err}", file=sys.stderr)
             await asyncio.sleep(6 * 3600)
 
     async def dispatch_due_dm_pushes(self, now_dt: datetime | None = None) -> dict[str, int]:
@@ -1094,10 +1125,15 @@ class TimetableBotClient(discord.Client):
         for u in due_users:
             if self.is_closed():
                 break
-            uid = u["discord_user_id"]
+            uid = str(u["discord_user_id"])
+            target_date = str(u.get("_push_target_date") or local_date_iso)
             try:
-                if not any((u.get("cycle_days") or {}).values()):
-                    await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
+                fresh = await asyncio.to_thread(self.db.get_user, uid)
+                if not fresh or not fresh.get("dm_push_enabled"):
+                    stats["skipped"] += 1
+                    continue
+                if not any((fresh.get("cycle_days") or {}).values()):
+                    await asyncio.to_thread(self.db.mark_dm_pushed, uid, target_date)
                     stats["skipped"] += 1
                     continue
 
@@ -1109,17 +1145,26 @@ class TimetableBotClient(discord.Client):
                     now_dt=current,
                 )
                 info = payload.get("info") or {}
-                if payload.get("kind") != "single" or payload.get("not_found") or not info.get("cycle_day"):
-                    await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
+                if (
+                    payload.get("kind") != "single"
+                    or payload.get("not_found")
+                    or not info.get("cycle_day")
+                ):
+                    await asyncio.to_thread(self.db.mark_dm_pushed, uid, target_date)
                     stats["skipped"] += 1
                     continue
 
-                uid_int = int(uid)
+                try:
+                    uid_int = int(uid)
+                except ValueError:
+                    await asyncio.to_thread(self.db.update_user_dm_push, uid, enabled=False)
+                    stats["forbidden_disabled"] += 1
+                    continue
                 discord_user = self.get_user(uid_int)
                 if discord_user is None:
                     discord_user = await self.fetch_user(uid_int)
                 embed = build_timetable_embed(payload, runtime_cfg)
-                user_lang = normalize_lang((runtime_cfg or {}).get("language") or u.get("language"))
+                user_lang = normalize_lang((runtime_cfg or {}).get("language") or fresh.get("language"))
                 await discord_user.send(
                     content=tr(
                         user_lang,
@@ -1128,9 +1173,9 @@ class TimetableBotClient(discord.Client):
                     ),
                     embed=embed,
                 )
-                await asyncio.to_thread(self.db.mark_dm_pushed, uid, local_date_iso)
+                await asyncio.to_thread(self.db.mark_dm_pushed, uid, target_date)
                 stats["sent"] += 1
-            except discord.Forbidden:
+            except (discord.Forbidden, discord.NotFound):
                 await asyncio.to_thread(self.db.update_user_dm_push, uid, enabled=False)
                 stats["forbidden_disabled"] += 1
             except Exception as err:
@@ -1167,7 +1212,7 @@ class TimetableBotClient(discord.Client):
             self._dm_task = asyncio.create_task(self.nightly_dm_push_loop())
 
     async def on_ready(self) -> None:
-        print(f"✅ HK Cycle Timetable Bot online as {self.user}")
+        print(f"✅ HK Cycle Timetable Bot online as {self.user}", flush=True)
 
     async def close(self) -> None:
         if self._bg_task is not None and not self._bg_task.done():
@@ -1199,8 +1244,33 @@ def main() -> None:
         dev_guild_id=dev_guild_id,
     )
 
+    async def _runner() -> None:
+        loop = asyncio.get_running_loop()
+        stop_tasks: list[asyncio.Task[Any]] = []
+
+        def _handle_sigterm() -> None:
+            if not client.is_closed():
+                stop_tasks.append(loop.create_task(client.close()))
+
+        try:
+            loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
+        except NotImplementedError:
+            pass
+        try:
+            async with client:
+                await client.start(token)
+        finally:
+            for t in stop_tasks:
+                if not t.done():
+                    try:
+                        await t
+                    except Exception:
+                        pass
+
     try:
-        client.run(token)
+        asyncio.run(_runner())
+    except KeyboardInterrupt:
+        pass
     finally:
         db.close()
 

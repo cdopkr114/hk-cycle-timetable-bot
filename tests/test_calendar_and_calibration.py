@@ -777,6 +777,101 @@ class TestCalendarAndCalibration(unittest.TestCase):
         info = get_day_info(cfg, "2026-12-07", cal=cal_data)
         self.assertIn("設計與科技", info["tip"])
 
+    def test_wave7_wave8_ics_i18n_calendar_and_engine_regressions(self) -> None:
+        from calendar_parser import validate_calendar_json_with_weekday_crosscheck
+        from i18n import normalize_lang, to_zh_hans
+        from ics_utils import _build_event_ranges, _extract_cycle_days_from_events, parse_ics_events
+        from schedule_engine import compact_lesson_chain, parse_flexible_date
+
+        # ICS: RRULE + EXDATE + DURATION + strong_dates priority
+        ics_txt = "\r\n".join(
+            [
+                "BEGIN:VCALENDAR",
+                "VERSION:2.0",
+                "BEGIN:VEVENT",
+                "UID:ev-rrule-1",
+                "DTSTART;VALUE=DATE:20260901",
+                "DURATION:P1D",
+                "RRULE:FREQ=DAILY;COUNT=4",
+                "EXDATE;VALUE=DATE:20260903",
+                "SUMMARY:Day 1",
+                "END:VEVENT",
+                "BEGIN:VEVENT",
+                "UID:ev-fallback",
+                "DTSTART;VALUE=DATE:20260901",
+                "DTEND;VALUE=DATE:20260902",
+                "SUMMARY:School Event",
+                "END:VEVENT",
+                "END:VCALENDAR",
+            ]
+        )
+        events = parse_ics_events(ics_txt, min_date_iso="2026-08-01")
+        cycle_map = _extract_cycle_days_from_events(events)
+        ev_ranges = _build_event_ranges(events)
+        self.assertEqual(cycle_map.get("2026-09-01"), 1)
+        self.assertEqual(cycle_map.get("2026-09-02"), 1)
+        self.assertNotIn("2026-09-03", cycle_map)
+        self.assertEqual(cycle_map.get("2026-09-04"), 1)
+        self.assertTrue(len(ev_ranges) >= 1)
+
+        # i18n protections & zh-chs normalization
+        self.assertEqual(normalize_lang("zh-chs"), "zh-Hans")
+        self.assertEqual(normalize_lang("简体中文"), "zh-Hans")
+        self.assertIn("著名", to_zh_hans("著名的作者與著作"))
+        self.assertIn("回复", to_zh_hans("回覆訊息"))
+
+        # calendar_parser strict cycle_length & odd_even Day A rejection
+        self.assertFalse(
+            validate_calendar_json_with_weekday_crosscheck(
+                '{"school_name":"EX","academic_year":"2026-27","calendar_mode":"offline","cycle_length":0}'
+            )["ok"]
+        )
+        self.assertFalse(
+            validate_calendar_json_with_weekday_crosscheck(
+                '{"school_name":"EX","academic_year":"2026-27","calendar_mode":"offline","cycle_length":false}'
+            )["ok"]
+        )
+        self.assertFalse(
+            validate_calendar_json_with_weekday_crosscheck(
+                '{"school_name":"EX","academic_year":"2026-27","calendar_mode":"odd_even","cycle_days":{"2026-09-01":"Day A"}}'
+            )["ok"]
+        )
+
+        # schedule_engine dot dates & non-consecutive compact_lesson_chain
+        self.assertEqual(parse_flexible_date("2026.9.2").isoformat(), "2026-09-02")
+        chain = compact_lesson_chain(
+            [
+                {"period": 1, "subject": "PE", "room": "GYM"},
+                {"period": 3, "subject": "PE", "room": "GYM"},
+            ],
+            {},
+        )
+        self.assertNotIn("×2", chain)
+        self.assertEqual(chain.count("PE"), 2)
+
+        # MM-DD Dec query for '07-05' maps to upcoming July 2027 (not past July 2026)
+        from schedule_engine import build_user_schedule_payload
+        from db import TimetableDB
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tdb = TimetableDB(f"{tmpdir}/test.db")
+            try:
+                tdb.upsert_school(
+                    school_key="mmdd-sch",
+                    name="MMDD School",
+                    short_name="MS",
+                    calendar_mode="weekly",
+                    cycle_length=5,
+                )
+                tdb.upsert_user("u_mmdd", school_key="mmdd-sch", class_name="P4A", cycle_days={"1": [{"period": 1, "subject": "CHIN"}]})
+                hkt = timezone(timedelta(hours=8))
+                p_dec, _ = build_user_schedule_payload(
+                    tdb, "u_mmdd", mode="next_school", custom="07-05", now_dt=datetime(2026, 12, 14, 10, 0, tzinfo=hkt)
+                )
+                self.assertEqual(p_dec["info"]["date"], "2027-07-05")
+            finally:
+                tdb.close()
+
 
 if __name__ == "__main__":
     unittest.main()

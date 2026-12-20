@@ -23,8 +23,8 @@ When you actively configure the Bot via `/setup`, `/timetable`, or `/calibrate`,
 
 ## 3. Data Retention & Instant Deletion / 資料保存與一鍵徹底刪除
 
-- You can export your personal timetable JSON at any time via `/setup` → **Share & More → Export Backup**.
-- You can permanently delete all your personal data at any time via `/setup` → **Share & More → Delete My Data** (with two-step confirmation). Deletion immediately removes your profile, calibrations, and created share codes from SQLite.
+- You can export your personal timetable JSON at any time via `/setup` → **More → Export**.
+- You can permanently delete all your personal data at any time via `/setup` → **More → Delete** (with two-step confirmation). Deletion immediately removes your profile, calibrations, and created share codes from SQLite.
 - If you created a community school calendar snapshot (`CAL-XXXXXX`) that other students actively rely on, your creator ID is immediately anonymized (`""`) while preserving the shared public calendar for those students.
 
 ## 4. Self-Hosting & Contact / 自部署說明與聯絡方式

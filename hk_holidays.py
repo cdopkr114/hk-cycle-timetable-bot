@@ -53,6 +53,12 @@ HK_PUBLIC_HOLIDAYS: list[dict[str, str]] = [
     {"start": "2028-05-02", "end": "2028-05-02", "label": "佛誕 (Birthday of the Buddha)"},
     {"start": "2028-05-29", "end": "2028-05-29", "label": "端午節翌日 (Day following Tuen Ng)"},
     {"start": "2028-07-01", "end": "2028-07-01", "label": "香港特區成立紀念日 (HKSAR Establishment Day)"},
+    # 2028-2029 School Year (Sep-Dec 2028)
+    {"start": "2028-10-02", "end": "2028-10-02", "label": "國慶日翌日 (The day following National Day)"},
+    {"start": "2028-10-04", "end": "2028-10-04", "label": "香港中秋節翌日 (The day following the Chinese Mid-Autumn Festival)"},
+    {"start": "2028-10-26", "end": "2028-10-26", "label": "重陽節 (Chung Yeung Festival)"},
+    {"start": "2028-12-25", "end": "2028-12-25", "label": "聖誕節 (Christmas Day)"},
+    {"start": "2028-12-26", "end": "2028-12-26", "label": "聖誕節後第一個周日 (The first weekday after Christmas Day)"},
 ]
 
 DEFAULT_SUBJECTS: dict[str, dict[str, str]] = {
@@ -249,7 +255,7 @@ _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
     (("常識", "常识"), "GS", "🌐"),
     (("個人、社會及人文", "個人社會及人文", "个人、社会及人文", "个人社会及人文"), "PSHE", "🌐"),
     (("綜合人文", "综合人文"), "IH", "🌐"),
-    (("小學人文", "小学人文", "人文"), "PH", "🌏"),
+    (("小學人文", "小学人文"), "PH", "🌏"),
     (("小學科學", "小学科学"), "PS", "🔬"),
     (("導修", "导修", "功課", "功课"), "HW", "✏️"),
     (("早讀", "早读"), "MR", "📚"),
@@ -264,18 +270,22 @@ _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
     (("化學", "化学"), "CHEM", "🧪"),
     (("物理",), "PHY", "⚡"),
     (("生物",), "BIO", "🧬"),
-    (("科學", "科学"), "IS", "🔬"),
     (("資訊", "资讯", "電腦", "电脑", "編程", "编程"), "ICT", "💻"),
+    (("科學", "科学"), "IS", "🔬"),
     (("中史", "中國歷史", "中国历史"), "CHIS", "📜"),
     (("歷史", "历史"), "HIST", "🏛️"),
     (("地理",), "GEOG", "🗺️"),
+    (("人文",), "PH", "🌏"),
     (("公民、經濟與社會", "公民經濟與社會", "公民、经济与社会", "公民经济与社会"), "CES", "🏛️"),
     (("生活與社會", "生活与社会"), "L&S", "🏛️"),
     (("健康管理", "社會關懷", "社会关怀"), "HMSC", "🩺"),
     (("經濟", "经济"), "ECON", "💹"),
     (("企會財", "企会财", "會計", "会计"), "BAFS", "🧾"),
+    (("德育",), "MCE", "💛"),
     (("公民教育",), "CIV", "🌏"),
     (("公社", "公民", "通識", "通识"), "CS", "🌏"),
+    (("戲劇", "戏剧"), "DRAMA", "🎭"),
+    (("圖書", "图书", "閱讀", "阅读"), "LIB", "📚"),
     (("中國文學", "中国文学"), "CHIL", "📚"),
     (("英國文學", "英国文学"), "ELIT", "🪶"),
     (("英語口語", "英语口语", "英文口語", "英文口语"), "ENGO", "🗣️"),
@@ -284,14 +294,11 @@ _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
     (("中文", "中國語文", "中国语文"), "CHIN", "📖"),
     (("英文", "英國語文", "英国语文", "英語", "英语"), "ENG", "🔤"),
     (("宗教", "聖經", "圣经", "倫理", "伦理"), "RME", "🕊️"),
-    (("德育",), "MCE", "💛"),
     (("生命教育",), "LP", "🧭"),
     (("全方位學習", "全方位学习", "其他學習經歷", "其他学习经历"), "LWL", "🌱"),
     (("班主任", "班會", "班会"), "HM", "🏫"),
     (("週會", "周会", "早會", "早会"), "ASM", "📣"),
     (("自修",), "STUDY", "🤫"),
-    (("圖書", "图书", "閱讀", "阅读"), "LIB", "📚"),
-    (("戲劇", "戏剧"), "DRAMA", "🎭"),
     (("旅遊", "旅游"), "THS", "✈️"),
 ]
 
@@ -322,6 +329,12 @@ def normalize_subject_code_base(raw_subject: str) -> str:
     base = re.sub(r"[\s(\[（\-_/].*$", "", up).strip()
     if base in DEFAULT_SUBJECTS:
         return base
+    base_no_dots = base.replace(".", "")
+    if base_no_dots in DEFAULT_SUBJECTS:
+        return base_no_dots
+    base_no_digits = re.sub(r"\d+$", "", base_no_dots)
+    if base_no_digits and base_no_digits in DEFAULT_SUBJECTS:
+        return base_no_digits
     for keywords, code, _ in _ZH_SUBJECT_FALLBACKS:
         if any(kw in raw for kw in keywords):
             return code
@@ -341,8 +354,12 @@ def lookup_subject_meta(
 
     def _localize_meta(name_val: str, emoji_val: str, code_hint: str) -> dict[str, str]:
         if norm_lang == "en":
-            en_name = SUBJECT_EN_NAMES.get(code_hint) or SUBJECT_EN_NAMES.get(base)
-            return {"name": en_name or name_val, "emoji": emoji_val}
+            default_meta = DEFAULT_SUBJECTS.get(code_hint) or DEFAULT_SUBJECTS.get(base)
+            # Only swap in built-in English name when name_val is still the unmodified default or a CJK alias
+            if default_meta is None or name_val == default_meta["name"] or re.search(r"[\u4e00-\u9fff]", name_val):
+                en_name = SUBJECT_EN_NAMES.get(code_hint) or SUBJECT_EN_NAMES.get(base)
+                return {"name": en_name or name_val, "emoji": emoji_val}
+            return {"name": name_val, "emoji": emoji_val}
         if norm_lang == "zh-Hans":
             return {"name": to_zh_hans(name_val), "emoji": emoji_val}
         return {"name": name_val, "emoji": emoji_val}
@@ -357,7 +374,7 @@ def lookup_subject_meta(
     if base in DEFAULT_SUBJECTS:
         d = DEFAULT_SUBJECTS[base]
         return _localize_meta(d["name"], d["emoji"], base)
-    return {"name": raw, "emoji": "📘"}
+    return {"name": to_zh_hans(raw) if norm_lang == "zh-Hans" else raw, "emoji": "📘"}
 
 
 def is_pe_subject(raw_subject: str) -> bool:
@@ -406,12 +423,14 @@ def build_auto_day_reminders(
     if not effective_notes:
         for it in lessons:
             note_s = str(it.get("note") or "").strip()
-            if note_s.startswith("特例課室 "):
+            matched_pref = next((pref for pref in ("特例課室 ", "特例课室 ") if note_s.startswith(pref)), "")
+            if matched_pref:
                 p = it.get("period", "")
                 subj = str(it.get("subject") or "").strip()
-                rm = str(it.get("room") or note_s.removeprefix("特例課室 ").strip()).strip()
+                rm = str(it.get("room") or note_s.removeprefix(matched_pref).strip()).strip()
                 if norm_lang == "en":
-                    effective_notes.append(f"P{p} **{subj}** is in **`{rm}`** (special room)")
+                    disp_subj = lookup_subject_meta(subj, lang="en")["name"] if re.search(r"[\u4e00-\u9fff]", subj) else subj
+                    effective_notes.append(f"P{p} **{disp_subj}** is in **`{rm}`** (special room)")
                 else:
                     effective_notes.append(f"第 {p} 節 **{subj}** 改於 **`{rm}`** 上課（非平時課室）")
 
@@ -470,7 +489,7 @@ def build_auto_day_reminders(
             )
         )
     if code_set & {"ICT", "IT", "CL", "COMP", "COM", "CODE"} and any(
-        re.search(r"(?:COMP|ICT|MMLC|IT|電腦|电脑)", str(it.get("room") or ""), re.I)
+        re.search(r"\b(?:COMP|ICT|MMLC|IT)\b|電腦|电脑", str(it.get("room") or ""), re.I)
         for it, c in zip(lessons, codes)
         if c in {"ICT", "IT", "CL", "COMP", "COM", "CODE"}
     ):
@@ -493,15 +512,18 @@ def resolve_day_tip(
 ) -> str:
     """
     Return localized day reminder tip:
-    - If *saved_tip* is empty or matches the unmodified system-generated zh-Hant auto-tip,
-      dynamically render `build_auto_day_reminders` in *lang* (zero CJK leak in English!).
+    - If *saved_tip* is empty or matches the unmodified system-generated auto-tip in any language,
+      dynamically render `build_auto_day_reminders` in *lang* (zero cross-language leak!).
     - Otherwise preserve the user's custom tip (converting Traditional->Simplified for zh-Hans).
     """
     clean_saved = str(saved_tip or "").strip()
     if not clean_saved:
         return build_auto_day_reminders(lessons, lang=lang)
-    auto_hant = build_auto_day_reminders(lessons, lang="zh-Hant")
-    if clean_saved == auto_hant:
+    auto_variants = {
+        build_auto_day_reminders(lessons, lang=cand_l)
+        for cand_l in ("zh-Hant", "zh-Hans", "en")
+    }
+    if clean_saved in auto_variants:
         return build_auto_day_reminders(lessons, lang=lang)
     return to_zh_hans(clean_saved) if normalize_lang(lang) == "zh-Hans" else clean_saved
 

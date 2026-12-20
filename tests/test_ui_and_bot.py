@@ -3153,6 +3153,134 @@ class TestUIAndBot(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave7_wave8_ui_embeds_setup_and_bot_regressions(self) -> None:
+        from ui_embeds import build_setup_dashboard_embed
+        from ui_setup_common import _sanitize_share_url, clamp_content, is_bot_dm
+
+        # 1. ui_setup_common helpers
+        self.assertTrue(is_bot_dm(types.SimpleNamespace(guild=None, channel=None)))
+        self.assertFalse(is_bot_dm(types.SimpleNamespace(guild=object(), channel=None)))
+        self.assertFalse(is_bot_dm(types.SimpleNamespace(guild=None, guild_id=123456, channel=None)))
+        self.assertFalse(is_bot_dm(types.SimpleNamespace(guild=None, context=types.SimpleNamespace(dm_channel=False))))
+        self.assertTrue(is_bot_dm(types.SimpleNamespace(guild=None, context=types.SimpleNamespace(dm_channel=True))))
+        self.assertEqual(len(clamp_content("x" * 2500)), 2000)
+        self.assertEqual(_sanitize_share_url("https://user@example.edu.hk"), "")
+        self.assertEqual(_sanitize_share_url("https://example.edu.hk/a b"), "")
+        self.assertEqual(_sanitize_share_url("https://example.edu.hk/bot"), "https://example.edu.hk/bot")
+
+        # 2. ui_embeds snapshot banner precedence, >1024-char chunking, and pending electives status
+        many_lessons = [
+            {"period": p, "time": f"{7 + (p // 2):02d}:00-{7 + (p // 2):02d}:45", "subject": "VERY_LONG_SUBJECT_CODE_" + str(p), "teacher": "TEACHER_NAME_XYZ", "room": f"SPECIAL_ROOM_{p:02d}"}
+            for p in range(1, 16)
+        ]
+        emb_snap = build_timetable_embed(
+            {
+                "kind": "single",
+                "heading_prefix": "📅 今天",
+                "relative_label": "今天",
+                "sync_banner": {"calendar_mode": "snapshot", "has_live_ics": True, "live_ok": True, "cycle_days_count": 5, "event_ranges_count": 2},
+                "info": {
+                    "date": "2026-12-07",
+                    "weekday": "週一",
+                    "cycle_day": 1,
+                    "is_compressed": False,
+                    "is_exam": False,
+                    "is_holiday": False,
+                    "is_weekend": False,
+                    "events": [],
+                    "lessons": many_lessons,
+                    "tip": "",
+                    "synced_at_local": "2026-12-07 08:00 HKT",
+                },
+            },
+            {"school": {"school_key": "snap-1", "calendar_mode": "snapshot"}, "student": {"homeroom": "R301"}, "bell_schedule": {"regular": {"afternoon_start_period": 16}}},
+        )
+        self.assertIn("校級不可變校曆快照", emb_snap.description or "")
+        self.assertGreaterEqual(len(emb_snap.fields), 2)
+        self.assertTrue(all(len(f.value) <= 1024 for f in emb_snap.fields))
+
+        dash_pend = build_setup_dashboard_embed(
+            {
+                "class_name": "4A",
+                "homeroom": "R301",
+                "cycle_days": {"1": [{"period": 1, "subject": "ENG"}]},
+                "electives_summary": "",
+                "raw_class_template": {"elective_groups": {"Elective 1": [{"subject": "CHEM"}]}},
+                "language": "en",
+            },
+            None,
+        )
+        self.assertIn("Pending selection", dash_pend.description or "")
+
+        # 3. UploadTimetablePdfModal rejects invalid extension without burning cooldown
+        async def _run() -> None:
+            class _Resp:
+                def __init__(self) -> None:
+                    self.sent: list[dict] = []
+
+                async def send_message(self, content: str = "", **kwargs) -> None:
+                    self.sent.append({"content": content, **kwargs})
+
+                def is_done(self) -> bool:
+                    return False
+
+            class _BadAtt:
+                filename = "notes.docx"
+                content_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                size = 100
+
+                async def read(self) -> bytes:
+                    return b"docx"
+
+            cd = CooldownManager()
+            self.db.upsert_user("u_up_bad", class_name="4A")
+            up_m = UploadTimetablePdfModal(self.db, cd, "u_up_bad")
+            up_m.pdf_upload._values = [_BadAtt()]
+            inter_bad = types.SimpleNamespace(user=types.SimpleNamespace(id="u_up_bad"), response=_Resp())
+            await up_m.on_submit(inter_bad)
+            self.assertEqual(len(inter_bad.response.sent), 1)
+            self.assertEqual(cd.check_and_touch("u_up_bad", "pdf_parse", 12.0), 0.0)
+
+            # 4. bot.py: publish_card_btn strips Simplified footer; dispatch_due_dm_pushes handles NotFound & _last_maint_ts separated
+            client = TimetableBotClient(db=self.db, cooldowns=cd)
+            self.assertEqual(client._last_maint_ts, 0.0)
+
+            pub_emb = discord.Embed(title="TT")
+            pub_emb.set_footer(text="📅 2026-12-07 · 🌐 ok · 下方下拉菜单可随时切换")
+            pv = PersistentTimetableView(db=self.db, cooldowns=cd, owner_id="u_up_bad", lang="zh-Hans")
+            inter_pub = types.SimpleNamespace(
+                user=types.SimpleNamespace(id="u_up_bad"),
+                message=types.SimpleNamespace(embeds=[pub_emb], flags=types.SimpleNamespace(ephemeral=True), interaction_metadata=None),
+                response=_Resp(),
+            )
+            await pv.publish_card_btn.callback(inter_pub)
+            sent_emb = inter_pub.response.sent[0]["embed"]
+            self.assertNotIn("下方下拉菜单可随时切换", sent_emb.footer.text or "")
+
+            # DM push NotFound auto-disables user instead of retrying forever
+            self.db.upsert_school(
+                school_key="nf-school",
+                name="NF Example School",
+                short_name="NFES",
+                calendar_mode="weekly",
+                cycle_length=5,
+            )
+            self.db.upsert_user("2009", school_key="nf-school", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+            self.db.update_user_dm_push("2009", enabled=True, push_time="21:00")
+
+            class _FakeMissing:
+                async def send(self, content: str = "", *, embed: discord.Embed) -> None:
+                    raise discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "Unknown User")
+
+            hkt = timezone(timedelta(hours=8))
+            with patch.object(client, "get_user", return_value=_FakeMissing()):
+                st_nf = await client.dispatch_due_dm_pushes(now_dt=datetime(2026, 12, 7, 21, 5, tzinfo=hkt))
+            self.assertEqual(st_nf["forbidden_disabled"], 1)
+            self.assertFalse(self.db.get_user("2009")["dm_push_enabled"])
+            await client.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

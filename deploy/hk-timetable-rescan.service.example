@@ -7,6 +7,11 @@ Wants=network-online.target
 Type=oneshot
 Nice=15
 WorkingDirectory=/path/to/hk-cycle-timetable-bot
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=900
 ExecStart=/path/to/hk-cycle-timetable-bot/.venv/bin/python /path/to/hk-cycle-timetable-bot/scan_hk_schools.py --workers 16
 MemoryHigh=128M
 MemoryMax=160M

@@ -113,6 +113,42 @@ class TestSSRFGuard(unittest.TestCase):
                 mock_wrap.assert_called_once_with(fake_raw_sock, server_hostname="www.example.edu.hk")
                 self.assertEqual(conn.sock, "wrapped_tls_sock")
 
+    def test_wave7_wave8_ssrf_and_decompression_guards(self) -> None:
+        import gzip
+        from ssrf_guard import FetchBlockedError, _decompress_bounded
+
+        adv_urls = [
+            "https://@example.edu.hk/cal.ics",
+            "https://example.edu.hk\\@127.0.0.1/cal.ics",
+            "https://127.1/cal.ics",
+            "https://0x7f000001/cal.ics",
+            "https://2130706433/cal.ics",
+            "https://[fec0::1]/cal.ics",
+            "https://192.88.99.1/cal.ics",
+            "https://[2001:20::1]/cal.ics",
+            "https://[3fff::1]/cal.ics",
+            "https://evil.localhost/cal.ics",
+            "https://foo.localhost.localdomain/cal.ics",
+        ]
+        for url in adv_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(SSRFBlockedError):
+                    validate_public_https_url(url, resolve_dns=False)
+
+        # Unknown Content-Encoding rejected; gzip bomb bounded by max_bytes
+        with self.assertRaises(FetchBlockedError):
+            _decompress_bounded(b"abc", "br", max_bytes=1024)
+        bomb = gzip.compress(b"A" * 5000)
+        with self.assertRaises(FetchBlockedError):
+            _decompress_bounded(bomb, "gzip", max_bytes=1024)
+        small_gz = gzip.compress(b"BEGIN:VCALENDAR")
+        self.assertEqual(_decompress_bounded(small_gz, "gzip", max_bytes=1024), b"BEGIN:VCALENDAR")
+
+        # HTTP 200 public page mentioning challenge-platform is NOT misclassified as Cloudflare
+        self.assertIsNone(
+            detect_blocked_page("<html><body><script src='challenge-platform'></script><a href='basic.ics'>cal</a></body></html>", status=200)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

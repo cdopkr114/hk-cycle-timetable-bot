@@ -27,7 +27,7 @@ Most Hong Kong secondary schools run on a **Cycle Day system** (`Day 1–6`, `Da
 ## Key Features
 
 - **Multi-Mode HK Calendar Engine**:
-  - **Live Public `.ics` Auto-Discovery**: Hardened SSRF-protected fetcher with 12-second discovery budget, supporting `Day 1–14`, Roman numerals (`I–VIII`), letter days (`A–H`), hybrid events-only `.ics`, and official web calendar links.
+  - **Live Public `.ics` Auto-Discovery**: Hardened SSRF-protected fetcher with 12-second discovery budget, supporting `Day 1–14`, Roman numerals (`I–XIV`), letter days (`A–H`), hybrid events-only `.ics`, and 300+ indexed HK schools directory.
   - **Offline Cycle / Odd-Even / Fixed Weekly**: Built-in 2025–2028 Hong Kong statutory public holidays, editable school holidays/exams/compressed days, and dedicated Primary School fixed Mon–Fri mode.
   - **Immutable School Calendar Snapshots (`CAL-XXXXXX`)**: Community-shared school calendars with weekday cross-validation against AI table hallucinations.
 - **Dual-Track Timetable Import (Zero AI Server Cost)**:

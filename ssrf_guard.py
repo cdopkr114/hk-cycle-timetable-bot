@@ -12,9 +12,11 @@ import ipaddress
 import re
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from typing import Final
 
@@ -85,13 +87,61 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     ):
         return True
 
+    if isinstance(ip_obj, ipaddress.IPv6Address) and getattr(ip_obj, "is_site_local", False):
+        return True
+
     if isinstance(ip_obj, ipaddress.IPv4Address):
         if ip_obj in ipaddress.IPv4Network("100.64.0.0/10"):
             return True
+        if ip_obj in ipaddress.IPv4Network("192.88.99.0/24"):
+            return True
         if ip_obj in ipaddress.IPv4Network("198.18.0.0/15"):
+            return True
+    else:
+        if ip_obj in ipaddress.IPv6Network("2001:20::/28"):
+            return True
+        if ip_obj in ipaddress.IPv6Network("3fff::/20"):
             return True
 
     return not ip_obj.is_global
+
+
+def _normalize_and_check_host(raw_host: str) -> str:
+    """Reject whitespace/backslashes, convert IDNA to ASCII first, then enforce hostname blocklist."""
+    candidate = (raw_host or "").strip().strip("[]")
+    if not candidate or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in candidate):
+        raise SSRFBlockedError("網址包含無效的主機名稱字元。")
+    if ":" in candidate:
+        ascii_host = candidate.lower()
+    else:
+        try:
+            ascii_host = candidate.encode("idna").decode("ascii").lower()
+        except UnicodeError as err:
+            raise SSRFBlockedError("網址網域格式無效。") from err
+    ascii_host = ascii_host.rstrip(".")
+    if not ascii_host or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in ascii_host):
+        raise SSRFBlockedError("網址包含無效的主機名稱字元。")
+    if (
+        ascii_host in {"localhost", "localhost.localdomain"}
+        or ascii_host.endswith((".localhost", ".localhost.localdomain", ".local", ".internal"))
+    ):
+        raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖本機或內網主機名稱。")
+    return ascii_host
+
+
+def _parse_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard IP literals AND non-standard IPv4 shorthands (127.1, 0x7f000001, 2130706433)."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    if ":" not in host:
+        try:
+            packed = socket.inet_aton(host)
+            return ipaddress.IPv4Address(packed)
+        except OSError:
+            pass
+    return None
 
 
 def _resolve_and_verify_public_ips(host: str, port: int = 443) -> list[tuple[int, str]]:
@@ -99,14 +149,8 @@ def _resolve_and_verify_public_ips(host: str, port: int = 443) -> list[tuple[int
     Resolve *host* and verify that every returned A/AAAA record is a global public IP.
     Returns deduplicated [(socket_family, ip_str), ...].
     """
-    clean_host = host.strip().lower().rstrip(".").strip("[]")
-    if not clean_host or clean_host in {"localhost", "localhost.localdomain"} or clean_host.endswith((".local", ".internal")):
-        raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖本機或內網主機名稱。")
-
-    try:
-        literal_ip = ipaddress.ip_address(clean_host)
-    except ValueError:
-        literal_ip = None
+    clean_host = _normalize_and_check_host(host)
+    literal_ip = _parse_literal_ip(clean_host)
 
     if literal_ip is not None:
         if _is_disallowed_ip(literal_ip):
@@ -142,10 +186,7 @@ def _normalize_request_url(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
     host_netloc = parsed.netloc
     if parsed.hostname:
-        try:
-            ascii_host = parsed.hostname.encode("idna").decode("ascii")
-        except UnicodeError:
-            ascii_host = parsed.hostname
+        ascii_host = _normalize_and_check_host(parsed.hostname)
         if ":" in ascii_host and not ascii_host.startswith("["):
             ascii_host = f"[{ascii_host}]"
         host_netloc = f"{ascii_host}:{parsed.port}" if parsed.port else ascii_host
@@ -165,11 +206,14 @@ def validate_public_https_url(url: str, *, resolve_dns: bool = True) -> str:
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise SSRFBlockedError("網址包含非法控制字元。")
 
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError as err:
+        raise SSRFBlockedError("網址格式無效。") from err
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
         raise SSRFBlockedError("基於安全原則，僅允許公開的 https:// 網址。")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         raise SSRFBlockedError("禁止在網址內嵌入帳號或密碼憑證。")
     if not parsed.hostname:
         raise SSRFBlockedError("網址缺少有效的主機名稱。")
@@ -181,17 +225,12 @@ def validate_public_https_url(url: str, *, resolve_dns: bool = True) -> str:
     if port not in ALLOWED_PORTS:
         raise SSRFBlockedError("僅允許標準 HTTPS（443）連接埠。")
 
-    host = parsed.hostname.strip().lower().rstrip(".")
-    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal")):
-        raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖本機或內網主機名稱。")
+    host = _normalize_and_check_host(parsed.hostname)
 
     if resolve_dns:
         _resolve_and_verify_public_ips(host, 443)
     else:
-        try:
-            literal_ip = ipaddress.ip_address(host)
-        except ValueError:
-            literal_ip = None
+        literal_ip = _parse_literal_ip(host)
         if literal_ip is not None and _is_disallowed_ip(literal_ip):
             raise SSRFBlockedError("基於防 SSRF 安全防護，已封鎖私有／保留 IP 位址。")
 
@@ -205,6 +244,20 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     Eliminates DNS-rebinding TOCTOU between URL validation and socket connect.
     """
 
+    def __init__(self, *args, deadline: float | None = None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+
+    def _remaining_timeout(self) -> float | None:
+        if self._deadline is None:
+            return self.timeout
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("request deadline exceeded")
+        if self.timeout is not None:
+            return min(float(self.timeout), rem)
+        return rem
+
     def connect(self) -> None:
         port = self.port or 443
         if port != 443:
@@ -214,13 +267,20 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         last_err: OSError | None = None
         raw_sock: socket.socket | None = None
         for fam, ip_str in verified_ips:
+            rem = self._remaining_timeout()
             s = socket.socket(fam, socket.SOCK_STREAM)
-            s.settimeout(self.timeout)
+            if rem is not None:
+                s.settimeout(rem)
             try:
                 target_addr = (ip_str, port, 0, 0) if fam == socket.AF_INET6 else (ip_str, port)
                 s.connect(target_addr)
                 raw_sock = s
                 break
+            except TimeoutError as err:
+                last_err = err
+                s.close()
+                if self._deadline is not None and time.monotonic() >= self._deadline:
+                    raise
             except OSError as err:
                 last_err = err
                 s.close()
@@ -228,7 +288,10 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         if raw_sock is None:
             raise last_err or OSError(f"無法連線至 {self.host}:{port}")
 
-        sni_hostname = self.host.strip("[]")
+        sni_hostname = self.host.strip("[]").rstrip(".")
+        rem = self._remaining_timeout()
+        if rem is not None:
+            raw_sock.settimeout(rem)
         try:
             self.sock = self._context.wrap_socket(raw_sock, server_hostname=sni_hostname)
         except Exception:
@@ -237,28 +300,84 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, context: ssl.SSLContext | None = None) -> None:
+    def __init__(self, context: ssl.SSLContext | None = None, *, deadline: float | None = None) -> None:
         super().__init__(context=context or ssl.create_default_context())
+        self._deadline = deadline
 
     def https_open(self, req: urllib.request.Request):
-        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+        def _conn_factory(host: str, port: int | None = None, **kwargs):
+            return _PinnedHTTPSConnection(host, port=port, deadline=self._deadline, **kwargs)
+
+        return self.do_open(_conn_factory, req, context=self._context)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Enforce SSRF validation on every redirect hop and cap maximum hops."""
+    """Enforce SSRF validation on every redirect hop, cap hops, and avoid unbounded fp.read()."""
 
-    def __init__(self, max_redirects: int = MAX_REDIRECTS) -> None:
+    def __init__(self, max_redirects: int = MAX_REDIRECTS, *, deadline: float | None = None) -> None:
         super().__init__()
         self._max_redirects = max_redirects
+        self._deadline = deadline
         self._hops = 0
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。")
         self._hops += 1
         if self._hops > self._max_redirects:
             raise SSRFBlockedError(f"重新導向次數超過安全上限（{self._max_redirects} 次）。")
         absolute_next = urllib.parse.urljoin(req.full_url, newurl)
         safe_next = validate_public_https_url(absolute_next, resolve_dns=True)
         return super().redirect_request(req, fp, code, msg, headers, safe_next)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if "location" in headers:
+            newurl = headers["location"]
+        elif "uri" in headers:
+            newurl = headers["uri"]
+        else:
+            fp.close()
+            return None
+
+        urlparts = urllib.parse.urlsplit(newurl)
+        if urlparts.scheme.lower() not in ("http", "https", "ftp", ""):
+            fp.close()
+            raise SSRFBlockedError("重新導向使用了不支援的協定。")
+
+        try:
+            new = self.redirect_request(req, fp, code, msg, headers, newurl)
+        except Exception:
+            fp.close()
+            raise
+        if new is None:
+            fp.close()
+            return None
+
+        visited = getattr(req, "redirect_dict", {})
+        if visited.get(new.full_url, 0) >= 4:
+            fp.close()
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                self.inf_msg + msg,
+                headers,
+                fp,
+            )
+        new.redirect_dict = dict(visited)
+        new.redirect_dict[new.full_url] = new.redirect_dict.get(new.full_url, 0) + 1
+
+        # Close redirect body immediately without unbounded fp.read() to prevent OOM
+        fp.close()
+
+        next_timeout = req.timeout
+        if self._deadline is not None:
+            rem = self._deadline - time.monotonic()
+            if rem <= 0:
+                raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。")
+            next_timeout = min(float(next_timeout), rem) if next_timeout is not None else rem
+        return self.parent.open(new, timeout=next_timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | None = None) -> str | None:
@@ -273,10 +392,8 @@ def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | 
     hdrs = {k.lower(): v.lower() for k, v in (headers or {}).items()}
     has_cf_hdr = "cf-ray" in hdrs or "cloudflare" in hdrs.get("server", "")
 
-    if any(sig in low for sig in CLOUDFLARE_SIGNATURES):
-        return "cloudflare"
-    if status in (403, 503) and has_cf_hdr:
-        return "cloudflare"
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    title_low = title_m.group(1).lower() if title_m else ""
 
     # Never flag a page that already exposes public calendar / iCal markers
     if (
@@ -287,22 +404,31 @@ def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | 
     ):
         return None
 
+    hard_cf_sigs = tuple(sig for sig in CLOUDFLARE_SIGNATURES if sig != "challenge-platform")
+    if any(sig in low for sig in hard_cf_sigs):
+        return "cloudflare"
+    if status in (403, 503) and (has_cf_hdr or "challenge-platform" in low):
+        return "cloudflare"
+    if "challenge-platform" in low and any(
+        kw in title_low for kw in ("just a moment", "attention required", "cloudflare")
+    ):
+        return "cloudflare"
+
     has_login_sig = any(sig in low for sig in LOGIN_WALL_SIGNATURES)
     if not has_login_sig:
         return None
 
-    title_m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
-    title_low = title_m.group(1).lower() if title_m else ""
     title_is_login = any(
         kw in title_low for kw in ("login", "sign in", "eclass", "intranet", "登入", "內聯網")
     )
     has_pw_input = bool(re.search(r"<input[^>]+type\s*=\s*['\"]?password", text, re.I))
+    has_cal_link = any(kw in low for kw in ("calendar", "校曆", "校历", "行事曆", "行事历"))
 
     if title_is_login:
         return "login_wall"
     if has_pw_input and len(text) < 30000:
         return "login_wall"
-    if len(text) < 4000:
+    if len(text) < 4000 and not has_cal_link:
         return "login_wall"
     return None
 
@@ -333,7 +459,7 @@ def _decode_response_bytes(raw_bytes: bytes, content_type: str = "") -> str:
     if norm_cs and norm_cs != "utf-8":
         try:
             return raw_bytes.decode(norm_cs, errors="replace")
-        except LookupError:
+        except (LookupError, UnicodeError):
             pass
 
     try:
@@ -347,6 +473,42 @@ def _decode_response_bytes(raw_bytes: bytes, content_type: str = "") -> str:
         return raw_bytes.decode("utf-8", errors="replace")
 
 
+def _decompress_bounded(raw_bytes: bytes, content_encoding: str, max_bytes: int) -> bytes:
+    """Safely stream-decompress gzip/deflate responses while enforcing max_bytes to prevent zip bombs."""
+    enc = (content_encoding or "").strip().lower()
+    if not enc or enc == "identity":
+        return raw_bytes
+    if enc in ("gzip", "x-gzip"):
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif enc == "deflate":
+        decomp = zlib.decompressobj(zlib.MAX_WBITS)
+    else:
+        raise FetchBlockedError("network_error", f"不支援的回應壓縮格式：{enc[:24]}")
+
+    try:
+        out = decomp.decompress(raw_bytes, max_length=max_bytes + 1)
+        if len(out) <= max_bytes:
+            tail = decomp.flush()
+            out += tail
+    except zlib.error:
+        if enc == "deflate":
+            try:
+                raw_decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                out = raw_decomp.decompress(raw_bytes, max_length=max_bytes + 1)
+                if len(out) <= max_bytes:
+                    out += raw_decomp.flush()
+            except zlib.error as err2:
+                raise FetchBlockedError("network_error", f"回應解壓失敗：{err2}") from err2
+        else:
+            raise FetchBlockedError("network_error", "回應 gzip 解壓失敗。")
+    if len(out) > max_bytes:
+        raise FetchBlockedError(
+            "too_large",
+            f"目標檔案解壓後大小超過安全上限（{max_bytes // (1024 * 1024)} MB）。",
+        )
+    return out
+
+
 def safe_fetch_text(
     url: str,
     *,
@@ -355,13 +517,14 @@ def safe_fetch_text(
 ) -> SafeFetchResult:
     """
     Fetch a public HTTPS resource with zero-TOCTOU DNS-pinned SSRF protection,
-    bounded streaming read, and friendly Cloudflare/intranet diagnostics.
+    bounded streaming read, global deadline, and friendly Cloudflare/intranet diagnostics.
     """
+    deadline = time.monotonic() + max(0.5, float(timeout))
     validated_url = validate_public_https_url(url, resolve_dns=True)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
-        _PinnedHTTPSHandler(),
-        _SafeRedirectHandler(max_redirects=MAX_REDIRECTS),
+        _PinnedHTTPSHandler(deadline=deadline),
+        _SafeRedirectHandler(max_redirects=MAX_REDIRECTS, deadline=deadline),
     )
     req = urllib.request.Request(
         validated_url,
@@ -373,12 +536,26 @@ def safe_fetch_text(
     )
 
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        rem_open = deadline - time.monotonic()
+        if rem_open <= 0:
+            raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。")
+        with opener.open(req, timeout=min(float(timeout), rem_open)) as resp:
             final_url = resp.geturl()
             validate_public_https_url(final_url, resolve_dns=False)
             chunks: list[bytes] = []
             total = 0
             while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。")
+                raw_fp = getattr(resp, "fp", None)
+                raw_obj = getattr(raw_fp, "raw", None)
+                sock = getattr(raw_obj, "_sock", None)
+                if sock is not None and hasattr(sock, "settimeout"):
+                    try:
+                        sock.settimeout(rem)
+                    except OSError:
+                        pass
                 chunk = resp.read(65536)
                 if not chunk:
                     break
@@ -391,6 +568,8 @@ def safe_fetch_text(
                 chunks.append(chunk)
 
             raw_bytes = b"".join(chunks)
+            content_encoding = str(resp.headers.get("Content-Encoding", ""))
+            raw_bytes = _decompress_bounded(raw_bytes, content_encoding, max_bytes)
             content_type = str(resp.headers.get("Content-Type", ""))
             body = _decode_response_bytes(raw_bytes, content_type)
             hdr_dict = dict(resp.headers.items())
@@ -420,6 +599,11 @@ def safe_fetch_text(
             err_body = err.read(32768).decode("utf-8", errors="replace")
         except Exception:
             pass
+        finally:
+            try:
+                err.close()
+            except Exception:
+                pass
         err_hdrs = dict(err.headers.items()) if err.headers else {}
         if detect_blocked_page(err_body, status=err.code, headers=err_hdrs) == "cloudflare":
             raise FetchBlockedError(
@@ -435,10 +619,12 @@ def safe_fetch_text(
     except urllib.error.URLError as err:
         if isinstance(err.reason, SSRFBlockedError):
             raise err.reason from err
+        if isinstance(err.reason, FetchBlockedError):
+            raise err.reason from err
         if isinstance(err.reason, TimeoutError):
             raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。") from err
         raise FetchBlockedError("network_error", f"無法連線至目標網站：{err.reason}") from err
     except TimeoutError as err:
         raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。") from err
-    except (http.client.HTTPException, UnicodeEncodeError, OSError) as err:
+    except (http.client.HTTPException, UnicodeError, OSError) as err:
         raise FetchBlockedError("network_error", f"目標網站連線中斷或回應異常：{err}") from err

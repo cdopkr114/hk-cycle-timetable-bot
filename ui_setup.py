@@ -74,7 +74,9 @@ from ui_setup_common import (
     _user_lang,
     build_bot_share_links,
     build_share_bot_payload,
+    clamp_content,
     handle_ui_error,
+    is_bot_dm,
     resolve_interaction_client_id,
 )
 from ui_setup_editors import (
@@ -120,28 +122,39 @@ def load_example_template() -> dict[str, Any]:
     }
 
 
+def _user_has_timetable(user: dict[str, Any] | None) -> bool:
+    return bool(
+        user
+        and (
+            any((user.get("cycle_days") or {}).values())
+            or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
+        )
+    )
+
+
 def apply_demo_profile(db: TimetableDB, user_id: str) -> dict[str, Any]:
     """Load fictional example school + timetable into SQLite for instant 1-click trial."""
     demo = load_example_template()
-    today = get_local_now().date()
     school_key = "demo-example-school"
-    db.upsert_school(
-        school_key=school_key,
-        name=demo["school"].get("name", "Example Secondary School"),
-        short_name=demo["school"].get("short_name", "ESS"),
-        calendar_mode="offline",
-        cycle_length=demo["cycle_length"],
-        offline_config={
-            "cycle_length": demo["cycle_length"],
-            "anchor_date": today.isoformat(),
-            "anchor_day": 1,
-            "use_hk_holidays": True,
-            "school_weekdays": [0, 1, 2, 3, 4],
-            "holidays": [],
-            "exams": [],
-            "compressed": [],
-        },
-    )
+    # Keep the shared demo school anchored stably instead of shifting it on every trial click
+    if db.get_school(school_key) is None:
+        db.upsert_school(
+            school_key=school_key,
+            name=demo["school"].get("name", "Example Secondary School"),
+            short_name=demo["school"].get("short_name", "ESS"),
+            calendar_mode="offline",
+            cycle_length=demo["cycle_length"],
+            offline_config={
+                "cycle_length": demo["cycle_length"],
+                "anchor_date": "2026-09-01",
+                "anchor_day": 1,
+                "use_hk_holidays": True,
+                "school_weekdays": [0, 1, 2, 3, 4],
+                "holidays": [],
+                "exams": [],
+                "compressed": [],
+            },
+        )
     resolved = resolve_template_with_electives(
         demo,
         (
@@ -290,12 +303,17 @@ class _ElectiveGroupSelect(discord.ui.Select):
         valid_ids = {e["option_id"] for e in entries}
         chosen_default = default_option_id if (default_option_id in valid_ids) else (entries[0]["option_id"] if entries else "")
         select_options: list[discord.SelectOption] = []
+        seen_vals: set[str] = set()
         for entry in entries:
+            val_id = str(entry["option_id"])[:100]
+            if not val_id or val_id in seen_vals:
+                continue
+            seen_vals.add(val_id)
             desc_parts = [p for p in (entry.get("teacher"), entry.get("room")) if p]
             select_options.append(
                 discord.SelectOption(
                     label=str(entry["label"])[:100],
-                    value=str(entry["option_id"])[:100],
+                    value=val_id,
                     description=(
                         " · ".join(desc_parts)
                         if desc_parts
@@ -353,6 +371,7 @@ class ElectivePickerView(discord.ui.View):
         ]
 
         groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
+        rendered_selects = 0
         for g_idx, (g_name, opts) in enumerate(groups.items()):
             entries = build_elective_option_entries(opts)
             if entries:
@@ -366,8 +385,9 @@ class ElectivePickerView(discord.ui.View):
                 if not chosen_id:
                     chosen_id = entries[0]["option_id"]
                 self.selected[g_name] = chosen_id
-                if g_idx < 4:
+                if rendered_selects < 4:
                     self.add_item(_ElectiveGroupSelect(g_name, opts, self, default_option_id=chosen_id))
+                    rendered_selects += 1
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:
@@ -451,12 +471,13 @@ async def _finish_deferred_response(
     view: discord.ui.View | None = None,
 ) -> None:
     """Complete a deferred interaction in-place, falling back to followup on HTTPException."""
+    safe_content = clamp_content(content) if content is not None else None
     try:
-        await interaction.edit_original_response(content=content, embed=embed, view=view)
+        await interaction.edit_original_response(content=safe_content, embed=embed, view=view)
     except discord.HTTPException:
         kwargs: dict[str, Any] = {
-            "content": content or "",
-            "ephemeral": getattr(interaction, "guild", None) is not None,
+            "content": safe_content or "",
+            "ephemeral": not is_bot_dm(interaction),
         }
         if embed is not None:
             kwargs["embed"] = embed
@@ -571,25 +592,37 @@ class WebsiteIcsModal(discord.ui.Modal):
             display_name = existing_sch.get("name") or custom_name or info["name_hint"]
             short_name = existing_sch.get("short_name") or custom_name or display_name[:18]
             off_cfg_to_save = dict(existing_sch.get("offline_config") or {})
+            cal_page_url = existing_sch.get("calendar_page_url") or info["calendar_page_url"]
+            cyc_url = info["cycle_ics_url"] or existing_sch.get("cycle_ics_url") or ""
+            ev_url = info["events_ics_url"] or existing_sch.get("events_ics_url") or ""
+            saved_cycle_len = int(info["cycle_length"] or existing_sch.get("cycle_length") or 6)
+            saved_mode = "ics" if cyc_url else (existing_sch.get("calendar_mode") or "ics")
+            merged_events = list(info["event_ranges"] or existing_sch.get("cache_events") or [])
         else:
             display_name = custom_name or info["name_hint"]
             short_name = custom_name or display_name[:18]
             off_cfg_to_save = {"user_submitted_ics": True}
+            cal_page_url = info["calendar_page_url"]
+            cyc_url = info["cycle_ics_url"]
+            ev_url = info["events_ics_url"]
+            saved_cycle_len = info["cycle_length"]
+            saved_mode = "ics"
+            merged_events = info["event_ranges"]
         school = self.db.upsert_school(
             school_key=info["school_key"],
             name=display_name,
             short_name=short_name,
-            calendar_mode="ics",
-            calendar_page_url=info["calendar_page_url"],
-            cycle_ics_url=info["cycle_ics_url"],
-            events_ics_url=info["events_ics_url"],
-            cycle_length=info["cycle_length"],
+            calendar_mode=saved_mode,
+            calendar_page_url=cal_page_url,
+            cycle_ics_url=cyc_url,
+            events_ics_url=ev_url,
+            cycle_length=saved_cycle_len,
             offline_config=off_cfg_to_save,
         )
         self.db.update_school_cache(
             info["school_key"],
-            cycle_days=info["cycle_days"],
-            event_ranges=info["event_ranges"],
+            cycle_days=info["cycle_days"] or (existing_sch.get("cache_cycle_days") if existing_sch else {}) or {},
+            event_ranges=merged_events,
             synced_at_ts=get_local_now().timestamp(),
             synced_at_local=get_local_now().strftime("%Y-%m-%d %H:%M HKT"),
             last_error="",
@@ -1187,7 +1220,7 @@ class UploadTimetablePdfModal(discord.ui.Modal):
         ctype = (getattr(att, "content_type", "") or "").split(";", 1)[0].strip().lower()
         size = int(getattr(att, "size", 0) or 0)
 
-        if fname.endswith(".json") or ctype == "application/json":
+        if fname.endswith((".json", ".txt")) or ctype == "application/json":
             if size > MAX_JSON_BYTES:
                 await interaction.response.send_message(
                     tr(
@@ -1199,7 +1232,32 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                 )
                 return
             await interaction.response.defer()
-            raw_txt = (await att.read()).decode("utf-8-sig", errors="replace")
+            raw_bytes = await att.read()
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                await _finish_deferred_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        "⚠️ JSON 檔案超過 `512 KB` 上限，請確認沒有貼入多餘內容。",
+                        "⚠️ JSON file exceeds the `512 KB` limit.",
+                    ),
+                    embed=None,
+                    view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+                )
+                return
+            raw_txt = raw_bytes.decode("utf-8-sig", errors="replace")
+            if fname.endswith(".txt") and "{" not in raw_txt:
+                await _finish_deferred_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        "⚠️ 這份 `.txt` 檔案沒有找到 JSON 課表內容（需包含 `{...}`）。",
+                        "⚠️ No JSON timetable object (`{...}`) found in this `.txt` file.",
+                    ),
+                    embed=None,
+                    view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+                )
+                return
             parsed = parse_ai_json_timetable(raw_txt)
             if not parsed["ok"]:
                 err_s = to_zh_hans(parsed["error"]) if lang == "zh-Hans" else parsed["error"]
@@ -1250,10 +1308,13 @@ class UploadTimetablePdfModal(discord.ui.Modal):
             )
             return
 
-        wait_s = self.cooldowns.check_and_touch(self.user_id, "pdf_parse", 12.0)
-        if wait_s > 0:
+        if not (fname.endswith(".pdf") or ctype == "application/pdf"):
             await interaction.response.send_message(
-                tr(lang, f"⏳ 請 `{wait_s}` 秒後再上傳 PDF。", f"⏳ Please wait `{wait_s}`s before uploading another PDF."),
+                tr(
+                    lang,
+                    "⚠️ 請上傳 `.pdf` 或 `.json`（亦可含純 JSON 的 `.txt`）課表檔案哦！",
+                    "⚠️ Please upload a `.pdf`, `.json`, or JSON `.txt` timetable file!",
+                ),
                 ephemeral=True,
             )
             return
@@ -1267,9 +1328,28 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                 ephemeral=True,
             )
             return
+        wait_s = self.cooldowns.check_and_touch(self.user_id, "pdf_parse", 12.0)
+        if wait_s > 0:
+            await interaction.response.send_message(
+                tr(lang, f"⏳ 請 `{wait_s}` 秒後再上傳 PDF。", f"⏳ Please wait `{wait_s}`s before uploading another PDF."),
+                ephemeral=True,
+            )
+            return
 
         await interaction.response.defer()
         raw_bytes = await att.read()
+        if len(raw_bytes) > MAX_PDF_BYTES:
+            await _finish_deferred_response(
+                interaction,
+                content=tr(
+                    lang,
+                    "⚠️ PDF 檔案超過 `2 MB` 上限，請只匯出課表那一頁再上傳！",
+                    "⚠️ PDF exceeds the `2 MB` limit. Please export only the timetable page.",
+                ),
+                embed=None,
+                view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+            )
+            return
         parsed = await asyncio.to_thread(parse_timetable_pdf, raw_bytes)
         if not parsed["ok"]:
             err_s = to_zh_hans(parsed["error"]) if lang == "zh-Hans" else parsed["error"]
@@ -1413,7 +1493,16 @@ class CalibrationModal(discord.ui.Modal):
             return
         school = self.db.get_school(user["school_key"]) if user.get("school_key") else None
         cal_mode = (school or {}).get("calendar_mode", "offline")
-        cycle_len = int((school or {}).get("cycle_length") or len(user.get("cycle_days") or {}) or 6)
+        max_user_day = max(
+            (int(k) for k in (user.get("cycle_days") or {}).keys() if str(k).isdigit()),
+            default=0,
+        )
+        school_cl = int((school or {}).get("cycle_length") or 0)
+        off_src = str(((school or {}).get("offline_config") or {}).get("directory_source") or "")
+        if cal_mode != "weekly" and (off_src in ("ics_events_only", "web_calendar_only") or not school_cl):
+            cycle_len = max(school_cl, max_user_day, 6)
+        else:
+            cycle_len = school_cl or max_user_day or 6
 
         if cal_mode == "weekly":
             try:
@@ -2064,7 +2153,12 @@ class DmPushSettingsView(discord.ui.View):
             return
         next_state = not bool(user.get("dm_push_enabled"))
         updated = self.db.update_user_dm_push(self.user_id, enabled=next_state)
-        assert updated is not None
+        if updated is None:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 找不到你的課表資料，請先執行 `/setup`！", "⚠️ Profile not found — please run `/setup` first!"),
+                ephemeral=True,
+            )
+            return
         extra_note = ""
         if next_state:
             now_local = get_local_now()
@@ -2519,13 +2613,7 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         lang = normalize_lang((user or {}).get("language"))
         self.lang = lang
         has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
-        has_timetable = bool(
-            user
-            and (
-                any((user.get("cycle_days") or {}).values())
-                or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
-            )
-        )
+        has_timetable = _user_has_timetable(user)
 
         pdf_btn = discord.ui.Button(label=tr(lang, "📄 上傳 PDF", "📄 Upload PDF"), style=discord.ButtonStyle.primary, row=0)
         pdf_btn.callback = self._on_upload_pdf  # type: ignore[method-assign]
@@ -2871,7 +2959,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
                 self.cooldowns,
                 self.user_id,
                 client_id=cid,
-                in_guild=(getattr(interaction, "guild", None) is not None),
+                in_guild=(not is_bot_dm(interaction)),
                 from_setup=True,
                 public_card=False,
             ),
@@ -2900,8 +2988,11 @@ class MoreMenuView(_OwnerScopedSubMenu):
             tpl.pop("selected_electives", None)
             tpl.pop("electives_summary", None)
             tpl["day_tips"] = {}
+            if not tpl.get("elective_groups") and user.get("cycle_days"):
+                tpl["grid"] = user["cycle_days"]
             if user.get("bell_schedule"):
                 tpl["bell_schedule"] = user["bell_schedule"]
+                tpl["bell_from_source"] = True
         else:
             tpl = {
                 "class_name": user.get("class_name", ""),
@@ -2939,7 +3030,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
         send_kwargs: dict[str, Any] = {
             "content": code,
             "embed": embed,
-            "ephemeral": (getattr(interaction, "guild", None) is not None),
+            "ephemeral": (not is_bot_dm(interaction)),
         }
         if install_view is not None:
             send_kwargs["view"] = install_view
@@ -2966,7 +3057,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
                 "To restore later, run `/setup` → `📄 Timetable` → `📄 Upload PDF` and upload this `.json` file.",
             ),
             file=discord.File(buf, filename=f"timetable_{safe_cls}_backup.json"),
-            ephemeral=(getattr(interaction, "guild", None) is not None),
+            ephemeral=(not is_bot_dm(interaction)),
         )
 
     async def _on_delete(self, interaction: discord.Interaction) -> None:
@@ -3004,13 +3095,7 @@ class SetupDashboardView(discord.ui.View):
         lang = normalize_lang((user or {}).get("language") or lang_override)
         self.lang = lang
         has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
-        has_timetable = bool(
-            user
-            and (
-                any((user.get("cycle_days") or {}).values())
-                or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
-            )
-        )
+        has_timetable = _user_has_timetable(user)
         has_electives = bool(has_timetable and ((user or {}).get("raw_class_template") or {}).get("elective_groups"))
 
         self.open_calendar_hub = discord.ui.Button(

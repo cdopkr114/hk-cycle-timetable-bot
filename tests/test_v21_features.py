@@ -1216,6 +1216,68 @@ class TestV21Features(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wave7_wave8_upload_calendar_label_and_calibration_modes(self) -> None:
+        import types
+        from ui_setup import CalibrationModal, DmPushSettingsView
+        from ui_setup_library import UploadCalendarJsonModal
+
+        # 1. EN UploadCalendarJsonModal label is never truncated mid-word
+        self.db.upsert_user("u_en_lbl", language="en")
+        up_m = UploadCalendarJsonModal(self.db, self.cooldowns, "u_en_lbl")
+        lbl_txt = up_m.children[0].text
+        self.assertLessEqual(len(lbl_txt), 45)
+        self.assertIn("4K limit", lbl_txt)
+        self.assertFalse(lbl_txt.endswith("limi"))
+
+        # 2. CalibrationModal accepts max_user_day on ics_events_only / web_calendar_only schools
+        self.db.upsert_school(
+            school_key="ev-only-cal",
+            name="Events Only School",
+            short_name="EOS",
+            calendar_mode="offline",
+            cycle_length=0,
+            offline_config={"directory_source": "ics_events_only"},
+        )
+        self.db.upsert_user(
+            "u_ev_cal",
+            school_key="ev-only-cal",
+            class_name="4A",
+            cycle_days={str(d): [{"period": 1, "subject": "ENG"}] for d in range(1, 9)},
+        )
+
+        class _MockResp:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+                self.edits: list[dict] = []
+
+            async def send_message(self, content: str = "", **kwargs) -> None:
+                self.sent.append({"content": content, **kwargs})
+
+            async def edit_message(self, content: str = "", **kwargs) -> None:
+                self.edits.append({"content": content, **kwargs})
+
+            def is_done(self) -> bool:
+                return False
+
+        async def _run() -> None:
+            cal_m = CalibrationModal(self.db, "u_ev_cal", cooldowns=self.cooldowns, from_setup=False)
+            cal_m.actual_day._value = "Day 8"
+            cal_m.anchor_date._value = "2026-12-07"
+            inter = types.SimpleNamespace(user=types.SimpleNamespace(id="u_ev_cal"), response=_MockResp(), message=None)
+            await cal_m.on_submit(inter)
+            self.assertEqual(self.db.get_user("u_ev_cal")["calibration"]["anchor_day"], 8)
+
+            # 3. DmPushSettingsView handles missing user cleanly without AssertionError
+            self.db.upsert_user("u_dm_gone", class_name="4A", cycle_days={"1": [{"period": 1, "subject": "ENG"}]})
+            dm_v = DmPushSettingsView(self.db, self.cooldowns, "u_dm_gone")
+            toggle_btn = dm_v.children[0]
+            self.db.delete_user_data("u_dm_gone")
+            inter_gone = types.SimpleNamespace(user=types.SimpleNamespace(id="u_dm_gone"), response=_MockResp(), message=None)
+            await toggle_btn.callback(inter_gone)
+            self.assertEqual(len(inter_gone.response.sent), 1)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,15 @@ from calendar_parser import (
 )
 from db import CooldownManager, TimetableDB, infer_academic_year
 from i18n import to_zh_hans, tr
-from ui_setup_common import _OwnerScopedSubMenu, _dashboard_for_user, _user_lang, handle_ui_error
+from ui_setup_common import (
+    _OwnerScopedSubMenu,
+    _dashboard_for_user,
+    _user_lang,
+    clamp_content,
+    edit_or_send_modal_response,
+    handle_ui_error,
+    is_bot_dm,
+)
 
 MAX_CALENDAR_JSON_BYTES = 512 * 1024  # 512 KB
 
@@ -73,7 +81,7 @@ def build_snapshot_preview_text(
             "\nTap the green button below to publish an **immutable school snapshot** for your schoolmates!",
         )
     )
-    return "\n".join(lines)
+    return clamp_content("\n".join(lines), 1950)
 
 
 class CalendarSearchModal(discord.ui.Modal):
@@ -222,7 +230,8 @@ class PasteCalendarJsonModal(discord.ui.Modal):
             checked_weekdays=res["checked_weekdays"],
             lang=lang,
         )
-        await interaction.response.edit_message(
+        await edit_or_send_modal_response(
+            interaction,
             content=preview,
             embed=None,
             view=SnapshotPreviewConfirmView(
@@ -256,7 +265,7 @@ class UploadCalendarJsonModal(discord.ui.Modal):
         )
         self.add_item(
             discord.ui.Label(
-                text=tr(lang, "選擇校曆 .json 檔案（無 4000 字上限）", "Select Calendar .json File (No 4000-char limit)")[:45],
+                text=tr(lang, "選擇校曆 .json 檔案（無 4000 字上限）", "Select Calendar .json File (No 4K limit)")[:45],
                 description=tr(lang, "上限 512 KB；匯入前同樣執行日期＋星期交叉指紋校驗", "Max 512 KB; runs date + weekday cross-check before saving")[:100],
                 component=self.file_upload,
             )
@@ -296,13 +305,24 @@ class UploadCalendarJsonModal(discord.ui.Modal):
 
         await interaction.response.defer()
         raw_bytes = await att.read()
+        is_ephemeral = not is_bot_dm(interaction)
+        if len(raw_bytes) > MAX_CALENDAR_JSON_BYTES:
+            too_big = tr(lang, "⚠️ 校曆 JSON 檔案超過 `512 KB` 上限。", "⚠️ Calendar JSON file exceeds the `512 KB` limit.")
+            try:
+                await interaction.edit_original_response(
+                    content=too_big,
+                    embed=None,
+                    view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+                )
+            except discord.HTTPException:
+                await interaction.followup.send(too_big, ephemeral=is_ephemeral)
+            return
         raw_txt = raw_bytes.decode("utf-8-sig", errors="replace")
         file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         res = validate_calendar_json_with_weekday_crosscheck(
             raw_txt,
             default_source_url=self.source_url_input.value,
         )
-        is_ephemeral = getattr(interaction, "guild", None) is not None
         if not res["ok"]:
             err_msg = to_zh_hans(res["error"]) if lang == "zh-Hans" else res["error"]
             try:

@@ -63,11 +63,25 @@ _HANT_TO_HANS_PHRASES: list[tuple[str, str]] = [
     ("搜尋", "搜索"),
     ("彈窗", "弹窗"),
     ("選單", "菜单"),
-    ("拉表", "下拉菜单"),
+    ("下方拉表", "下方下拉菜单"),
+    ("下拉表單", "下拉菜单"),
+    ("下拉表", "下拉菜单"),
+    ("回覆", "回复"),
+    ("答覆", "答复"),
+    ("反覆", "反复"),
+    ("批覆", "批复"),
+    ("瞭解", "了解"),
+    ("餅乾", "饼干"),
+    ("乾淨", "干净"),
+    ("乾燥", "干燥"),
+    ("乾旱", "干旱"),
     ("體育服", "体育服"),
     ("體育課", "体育课"),
     ("體育", "体育"),
 ]
+
+# Phrases whose '著' must remain '著' (not converted to '着')
+_PROTECTED_ZHU_PHRASES: tuple[str, ...] = ("著名", "著作", "顯著", "執著")
 
 # Explicit 1-to-1 Traditional -> Simplified character dictionary (zero parallel-string drift!)
 _TRAD_TO_SIMP: dict[str, str] = {
@@ -125,7 +139,7 @@ _TRAD_TO_SIMP: dict[str, str] = {
     "現": "现", "珮": "佩", "瑣": "琐", "產": "产", "電": "电", "畫": "画", "暢": "畅",
     "異": "异", "當": "当", "疊": "叠", "療": "疗", "瘋": "疯", "發": "发", "監": "监",
     "蓋": "盖", "盜": "盗", "盤": "盘", "盡": "尽", "眾": "众", "睜": "睁", "瞞": "瞒",
-    "瞭": "了", "矯": "矫", "研": "研", "磚": "砖", "碩": "硕", "碼": "码", "確": "确",
+    "瞭": "瞭", "矯": "矫", "研": "研", "磚": "砖", "碩": "硕", "碼": "码", "確": "确",
     "礎": "础", "礙": "碍", "礦": "矿", "禮": "礼", "視": "视", "祿": "禄", "禍": "祸",
     "禦": "御", "禱": "祷", "種": "种", "稱": "称", "稅": "税", "穩": "稳", "穫": "获",
     "窮": "穷", "竊": "窃", "窗": "窗", "競": "竞", "筆": "笔", "筆": "笔", "篩": "筛",
@@ -193,6 +207,14 @@ _TRAD_TO_SIMP: dict[str, str] = {
     "丟": "丢", "並": "并", "備": "备", "嘗": "尝", "將": "将", "庫": "库", "湊": "凑",
     "狀": "状", "紉": "纫", "紋": "纹", "薦": "荐", "蹤": "踪", "銷": "销", "陣": "阵",
     "飪": "饪", "驟": "骤",
+    "車": "车", "樓": "楼", "屆": "届", "頒": "颁", "誦": "诵", "彌": "弥", "奧": "奥",
+    "積": "积", "裏": "里", "戶": "户", "衞": "卫", "爲": "为", "啓": "启", "衆": "众",
+    "綫": "线", "峯": "峰", "滙": "汇", "説": "说", "録": "录", "緑": "绿", "歳": "岁",
+    "産": "产", "係": "系", "鍾": "钟", "瑪": "玛", "銅": "铜", "鑼": "锣", "鯉": "鲤",
+    "鴨": "鸭", "誼": "谊", "嗇": "啬", "嶺": "岭", "劉": "刘", "吳": "吴", "鄧": "邓",
+    "鄭": "郑", "馮": "冯", "孫": "孙", "蕭": "萧", "譚": "谭", "韋": "韦", "盧": "卢",
+    "蔣": "蒋", "呂": "吕", "鄒": "邹", "龐": "庞", "聶": "聂", "魯": "鲁", "鮑": "鲍",
+    "鄺": "邝",
 }
 
 _CHAR_MAP: dict[int, str] = {ord(k): v for k, v in _TRAD_TO_SIMP.items() if k != v}
@@ -205,9 +227,12 @@ def normalize_lang(raw: str | None) -> str:
         return "zh-Hant"
     if tok.startswith("en"):
         return "en"
-    if tok in ("zh-hans", "zh-cn", "zh-sg", "hans", "sc", "chs", "simplified", "简体", "简中"):
+    if tok in (
+        "zh-hans", "zh-cn", "zh-sg", "zh-my", "zh-chs", "hans", "sc", "chs",
+        "simplified", "简体", "简体中文", "简中", "簡體", "簡體中文", "簡中",
+    ):
         return "zh-Hans"
-    if tok.startswith(("zh-cn", "zh-sg", "zh-hans")):
+    if tok.startswith(("zh-cn", "zh-sg", "zh-my", "zh-hans", "zh-chs", "简体", "簡體", "简中", "簡中")):
         return "zh-Hans"
     return "zh-Hant"
 
@@ -217,10 +242,19 @@ def to_zh_hans(text: str) -> str:
     if not text:
         return ""
     out = text
+    sentinels: dict[str, str] = {}
+    for idx, phrase in enumerate(_PROTECTED_ZHU_PHRASES):
+        if phrase in out:
+            token = f"\x00ZHU{idx}\x00"
+            sentinels[token] = phrase.replace("顯", "显").replace("執", "执")
+            out = out.replace(phrase, token)
     for src, dst in _HANT_TO_HANS_PHRASES:
         if src in out:
             out = out.replace(src, dst)
-    return out.translate(_CHAR_MAP)
+    out = out.translate(_CHAR_MAP)
+    for token, restored in sentinels.items():
+        out = out.replace(token, restored)
+    return out
 
 
 def tr(lang: str | None, zh_hant: str, en: str, zh_hans: str | None = None) -> str:
@@ -239,21 +273,35 @@ def weekday_name(weekday_idx: int, lang: str | None = "zh-Hant") -> str:
     return names[weekday_idx % 7]
 
 
-def localize_event_text(text: str, lang: str | None = "zh-Hant") -> str:
+def localize_event_text(text: str | None, lang: str | None = "zh-Hant") -> str:
     """Localize built-in holiday/calibration event strings while preserving school-provided text."""
+    s = str(text or "")
     norm = normalize_lang(lang)
     if norm == "zh-Hant":
-        return text
+        return s
     if norm == "zh-Hans":
-        return to_zh_hans(text)
-    if "颱風／黑雨／特別停課校準日" in text:
+        return to_zh_hans(s)
+    if "颱風／黑雨／特別停課校準日" in s or "台风／黑雨／特别停课校准日" in s:
         return "🌀 Typhoon / Black Rain Suspension"
-    m_paren = re.search(r"\(([A-Za-z0-9 '&.,/-]{3,})\)", text)
-    if m_paren and re.search(r"[\u4e00-\u9fff]", text[:m_paren.start()]):
-        return m_paren.group(1).strip()
+    m_paren = re.search(r"[(（]([A-Za-z '&.,/–-]{3,})[)）]", s)
+    if m_paren and re.search(r"[\u4e00-\u9fff]", s[:m_paren.start()]):
+        inner = m_paren.group(1).strip()
+        if (
+            re.search(r"[a-z]{3,}", inner)
+            and not re.search(r"\d", inner)
+            and not re.fullmatch(r"Day\s*\d*", inner, re.I)
+        ):
+            return inner
     exact_map = {
         "學校假期": "School Holiday",
+        "学校假期": "School Holiday",
         "考試日": "Exam Day",
+        "考试日": "Exam Day",
+        "考試週": "Exam Week",
+        "考试周": "Exam Week",
         "壓縮時間表": "Compressed Timetable",
+        "压缩时间表": "Compressed Timetable",
+        "校園特別活動": "Special School Event",
+        "校园特别活动": "Special School Event",
     }
-    return exact_map.get(text.strip(), text)
+    return exact_map.get(s.strip(), s)

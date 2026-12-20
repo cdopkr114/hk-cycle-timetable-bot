@@ -67,7 +67,7 @@ async def handle_ui_error(
         f"⚠️ 操作時發生暫時性錯誤（追蹤碼 `{err_id}`），請稍後重試或重新輸入 `/setup`／`/timetable`！",
         f"⚠️ Something went wrong (Ref `{err_id}`). Please try again or run `/setup` / `/timetable`!",
     )
-    is_ephemeral = getattr(interaction, "guild", None) is not None
+    is_ephemeral = not is_bot_dm(interaction)
     try:
         if interaction.response.is_done():
             await interaction.followup.send(msg, ephemeral=is_ephemeral)
@@ -78,15 +78,85 @@ async def handle_ui_error(
     return err_id
 
 
+def is_bot_dm(interaction: Any) -> bool:
+    """
+    Return True when an interaction runs inside a 1-on-1 DM with the bot
+    (as opposed to a server or group DM/private channel).
+    Falls back cleanly when `interaction.context` is absent (e.g. unit test mocks).
+    """
+    ctx = getattr(interaction, "context", None)
+    if ctx is not None:
+        if hasattr(ctx, "dm_channel"):
+            return bool(getattr(ctx, "dm_channel", False))
+        ctx_name = str(getattr(ctx, "name", "") or "").lower()
+        if ctx_name in ("bot_dm", "dm"):
+            return True
+        if ctx_name in ("guild", "private_channel"):
+            return False
+    if getattr(interaction, "guild", None) is not None or getattr(interaction, "guild_id", None) is not None:
+        return False
+    ch_type = getattr(getattr(interaction, "channel", None), "type", None)
+    return ch_type in (None, discord.ChannelType.private)
+
+
+def clamp_content(text: str | None, limit: int = 2000) -> str:
+    """Safely clamp Discord message content to <= 2000 characters."""
+    s = str(text or "")
+    if len(s) <= limit:
+        return s
+    return s[: max(0, limit - 1)] + "…"
+
+
+async def edit_or_send_modal_response(
+    interaction: Any,
+    *,
+    content: str | None = None,
+    embed: discord.Embed | None = None,
+    view: discord.ui.View | None = None,
+) -> None:
+    """Edit the triggering message when present; otherwise send a safe ephemeral/DM reply."""
+    safe_content = clamp_content(content) if content is not None else None
+    is_ephemeral = not is_bot_dm(interaction)
+    has_msg = getattr(interaction, "message", None) is not None or not isinstance(interaction, discord.Interaction)
+    if has_msg:
+        try:
+            await interaction.response.edit_message(content=safe_content, embed=embed, view=view)
+            return
+        except (discord.HTTPException, TypeError, AttributeError):
+            pass
+    kwargs: dict[str, Any] = {"ephemeral": is_ephemeral}
+    if safe_content is not None:
+        kwargs["content"] = safe_content
+    if embed is not None:
+        kwargs["embed"] = embed
+    if view is not None:
+        kwargs["view"] = view
+    is_done_fn = getattr(interaction.response, "is_done", None)
+    already_done = bool(is_done_fn()) if callable(is_done_fn) else False
+    if already_done:
+        await interaction.followup.send(**kwargs)
+    else:
+        await interaction.response.send_message(**kwargs)
+
+
 def _sanitize_share_url(raw_url: str) -> str:
     """Return a Discord-safe https:// URL or '' if invalid."""
     s = (raw_url or "").strip()
-    if not s:
+    if not s or any(ch.isspace() or ord(ch) < 32 for ch in s):
         return ""
-    if "://" not in s and "." in s and " " not in s:
+    if "://" not in s and "." in s:
         s = "https://" + s
-    parsed = urllib.parse.urlsplit(s)
-    if parsed.scheme.lower() == "https" and parsed.netloc and "." in (parsed.hostname or ""):
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() == "https"
+        and parsed.netloc
+        and parsed.username is None
+        and parsed.password is None
+        and "." in (parsed.hostname or "")
+    ):
         return s
     return ""
 
@@ -243,7 +313,11 @@ class _OwnerScopedSubMenu(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:
-            lang = _user_lang(self.db, str(interaction.user.id))
+            lang = _user_lang(
+                self.db,
+                str(interaction.user.id),
+                fallback_lang=resolve_locale_lang(interaction),
+            )
             await interaction.response.send_message(
                 tr(
                     lang,

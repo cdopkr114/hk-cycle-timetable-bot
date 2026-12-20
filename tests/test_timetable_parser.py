@@ -51,7 +51,8 @@ def _build_minimal_pdf_with_text(lines: list[str]) -> bytes:
 class TestTimetableParser(unittest.TestCase):
     def test_glued_period_and_time_normalization(self) -> None:
         self.assertEqual(parse_period_and_time("108:30-09:15"), (1, "08:30-09:15"))
-        self.assertEqual(parse_period_and_time("P2\n09:3009:15"), (2, "09:30-09:15"))
+        self.assertEqual(parse_period_and_time("P2\n09:3010:15"), (2, "09:30-10:15"))
+        self.assertEqual(parse_period_and_time("P2\n09:3009:15"), (2, ""))
         self.assertEqual(parse_period_and_time("3\n10:20\n-\n11:05"), (3, "10:20-11:05"))
         self.assertEqual(parse_period_and_time("Recess 09:15-09:30"), (None, ""))
         self.assertEqual(parse_period_and_time("Lunch 12:50-13:55"), (None, ""))
@@ -340,6 +341,97 @@ class TestTimetableParser(unittest.TestCase):
         self.assertEqual(land_res["template"]["grid"]["2"][2]["room"], "C.LAB")
         self.assertEqual(land_res["template"]["grid"]["3"][2]["subject"], "ICT")
         self.assertEqual(land_res["template"]["bell_schedule"]["regular"]["dismissal_hm"], [11, 5])
+
+    def test_wave7_wave8_parser_regressions(self) -> None:
+        from timetable_parser import (
+            _extract_inline_room_overrides,
+            _parse_elective_legend_table,
+            build_elective_option_entries,
+            normalize_time_range,
+            parse_bell_periods_text,
+        )
+
+        # Full-width digits, AM/PM, 12:xx->1:xx rollover, and inverted/invalid rejection
+        self.assertEqual(normalize_time_range("０８：３０～０９：１５"), "08:30-09:15")
+        self.assertEqual(normalize_time_range("12:40-1:25"), "12:40-13:25")
+        self.assertEqual(normalize_time_range("1:30pm to 2:15pm"), "13:30-14:15")
+        self.assertEqual(normalize_time_range("10:00-09:00"), "")
+        self.assertEqual(normalize_time_range("25:00-26:00"), "")
+        self.assertEqual(parse_period_and_time("第一節 08:30-09:15 (45 mins)"), (1, "08:30-09:15"))
+        self.assertEqual(parse_period_and_time("P3-4 10:20-11:50 Hall 1"), (3, "10:20-11:50"))
+
+        with self.assertRaises(ValueError) as ctx_en:
+            parse_bell_periods_text("P99 08:30-09:15", lang="en")
+        self.assertIn("out of range", str(ctx_en.exception))
+
+        # Afternoon rollover after noon in build_bell_schedule_from_periods
+        bell_roll = build_bell_schedule_from_periods({"1": "12:05-12:50", "2": "1:40-2:25"})
+        self.assertEqual(bell_roll["regular"]["periods"]["2"], "13:40-14:25")
+        self.assertEqual(bell_roll["regular"]["afternoon_start_period"], 2)
+
+        # Block 10 line-0 is never eaten as a room override
+        cleaned_blk, ov_blk = _extract_inline_room_overrides(
+            "Block 10\nM1: R305",
+            allow_space_override=True,
+            elective_group_keys={"block10"},
+        )
+        self.assertEqual(cleaned_blk, "Block 10")
+        self.assertEqual(ov_blk, {"M1": "R305"})
+
+        # 2-col legend table distinguishes dual-teacher vs room-only
+        leg = _parse_elective_legend_table(
+            [
+                ["Elective 1", "CHEM", "T05/T09"],
+                ["Elective 1", "PHY", "P.LAB"],
+            ]
+        )
+        self.assertEqual(leg["Elective 1"][0]["teacher"], "T05/T09")
+        self.assertEqual(leg["Elective 1"][0]["room"], "")
+        self.assertEqual(leg["Elective 1"][1]["room"], "P.LAB")
+
+        # 10-col Odd/Even header row + first_day_col == 0
+        oe_tbl = [
+            ["Mon", "Tue", "Wed", "Thu", "Fri", "Mon", "Tue", "Wed", "Thu", "Fri"],
+            ["CHIN", "ENG", "MATH", "CS", "PE", "ENG", "MATH", "CHIN", "CS", "VA"],
+            ["MATH", "CHIN", "ENG", "PE", "CS", "MATH", "ENG", "CS", "CHIN", "MUS"],
+        ]
+        oe_res = parse_timetable_tables([oe_tbl])
+        self.assertTrue(oe_res["ok"], oe_res.get("error"))
+        self.assertEqual(oe_res["template"]["cycle_length"], 10)
+        self.assertEqual(oe_res["template"]["grid"]["6"][0]["subject"], "ENG")
+        self.assertEqual(oe_res["template"]["grid"]["10"][0]["subject"], "VA")
+
+        # Per-subject #1/#2 counter & <=100 clamp
+        long_subj = "S" * 110
+        opts_ent = build_elective_option_entries(
+            [
+                {"subject": "CHEM", "teacher": "T1", "room": "C1"},
+                {"subject": "PHY", "teacher": "T2", "room": "P1"},
+                {"subject": "CHEM", "teacher": "T3", "room": "C2"},
+                {"subject": "", "teacher": "T4", "room": "X1"},
+                {"subject": long_subj, "teacher": None, "room": None},
+                {"subject": long_subj, "teacher": "T5", "room": "R5"},
+            ]
+        )
+        self.assertEqual([e["option_id"] for e in opts_ent[:3]], ["CHEM#1", "PHY", "CHEM#2"])
+        self.assertTrue(all(len(e["option_id"]) <= 100 for e in opts_ent))
+        self.assertTrue(opts_ent[-1]["option_id"].endswith("#2"))
+        self.assertEqual(opts_ent[-2]["teacher"], "")
+
+        # Strict AI JSON validation
+        self.assertFalse(parse_ai_json_timetable('{"cycle_length":0,"grid":{"1":[{"period":1,"subject":"ENG"}]}}')["ok"])
+        self.assertFalse(parse_ai_json_timetable('{"cycle_length":false,"grid":{"1":[{"period":1,"subject":"ENG"}]}}')["ok"])
+        self.assertFalse(parse_ai_json_timetable('{"cycle_length":2,"grid":{"3":[{"period":1,"subject":"ENG"}]}}')["ok"])
+        self.assertFalse(parse_ai_json_timetable('{"grid":{"1":[{"period":true,"subject":"ENG"}]}}')["ok"])
+        self.assertFalse(parse_ai_json_timetable('{"grid":{"1":[{"period":1.5,"subject":"ENG"}]}}')["ok"])
+        self.assertFalse(parse_ai_json_timetable('{"grid":{"1":[{"period":1,"subject":"   "}]}}')["ok"])
+        self.assertFalse(parse_ai_json_timetable('{"grid":{"1":[{"period":1,"subject":"ENG"}],"Day 1":[{"period":1,"subject":"MATH"}]}}')["ok"])
+        self.assertFalse(parse_ai_json_timetable('{"grid":{"1":[]}}')["ok"])
+        ok_p = parse_ai_json_timetable(
+            '{"grid":{"雙週三":[{"period":"P2","subject":"MATH"},{"subject":"ENG"}]}}'
+        )
+        self.assertTrue(ok_p["ok"], ok_p.get("error"))
+        self.assertEqual([it["period"] for it in ok_p["template"]["grid"]["8"]], [2, 3])
 
 
 if __name__ == "__main__":
