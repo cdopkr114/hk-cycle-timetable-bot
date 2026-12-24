@@ -73,7 +73,11 @@ from timetable_parser import (
 )
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup_common import (
+    _OwnerScopedModal,
     _OwnerScopedSubMenu,
+    _ProfileChangeModal,
+    StaleProfileError,
+    decode_json_attachment,
     _dashboard_for_user,
     _user_lang,
     build_bot_share_links,
@@ -525,7 +529,7 @@ async def _finish_deferred_response(
 # ==================== Modals ====================
 
 
-class WebsiteIcsModal(discord.ui.Modal):
+class WebsiteIcsModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
@@ -698,7 +702,7 @@ class WebsiteIcsModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="WebsiteIcsModal")
 
 
-class OfflineCalendarModal(discord.ui.Modal):
+class OfflineCalendarModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
@@ -864,7 +868,7 @@ class OfflineCalendarModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="OfflineCalendarModal")
 
 
-class OddEvenCalendarModal(discord.ui.Modal):
+class OddEvenCalendarModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
@@ -999,7 +1003,7 @@ class OddEvenCalendarModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="OddEvenCalendarModal")
 
 
-class WeeklyCalendarModal(discord.ui.Modal):
+class WeeklyCalendarModal(_OwnerScopedModal):
     """Fixed Monday-Friday calendar setup (ideal for HK primary schools & fixed-week secondary schools)."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
@@ -1102,13 +1106,11 @@ class WeeklyCalendarModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="WeeklyCalendarModal")
 
 
-class ShareCodeRedeemModal(discord.ui.Modal):
+class ShareCodeRedeemModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
-        super().__init__(title=tr(lang, "🔗 輸入同班 10 秒分享碼", "🔗 Redeem Classmate Share Code")[:45])
-        self.db = db
+        super().__init__(db=db, user_id=user_id, title=tr(lang, "🔗 輸入同班 10 秒分享碼", "🔗 Redeem Classmate Share Code")[:45])
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
 
         self.code_input = discord.ui.TextInput(
@@ -1130,7 +1132,10 @@ class ShareCodeRedeemModal(discord.ui.Modal):
             from class_sync_service import join_managed_class
 
             try:
-                joined = join_managed_class(self.db, self.user_id, raw_code)
+                joined = self._apply_if_current(join_managed_class, raw_code)
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
             except ValueError as err:
                 err_s = (
                     "You already manage a class. Please disband it in `/class` before joining another."
@@ -1177,7 +1182,19 @@ class ShareCodeRedeemModal(discord.ui.Modal):
                 )
             return
 
-        redeemed = self.db.redeem_share_code(raw_code)
+        def redeem(db: TimetableDB, uid: str) -> tuple[dict[str, Any], dict[str, Any], bool] | None:
+            code = db.redeem_share_code(raw_code)
+            if code is None:
+                return None
+            tpl = code["payload"].get("template") or {}
+            _, picker = apply_template_to_user(db, uid, tpl, school_key=code["school_key"] or None)
+            return code, tpl, picker
+
+        try:
+            redeemed = self._apply_if_current(redeem)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         if redeemed is None:
             await interaction.response.send_message(
                 tr(
@@ -1189,10 +1206,7 @@ class ShareCodeRedeemModal(discord.ui.Modal):
             )
             return
 
-        payload = redeemed["payload"]
-        template = payload.get("template") or {}
-        school_key = redeemed["school_key"] or None
-        _, needs_picker = apply_template_to_user(self.db, self.user_id, template, school_key=school_key)
+        redeemed, template, needs_picker = redeemed
 
         if needs_picker:
             await edit_or_send_modal_response(
@@ -1224,13 +1238,11 @@ class ShareCodeRedeemModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="ShareCodeRedeemModal")
 
 
-class PasteAiJsonModal(discord.ui.Modal):
+class PasteAiJsonModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
-        super().__init__(title=tr(lang, "📥 貼上 AI 轉換後的課表 JSON", "📥 Paste Timetable JSON")[:45])
-        self.db = db
+        super().__init__(db=db, user_id=user_id, title=tr(lang, "📥 貼上 AI 轉換後的課表 JSON", "📥 Paste Timetable JSON")[:45])
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
 
         self.json_input = discord.ui.TextInput(
@@ -1271,7 +1283,11 @@ class PasteAiJsonModal(discord.ui.Modal):
             return
 
         template = parsed["template"]
-        _, needs_picker = apply_template_to_user(self.db, self.user_id, template)
+        try:
+            _, needs_picker = self._apply_if_current(apply_template_to_user, template)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         if needs_picker:
             await edit_or_send_modal_response(
                 interaction,
@@ -1300,15 +1316,14 @@ class PasteAiJsonModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="PasteAiJsonModal")
 
 
-class UploadTimetablePdfModal(discord.ui.Modal):
+class UploadTimetablePdfModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
+            db=db, user_id=user_id,
             title=tr(lang, "📄 上傳班別課表 PDF（本地免費解析）", "📄 Upload Timetable PDF / JSON")[:45]
         )
-        self.db = db
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
         self.pdf_upload = discord.ui.FileUpload(min_values=1, max_values=1, required=True)
         self.add_item(
@@ -1322,6 +1337,19 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                 component=self.pdf_upload,
             )
         )
+
+    async def _save_upload(self, interaction: discord.Interaction, template: dict[str, Any]) -> bool | None:
+        try:
+            _, needs_picker = self._apply_if_current(apply_template_to_user, template)
+            return needs_picker
+        except StaleProfileError:
+            await _finish_deferred_response(
+                interaction,
+                content=tr(self.lang, "⚠️ 課表已變更，請重新開啟 `/setup` 再匯入。",
+                           "⚠️ Timetable changed. Reopen `/setup` before importing."),
+                view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+            )
+            return None
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
@@ -1367,7 +1395,9 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                     view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
                 )
                 return
-            raw_txt = raw_bytes.decode("utf-8-sig", errors="replace")
+            raw_txt = await decode_json_attachment(interaction, raw_bytes, lang)
+            if raw_txt is None:
+                return
             if fname.endswith(".txt") and "{" not in raw_txt:
                 await _finish_deferred_response(
                     interaction,
@@ -1391,7 +1421,9 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                 )
                 return
             tpl = parsed["template"]
-            _, needs_picker = apply_template_to_user(self.db, self.user_id, tpl)
+            needs_picker = await self._save_upload(interaction, tpl)
+            if needs_picker is None:
+                return
             if needs_picker:
                 await _finish_deferred_response(
                     interaction,
@@ -1484,7 +1516,9 @@ class UploadTimetablePdfModal(discord.ui.Modal):
             return
 
         tpl = parsed["template"]
-        _, needs_picker = apply_template_to_user(self.db, self.user_id, tpl)
+        needs_picker = await self._save_upload(interaction, tpl)
+        if needs_picker is None:
+            return
         warns = [to_zh_hans(w) if lang == "zh-Hans" else w for w in (parsed.get("warnings") or [])]
         warn_txt = ("\n⚠️ " + "\n⚠️ ".join(warns)) if warns else ""
         if needs_picker:
@@ -1517,7 +1551,7 @@ class UploadTimetablePdfModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="UploadTimetablePdfModal")
 
 
-class CalibrationModal(discord.ui.Modal):
+class CalibrationModal(_OwnerScopedModal):
     def __init__(
         self,
         db: TimetableDB,
@@ -1831,7 +1865,7 @@ def _truncate_lines_to_limit(text: str, limit: int = 2000) -> str:
     return "\n".join(kept)
 
 
-class EditOfflineEventsModal(discord.ui.Modal):
+class EditOfflineEventsModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(title=tr(lang, "✏️ 編輯學校假期・考試・壓縮日", "✏️ Edit Holidays, Exams & Compressed")[:45])

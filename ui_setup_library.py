@@ -20,7 +20,9 @@ from calendar_parser import (
 from db import CooldownManager, TimetableDB, infer_academic_year
 from i18n import to_zh_hans, tr
 from ui_setup_common import (
+    _OwnerScopedModal,
     _OwnerScopedSubMenu,
+    decode_json_attachment,
     _dashboard_for_user,
     _user_lang,
     clamp_content,
@@ -84,7 +86,7 @@ def build_snapshot_preview_text(
     return clamp_content("\n".join(lines), 1950)
 
 
-class CalendarSearchModal(discord.ui.Modal):
+class CalendarSearchModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(title=tr(lang, "🔎 搜尋本校現成校曆快照", "🔎 Search School Calendar Library")[:45])
@@ -165,7 +167,7 @@ class CalendarSearchModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="CalendarSearchModal")
 
 
-class PasteCalendarJsonModal(discord.ui.Modal):
+class PasteCalendarJsonModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(title=tr(lang, "📥 貼上校曆 AI JSON（含星期交叉校驗）", "📥 Paste Calendar JSON")[:45])
@@ -249,7 +251,7 @@ class PasteCalendarJsonModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="PasteCalendarJsonModal")
 
 
-class UploadCalendarJsonModal(discord.ui.Modal):
+class UploadCalendarJsonModal(_OwnerScopedModal):
     """File upload modal for large school calendar JSON files (> 4000 chars)."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
@@ -319,7 +321,9 @@ class UploadCalendarJsonModal(discord.ui.Modal):
             except discord.HTTPException:
                 await interaction.followup.send(too_big, ephemeral=is_ephemeral)
             return
-        raw_txt = raw_bytes.decode("utf-8-sig", errors="replace")
+        raw_txt = await decode_json_attachment(interaction, raw_bytes, lang)
+        if raw_txt is None:
+            return
         file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         res = validate_calendar_json_with_weekday_crosscheck(
             raw_txt,

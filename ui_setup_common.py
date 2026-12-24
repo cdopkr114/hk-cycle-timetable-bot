@@ -6,11 +6,14 @@ Shared lightweight UI helpers and owner-scoped base view for the /setup wizard s
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import secrets
 import traceback
 import urllib.parse
+from collections.abc import Callable
 from typing import Any
 
 import discord
@@ -343,6 +346,47 @@ class _OwnerScopedModal(discord.ui.Modal):
             ephemeral=True,
         )
         return False
+
+
+class StaleProfileError(ValueError):
+    """The profile changed while a form or file was pending."""
+
+
+def timetable_revision(user: dict[str, Any] | None) -> bytes:
+    # Avoid keeping another full copy of the timetable for each abandoned form.
+    # Notification and language changes do not conflict with timetable edits.
+    state = editor_context(user) + tuple((user or {}).get(k) for k in (
+        "homeroom", "raw_class_template", "cycle_days", "bell_schedule", "subjects", "calibration", "day_tips",
+    ))
+    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).digest()
+
+
+class _ProfileChangeModal(_OwnerScopedModal):
+    def __init__(self, *, title: str, db: TimetableDB, user_id: str) -> None:
+        super().__init__(title=title)
+        self.db = db
+        self.user_id = str(user_id)
+        self._revision = timetable_revision(db.get_user(user_id))
+
+    def _apply_if_current(self, action: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        with self.db.transaction():
+            if timetable_revision(self.db.get_user(self.user_id)) != self._revision:
+                raise StaleProfileError("班別或課表已變更，請重新開啟 `/class` 後再試。")
+            return action(self.db, self.user_id, *args, **kwargs)
+
+
+async def decode_json_attachment(interaction: discord.Interaction, data: bytes, lang: str) -> str | None:
+    """Reject malformed text before an import silently saves replacement characters."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        message = tr(lang, "⚠️ 無法讀取檔案，請另存為 UTF-8 編碼的 JSON 後重新上傳。",
+                     "⚠️ Please save the JSON file as UTF-8 and upload it again.")
+        try:
+            await interaction.edit_original_response(content=message)
+        except discord.HTTPException:
+            await interaction.followup.send(content=message, ephemeral=not is_bot_dm(interaction))
+        return None
 
 
 class _OwnerScopedSubMenu(discord.ui.View):

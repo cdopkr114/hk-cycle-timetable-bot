@@ -44,7 +44,7 @@ from ui_setup import (
     build_share_bot_payload,
     resolve_interaction_client_id,
 )
-from ui_setup_common import error_location, handle_ui_error, is_bot_dm, resolve_locale_lang
+from ui_setup_common import _OwnerScopedModal, error_location, handle_ui_error, is_bot_dm, resolve_locale_lang
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
     ("next_school", "下一個上課天（預設）", "🎒", "自動定位最近一個上課日（放學後自動切換下一天）"),
@@ -351,7 +351,7 @@ def _extract_card_cursor(message: Any) -> tuple[str, Any]:
     return "none", None
 
 
-class QuickLookupModal(discord.ui.Modal):
+class QuickLookupModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(title=tr(lang, "🔎 查詢指定日期或循環日", "🔎 Lookup Date or Cycle Day")[:45])

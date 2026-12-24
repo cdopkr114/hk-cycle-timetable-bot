@@ -42,7 +42,9 @@ from ui_embeds import build_class_admin_embed
 from ui_setup_common import (
     _OwnerScopedModal,
     _OwnerScopedSubMenu,
-    editor_context,
+    _ProfileChangeModal,
+    decode_json_attachment,
+    timetable_revision,
     _user_lang,
     clamp_content,
     edit_or_send_modal_response,
@@ -155,7 +157,7 @@ class ClassPublishNoteModal(_OwnerScopedModal):
         self.class_id = class_id
         self.lang = lang
 
-        self._draft = self._draft_state()
+        self._draft = timetable_revision(self.db.get_user(self.user_id))
 
         self.note_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
@@ -174,17 +176,11 @@ class ClassPublishNoteModal(_OwnerScopedModal):
             )
         )
 
-    def _draft_state(self) -> tuple[Any, ...]:
-        user = self.db.get_user(self.user_id) or {}
-        return editor_context(user) + tuple(user.get(k) for k in (
-            "homeroom", "raw_class_template", "cycle_days", "bell_schedule", "subjects", "calibration",
-        ))
-
     def _publish(self, note: str) -> dict[str, Any]:
         # Validate and publish under the same lock. A stale Create modal must
         # never fall through to the service's implicit update of an existing class.
         with self.db.transaction():
-            if self._draft != self._draft_state():
+            if self._draft != timetable_revision(self.db.get_user(self.user_id)):
                 raise ValueError(_STALE_FORM)
             if not self.class_id and (self.db.list_managed_classes_by_manager(self.user_id)
                                       or (self.db.get_user(self.user_id) or {}).get("managed_class_id")):
@@ -453,15 +449,13 @@ class ClassCalibrationModal(_OwnerScopedModal):
         await handle_ui_error(self.db, interaction, error, source="ClassCalibrationModal")
 
 
-class JoinClassCodeModal(_OwnerScopedModal):
+class JoinClassCodeModal(_ProfileChangeModal):
     """Redeem a CLS-XXXXXX join code directly from the /class console."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
-        super().__init__(title=tr(lang, "🔑 輸入班別同步代碼 (CLS-XXXXXX)", "🔑 Join Managed Class")[:45])
-        self.db = db
+        super().__init__(db=db, user_id=user_id, title=tr(lang, "🔑 輸入班別同步代碼 (CLS-XXXXXX)", "🔑 Join Managed Class")[:45])
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
         self.code_input = discord.ui.TextInput(
             placeholder="CLS-7F3K9A",
@@ -484,7 +478,7 @@ class JoinClassCodeModal(_OwnerScopedModal):
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
         try:
-            res = await asyncio.to_thread(join_managed_class, self.db, self.user_id, self.code_input.value)
+            res = await asyncio.to_thread(self._apply_if_current, join_managed_class, self.code_input.value)
         except ValueError as err:
             await interaction.response.send_message(
                 f"⚠️ {_localize_sync_error(str(err), lang)}",
@@ -526,15 +520,13 @@ class JoinClassCodeModal(_OwnerScopedModal):
         await handle_ui_error(self.db, interaction, error, source="JoinClassCodeModal")
 
 
-class ImportClassPackModal(_OwnerScopedModal):
+class ImportClassPackModal(_ProfileChangeModal):
     """Upload a zero-PII b2c2b_class_pack_v1 .json file to deploy a managed class immediately."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
-        super().__init__(title=tr(lang, "📦 匯入班別部署包 (.json)", "📦 Import Class Pack (.json)")[:45])
-        self.db = db
+        super().__init__(db=db, user_id=user_id, title=tr(lang, "📦 匯入班別部署包 (.json)", "📦 Import Class Pack (.json)")[:45])
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
         self.file_upload = discord.ui.FileUpload(min_values=1, max_values=1, required=True)
         self.add_item(
@@ -582,13 +574,11 @@ class ImportClassPackModal(_OwnerScopedModal):
             except discord.HTTPException:
                 await interaction.followup.send(content=limit_msg, ephemeral=is_ephemeral)
             return
+        raw_txt = await decode_json_attachment(interaction, raw_bytes, lang)
+        if raw_txt is None:
+            return
         try:
-            res = await asyncio.to_thread(
-                import_class_pack_json,
-                self.db,
-                self.user_id,
-                raw_bytes.decode("utf-8-sig", errors="replace"),
-            )
+            res = await asyncio.to_thread(self._apply_if_current, import_class_pack_json, raw_txt)
         except ValueError as err:
             err_msg = clamp_content(f"⚠️ {_localize_sync_error(str(err), lang)}")
             try:
