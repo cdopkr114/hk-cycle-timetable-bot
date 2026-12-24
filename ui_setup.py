@@ -77,6 +77,7 @@ from ui_setup_common import (
     _OwnerScopedSubMenu,
     _ProfileChangeModal,
     StaleProfileError,
+    current_profile,
     decode_json_attachment,
     _dashboard_for_user,
     _user_lang,
@@ -529,15 +530,14 @@ async def _finish_deferred_response(
 # ==================== Modals ====================
 
 
-class WebsiteIcsModal(_OwnerScopedModal):
+class WebsiteIcsModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
+            db=db, user_id=user_id,
             title=tr(lang, "🌐 自動探測學校官網校曆 (.ics)", "🌐 Auto-Detect School Calendar (.ics)")[:45]
         )
-        self.db = db
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
 
         self.url_input = discord.ui.TextInput(
@@ -627,6 +627,29 @@ class WebsiteIcsModal(_OwnerScopedModal):
             )
             return
 
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                self._bind_school(info, custom_name)
+        except StaleProfileError:
+            await _finish_deferred_response(
+                interaction, content=tr(lang, "⚠️ 課表已變更，請重新開啟 `/setup` 再綁定。",
+                                        "⚠️ Timetable changed. Reopen `/setup` to bind the calendar."),
+                view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
+            )
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await _finish_deferred_response(
+            interaction,
+            content=tr(
+                lang,
+                f"✅ **成功綁定學校公開校曆！** 已自動抓回 `{info['cycle_days_count']}` 天循環日（Day 1–{info['cycle_length']}）與 `{info['events_count']}` 條活動。",
+                f"✅ **School `.ics` calendar bound!** Fetched `{info['cycle_days_count']}` cycle days (Day 1–{info['cycle_length']}) & `{info['events_count']}` events.",
+            ),
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    def _bind_school(self, info: dict[str, Any], custom_name: str) -> None:
         existing_sch = self.db.get_school(info["school_key"])
         if existing_sch is not None:
             display_name = existing_sch.get("name") or custom_name or info["name_hint"]
@@ -647,14 +670,14 @@ class WebsiteIcsModal(_OwnerScopedModal):
             existing_evs = list(existing_sch.get("cache_events") or [])
             new_evs = list(info["event_ranges"] or [])
             if existing_evs and existing_sch.get("events_ics_url") and (
-                not info["events_ics_url"] or info["events_ics_url"] == existing_sch.get("events_ics_url")
+                not info["events_ics_url"] and cyc_url == existing_sch.get("cycle_ics_url")
             ):
                 seen_ev_keys = {(e.get("start"), e.get("end"), e.get("summary")) for e in existing_evs}
                 merged_events = existing_evs + [
                     e for e in new_evs if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev_keys
                 ]
             else:
-                merged_events = new_evs or existing_evs
+                merged_events = new_evs
         else:
             display_name = custom_name or info["name_hint"]
             short_name = custom_name or display_name[:18]
@@ -686,31 +709,19 @@ class WebsiteIcsModal(_OwnerScopedModal):
         )
         self.db.leave_managed_class(self.user_id)
         self.db.upsert_user(self.user_id, school_key=school["school_key"], clear_calibration=True)
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await _finish_deferred_response(
-            interaction,
-            content=tr(
-                lang,
-                f"✅ **成功綁定學校公開校曆！** 已自動抓回 `{info['cycle_days_count']}` 天循環日（Day 1–{info['cycle_length']}）與 `{info['events_count']}` 條活動。",
-                f"✅ **School `.ics` calendar bound!** Fetched `{info['cycle_days_count']}` cycle days (Day 1–{info['cycle_length']}) & `{info['events_count']}` events.",
-            ),
-            embed=embed,
-            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
-        )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="WebsiteIcsModal")
 
 
-class OfflineCalendarModal(_OwnerScopedModal):
+class OfflineCalendarModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
+            db=db, user_id=user_id,
             title=tr(lang, "📆 離線循環周設定（無需官網 .ics）", "📆 Offline Cycle Day Setup")[:45]
         )
-        self.db = db
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
         today_iso = get_local_now().date().isoformat()
 
@@ -828,30 +839,34 @@ class OfflineCalendarModal(_OwnerScopedModal):
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
-        with self.db.transaction():
-            school_key = f"offline-{make_school_key(f'{self.user_id}:{s_name}')}"
-            if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-                school_key = f"{school_key}-{secrets.token_hex(3)}"
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                school_key = f"offline-{make_school_key(f'{self.user_id}:{s_name}')}"
+                if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+                    school_key = f"{school_key}-{secrets.token_hex(3)}"
 
-            self.db.upsert_school(
-                school_key=school_key,
-                name=s_name,
-                short_name=s_name[:18],
-                calendar_mode="offline",
-                cycle_length=c_len,
-                offline_config={
-                    "cycle_length": c_len,
-                    "anchor_date": anchor_d,
-                    "anchor_day": anchor_day,
-                    "use_hk_holidays": use_hk,
-                    "school_weekdays": [0, 1, 2, 3, 4],
-                    "holidays": holidays_list,
-                    "exams": [],
-                    "compressed": [],
-                },
-            )
-            self.db.leave_managed_class(self.user_id)
-            self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+                self.db.upsert_school(
+                    school_key=school_key,
+                    name=s_name,
+                    short_name=s_name[:18],
+                    calendar_mode="offline",
+                    cycle_length=c_len,
+                    offline_config={
+                        "cycle_length": c_len,
+                        "anchor_date": anchor_d,
+                        "anchor_day": anchor_day,
+                        "use_hk_holidays": use_hk,
+                        "school_weekdays": [0, 1, 2, 3, 4],
+                        "holidays": holidays_list,
+                        "exams": [],
+                        "compressed": [],
+                    },
+                )
+                self.db.leave_managed_class(self.user_id)
+                self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -868,15 +883,14 @@ class OfflineCalendarModal(_OwnerScopedModal):
         await handle_ui_error(self.db, interaction, error, source="OfflineCalendarModal")
 
 
-class OddEvenCalendarModal(_OwnerScopedModal):
+class OddEvenCalendarModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
+            db=db, user_id=user_id,
             title=tr(lang, "🗓️ 固定單雙周設定（Week A / Week B）", "🗓️ Fixed Odd/Even Week (Week A / B)")[:45]
         )
-        self.db = db
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
         today_iso = get_local_now().date().isoformat()
 
@@ -960,31 +974,35 @@ class OddEvenCalendarModal(_OwnerScopedModal):
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
-        with self.db.transaction():
-            school_key = f"oddeven-{make_school_key(f'{self.user_id}:{s_name}')}"
-            if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-                school_key = f"{school_key}-{secrets.token_hex(3)}"
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                school_key = f"oddeven-{make_school_key(f'{self.user_id}:{s_name}')}"
+                if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+                    school_key = f"{school_key}-{secrets.token_hex(3)}"
 
-            self.db.upsert_school(
-                school_key=school_key,
-                name=s_name,
-                short_name=s_name[:18],
-                calendar_mode="odd_even",
-                cycle_length=10,
-                offline_config={
-                    "calendar_mode": "odd_even",
-                    "cycle_length": 10,
-                    "anchor_date": anchor_d,
-                    "anchor_week": anchor_week,
-                    "use_hk_holidays": use_hk,
-                    "school_weekdays": [0, 1, 2, 3, 4],
-                    "holidays": holidays_list,
-                    "exams": [],
-                    "compressed": [],
-                },
-            )
-            self.db.leave_managed_class(self.user_id)
-            self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+                self.db.upsert_school(
+                    school_key=school_key,
+                    name=s_name,
+                    short_name=s_name[:18],
+                    calendar_mode="odd_even",
+                    cycle_length=10,
+                    offline_config={
+                        "calendar_mode": "odd_even",
+                        "cycle_length": 10,
+                        "anchor_date": anchor_d,
+                        "anchor_week": anchor_week,
+                        "use_hk_holidays": use_hk,
+                        "school_weekdays": [0, 1, 2, 3, 4],
+                        "holidays": holidays_list,
+                        "exams": [],
+                        "compressed": [],
+                    },
+                )
+                self.db.leave_managed_class(self.user_id)
+                self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -1003,15 +1021,13 @@ class OddEvenCalendarModal(_OwnerScopedModal):
         await handle_ui_error(self.db, interaction, error, source="OddEvenCalendarModal")
 
 
-class WeeklyCalendarModal(_OwnerScopedModal):
+class WeeklyCalendarModal(_ProfileChangeModal):
     """Fixed Monday-Friday calendar setup (ideal for HK primary schools & fixed-week secondary schools)."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
-        super().__init__(title=tr(lang, "🏫 固定星期一至五（小學／固定週）", "🏫 Fixed Weekly (Primary Mon–Fri)")[:45])
-        self.db = db
+        super().__init__(db=db, user_id=user_id, title=tr(lang, "🏫 固定星期一至五（小學／固定週）", "🏫 Fixed Weekly (Primary Mon–Fri)")[:45])
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
 
         self.school_name = discord.ui.TextInput(
@@ -1067,29 +1083,33 @@ class WeeklyCalendarModal(_OwnerScopedModal):
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
-        with self.db.transaction():
-            school_key = f"weekly-{make_school_key(f'{self.user_id}:{s_name}')}"
-            if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-                school_key = f"{school_key}-{secrets.token_hex(3)}"
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                school_key = f"weekly-{make_school_key(f'{self.user_id}:{s_name}')}"
+                if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+                    school_key = f"{school_key}-{secrets.token_hex(3)}"
 
-            self.db.upsert_school(
-                school_key=school_key,
-                name=s_name,
-                short_name=s_name[:18],
-                calendar_mode="weekly",
-                cycle_length=5,
-                offline_config={
-                    "calendar_mode": "weekly",
-                    "cycle_length": 5,
-                    "use_hk_holidays": use_hk,
-                    "school_weekdays": [0, 1, 2, 3, 4],
-                    "holidays": holidays_list,
-                    "exams": [],
-                    "compressed": [],
-                },
-            )
-            self.db.leave_managed_class(self.user_id)
-            self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+                self.db.upsert_school(
+                    school_key=school_key,
+                    name=s_name,
+                    short_name=s_name[:18],
+                    calendar_mode="weekly",
+                    cycle_length=5,
+                    offline_config={
+                        "calendar_mode": "weekly",
+                        "cycle_length": 5,
+                        "use_hk_holidays": use_hk,
+                        "school_weekdays": [0, 1, 2, 3, 4],
+                        "holidays": holidays_list,
+                        "exams": [],
+                        "compressed": [],
+                    },
+                )
+                self.db.leave_managed_class(self.user_id)
+                self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,

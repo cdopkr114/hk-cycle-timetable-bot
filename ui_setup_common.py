@@ -13,7 +13,8 @@ import os
 import secrets
 import traceback
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import discord
@@ -361,6 +362,15 @@ def timetable_revision(user: dict[str, Any] | None) -> bytes:
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).digest()
 
 
+@contextmanager
+def current_profile(db: TimetableDB, uid: str, revision: bytes) -> Iterator[None]:
+    """Compare and write in the same transaction, after all network I/O."""
+    with db.transaction():
+        if timetable_revision(db.get_user(uid)) != revision:
+            raise StaleProfileError("班別或課表已變更，請重新開啟 `/class` 後再試。")
+        yield
+
+
 class _ProfileChangeModal(_OwnerScopedModal):
     def __init__(self, *, title: str, db: TimetableDB, user_id: str) -> None:
         super().__init__(title=title)
@@ -369,9 +379,7 @@ class _ProfileChangeModal(_OwnerScopedModal):
         self._revision = timetable_revision(db.get_user(user_id))
 
     def _apply_if_current(self, action: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        with self.db.transaction():
-            if timetable_revision(self.db.get_user(self.user_id)) != self._revision:
-                raise StaleProfileError("班別或課表已變更，請重新開啟 `/class` 後再試。")
+        with current_profile(self.db, self.user_id, self._revision):
             return action(self.db, self.user_id, *args, **kwargs)
 
 
