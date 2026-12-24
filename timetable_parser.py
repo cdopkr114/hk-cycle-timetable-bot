@@ -98,8 +98,8 @@ def _extract_header_weekday_num(cell_text: str) -> int | None:
     return None
 
 
-def _detect_row_day_map(row: list[str | None]) -> dict[int, int]:
-    """Return {col_idx: day_num} if a header row contains >= 3 cycle days or weekdays (supports 10-col Week A/B)."""
+def _detect_row_day_map(row: list[str | None], *, min_days: int = 3) -> dict[int, int]:
+    """Return {col_idx: day_num} if a header row contains enough cycle days or weekdays (supports 10-col Week A/B)."""
     row_days: dict[int, int] = {}
     for col_idx, cell in enumerate(row):
         if not cell:
@@ -107,7 +107,7 @@ def _detect_row_day_map(row: list[str | None]) -> dict[int, int]:
         d_num = _extract_header_day_num(str(cell))
         if d_num is not None:
             row_days[col_idx] = d_num
-    if len(row_days) >= 3:
+    if len(row_days) >= min_days:
         return row_days
     row_wd: dict[int, int] = {}
     seen_wd: set[int] = set()
@@ -117,8 +117,8 @@ def _detect_row_day_map(row: list[str | None]) -> dict[int, int]:
         s = str(cell)
         wd_num = _extract_header_weekday_num(s)
         if wd_num is not None:
-            is_explicit_b = bool(re.search(r"(?:week|wk)\s*B\b|[雙双][週周]", s, re.I))
-            is_explicit_a = bool(re.search(r"(?:week|wk)\s*A\b|[單单][週周]", s, re.I))
+            is_explicit_b = bool(re.search(r"(?:week|wk)\s*B\b|[雙双B][週周]|\beven\b", s, re.I))
+            is_explicit_a = bool(re.search(r"(?:week|wk)\s*A\b|[單单A][週周]|\bodd\b", s, re.I))
             if is_explicit_b:
                 row_wd[col_idx] = wd_num + 5
             elif is_explicit_a:
@@ -128,7 +128,7 @@ def _detect_row_day_map(row: list[str | None]) -> dict[int, int]:
             else:
                 row_wd[col_idx] = wd_num
                 seen_wd.add(wd_num)
-    return row_wd if len(row_wd) >= 3 else {}
+    return row_wd if len(row_wd) >= min_days else {}
 
 
 def _maybe_transpose_day_rows_table(tbl: list[list[str | None]]) -> list[list[str | None]] | None:
@@ -139,7 +139,7 @@ def _maybe_transpose_day_rows_table(tbl: list[list[str | None]]) -> list[list[st
     if not tbl or len(tbl) < 4:
         return None
     max_cols = max((len(r) for r in tbl if r), default=0)
-    if max_cols < 4:
+    if max_cols < 3:
         return None
     for probe_col in (0, 1):
         col_vals = [r[probe_col] if probe_col < len(r) else None for r in tbl]
@@ -1228,9 +1228,36 @@ def _extract_metadata_from_text(full_text: str) -> tuple[str, str]:
     return class_name, homeroom
 
 
+def _continuation_header(
+    table: list[list[str | None]], start_day: int,
+) -> tuple[dict[int, int], int]:
+    """Accept a narrow final panel only when its entire header extends the prior days."""
+    patterns = (DAY_HEADER_RE, DAY_ZH_HEADER_RE, DAY_ROMAN_HEADER_RE, DAY_ALPHA_HEADER_RE,
+                *(pattern for pattern, _ in WEEKDAY_HEADER_PATTERNS))
+    for index, row in enumerate(table[:4]):
+        days = _detect_row_day_map(row, min_days=1)
+        if not days or index + 1 >= len(table):
+            continue
+        first = min(days)
+        if first > 2 or list(days) != list(range(first, len(row))):
+            continue
+        if list(days.values()) != list(range(start_day, start_day + len(days))):
+            continue
+        if not all(any(p.fullmatch((c or "").strip()) for p in patterns) for c in row[first:]):
+            continue
+        # A room such as D5 in an elective legend is not a day heading.
+        if first and not any(parse_period_and_time(c or "") != (None, "")
+                             for c in table[index + 1][:first]):
+            continue
+        return days, index
+    return {}, 0
+
+
 def parse_timetable_tables(
     tables: list[list[list[str | None]]],
     full_text: str = "",
+    *,
+    strict_periods: bool = False,
 ) -> dict[str, Any]:
     """
     Core Track A parser working over extracted table grids + optional page text.
@@ -1241,7 +1268,10 @@ def parse_timetable_tables(
 
     elective_groups: dict[str, list[dict[str, str]]] = {}
     main_grid_tables: list[tuple[list[list[str | None]], dict[int, int], int]] = []
-    best_day_col_map: dict[int, int] = {}
+    header_days: set[int] = set()
+
+    def invalid(message: str) -> dict[str, Any]:
+        return {"ok": False, "confidence": "low", "warnings": warnings, "error": message, "template": {}}
 
     # 1. Identify main timetable grid (plus matching continuation-page tables) vs elective legend tables
     for tbl in tables:
@@ -1270,10 +1300,14 @@ def parse_timetable_tables(
                         hdr_idx = r_i
                         break
 
-        if len(found_days) >= 3:
+        if not found_days and header_days:
+            found_days, hdr_idx = _continuation_header(tbl, max(header_days) + 1)
+
+        if found_days:
+            if len(set(found_days.values())) != len(found_days):
+                return invalid("PDF 課表有重複的日期欄，請核對循環日或單雙週標題後再匯入。")
             main_grid_tables.append((candidate_tbl, found_days, hdr_idx))
-            if len(found_days) > len(best_day_col_map):
-                best_day_col_map = found_days
+            header_days.update(found_days.values())
         else:
             parsed_legend = _parse_elective_legend_table(tbl)
             for g_name, opts in parsed_legend.items():
@@ -1282,7 +1316,7 @@ def parse_timetable_tables(
                     if opt not in elective_groups[g_name]:
                         elective_groups[g_name].append(opt)
 
-    if not main_grid_tables or len(best_day_col_map) < 3:
+    if not main_grid_tables or len(header_days) < 3:
         return {
             "ok": False,
             "confidence": "low",
@@ -1294,91 +1328,69 @@ def parse_timetable_tables(
             "template": {},
         }
 
-    # Merge subsequent-page tables (both vertical continuations and horizontal Day 1..4 + Day 5..7 splits)
-    combined_data_rows: list[tuple[list[str | None], dict[int, int]]] = []
-    for cand_tbl, cand_map, hdr_idx in main_grid_tables:
-        for row in cand_tbl[hdr_idx + 1:]:
-            combined_data_rows.append((row, cand_map))
-
-    # 2. Stitch vertically split sub-rows belonging to the same period
+    # Number vertical continuations after the same days, but restart at P1
+    # for horizontal splits. A page boundary always ends a split cell.
     stitched_rows: list[tuple[int, str, dict[int, str]]] = []
     regular_periods: dict[str, str] = {}
-    last_raw_meta = ""
+    last_period: dict[int, int] = {}
+    for table, day_col_map, hdr_idx in main_grid_tables:
+        first_day_col = min(day_col_map)
+        next_p = max(last_period.get(d, 0) for d in day_col_map.values()) + 1
+        last_raw_meta = ""
+        can_stitch = False
+        for row in table[hdr_idx + 1:]:
+            if not row or not any(str(c or "").strip() for c in row):
+                continue
+            if row == table[hdr_idx]:
+                can_stitch = False
+                continue
+            meta_text = "\n".join(str(c).strip() for c in row[:first_day_col] if c)
+            p_num, p_time = parse_period_and_time(meta_text)
+            if p_num is None and NON_LESSON_RE.search(meta_text):
+                can_stitch = False
+                continue
+            cell_map = {
+                day: str(row[col]).strip() for col, day in day_col_map.items()
+                if col < len(row) and row[col] and str(row[col]).strip()
+            }
+            if p_num is None and cell_map and all(NON_LESSON_RE.search(c) for c in cell_map.values()):
+                can_stitch = False
+                continue
 
-    for row, day_col_map in combined_data_rows:
-        if not row:
-            continue
-        joined_row = " ".join(str(c or "") for c in row).strip()
-        if not joined_row:
-            continue
-
-        # Left-of-Day1 columns contain period number and/or time range (empty when Day 1 is column 0)
-        first_day_col = min(day_col_map.keys())
-        meta_cells = [str(row[i] or "").strip() for i in range(first_day_col) if i < len(row)] if first_day_col > 0 else []
-        meta_text = "\n".join(c for c in meta_cells if c)
-
-        if meta_text and BREAK_BANNER_RE.search(meta_text):
-            last_raw_meta = ""
-            continue
-
-        p_num, p_time = parse_period_and_time(meta_text)
-        if meta_text and p_num is None and NON_LESSON_RE.search(meta_text):
-            last_raw_meta = ""
-            continue
-
-        cell_map = {
-            day_num: str(row[col_idx] or "").strip()
-            for col_idx, day_num in day_col_map.items()
-            if col_idx < len(row) and str(row[col_idx] or "").strip()
-        }
-        if p_num is not None:
-            if p_time:
-                regular_periods.setdefault(str(p_num), p_time)
-            stitched_rows.append((p_num, p_time, cell_map))
-            last_raw_meta = meta_text if not p_time else ""
-        elif p_time and cell_map:
-            # Time-only period column (no explicit 'P1'/'1' label): skip Assembly/Recess/Break/Lunch rows
-            if all(NON_LESSON_RE.search(val) for val in cell_map.values()):
+            if p_num is None and (p_time or first_day_col == 0):
+                # The same time range may reappear on a repeated or overlapping page.
+                p_num = next((int(p) for p, t in regular_periods.items() if p_time and t == p_time), next_p)
+                if p_num > 16:
+                    return invalid("PDF 課表自動辨識超過 16 節，請核對分頁或節次標題。")
+            if p_num is not None:
+                if p_time:
+                    regular_periods.setdefault(str(p_num), p_time)
+                stitched_rows.append((p_num, p_time, cell_map))
+                next_p = max(next_p, p_num + 1)
+                last_raw_meta = meta_text if not p_time else ""
+                can_stitch = True
+            elif can_stitch and not cell_map and meta_text:
+                # The start and end times may occupy separate rows.
+                prev_p, prev_t, prev_cells = stitched_rows[-1]
+                if not prev_t:
+                    comb_t = normalize_time_range(f"{last_raw_meta} {meta_text}".strip())
+                    if comb_t:
+                        regular_periods.setdefault(str(prev_p), comb_t)
+                        stitched_rows[-1] = (prev_p, comb_t, prev_cells)
                 last_raw_meta = ""
-                continue
-            auto_p = max((p for p, _, _ in stitched_rows), default=0) + 1
-            if auto_p > 16:
-                continue
-            regular_periods.setdefault(str(auto_p), p_time)
-            stitched_rows.append((auto_p, p_time, cell_map))
-            last_raw_meta = ""
-        elif stitched_rows and not cell_map and meta_text:
-            # Combine split start/end single-time continuation row (e.g. row 1: '08:30', row 2: '- 09:15')
-            prev_p, prev_t, prev_cells = stitched_rows[-1]
-            if not prev_t:
-                comb_src = f"{last_raw_meta} {meta_text}".strip() if last_raw_meta else meta_text
-                comb_t = normalize_time_range(comb_src)
-                if comb_t:
-                    regular_periods.setdefault(str(prev_p), comb_t)
-                    stitched_rows[-1] = (prev_p, comb_t, prev_cells)
-            last_raw_meta = ""
-        elif first_day_col == 0 and cell_map:
-            if all(NON_LESSON_RE.search(val) for val in cell_map.values()):
-                continue
-            auto_p = max((p for p, _, _ in stitched_rows), default=0) + 1
-            if auto_p <= 16:
-                stitched_rows.append((auto_p, "", cell_map))
-            last_raw_meta = ""
-        elif stitched_rows and not meta_text:
-            # Never stitch blank-period Recess/Break/Lunch/Assembly rows onto the previous period!
-            if not cell_map or all(NON_LESSON_RE.search(val) for val in cell_map.values()):
-                continue
-            # Continuation sub-row (e.g. subject on row A, teacher/room on row B)
-            _, _, prev_cells = stitched_rows[-1]
-            for day_num, extra in cell_map.items():
-                if BREAK_BANNER_RE.search(extra):
-                    continue
-                prev_cells[day_num] = (prev_cells.get(day_num, "") + "\n" + extra).strip()
+            elif can_stitch and not meta_text:
+                _, _, prev_cells = stitched_rows[-1]
+                for day_num, extra in cell_map.items():
+                    if not BREAK_BANNER_RE.search(extra):
+                        prev_cells[day_num] = (prev_cells.get(day_num, "") + "\n" + extra).strip()
+        for day in day_col_map.values():
+            last_period[day] = next_p - 1
 
     # 3. Parse every lesson cell (deduplicating repeated period numbers per day)
     elective_keys = {_normalize_group_key(k) for k in elective_groups.keys()}
     grid_by_day_period: dict[str, dict[int, dict[str, Any]]] = {}
 
+    conflict = False
     for p_num, p_time, cell_map in stitched_rows:
         for day_num, raw_cell in sorted(cell_map.items()):
             parsed_cell = _parse_lesson_cell(
@@ -1390,16 +1402,22 @@ def parse_timetable_tables(
                 continue
             day_key = str(day_num)
             day_bucket = grid_by_day_period.setdefault(day_key, {})
-            if p_num not in day_bucket:
-                day_bucket[p_num] = {
-                    "period": p_num,
-                    "time": p_time,
-                    "subject": parsed_cell["subject"],
-                    "teacher": parsed_cell["teacher"],
-                    "room": parsed_cell["room"],
-                    "note": parsed_cell["note"],
-                    "room_override": parsed_cell["room_override"],
-                }
+            lesson = {"period": p_num, "time": p_time, **parsed_cell}
+            previous = day_bucket.get(p_num)
+            if previous is None:
+                day_bucket[p_num] = lesson
+                continue
+            if not previous["time"]:
+                previous["time"] = p_time
+            if not lesson["time"]:
+                lesson["time"] = previous["time"]
+            if previous != lesson:
+                message = f"PDF 課表 Day {day_num} P{p_num} 出現不同課堂資料。"
+                if strict_periods:
+                    return invalid(message + "請核對是否混入其他班別的課表。")
+                if not conflict:
+                    warnings.append(message + "重複節次只保留第一筆，請核對。")
+                conflict = True
 
     grid: dict[str, list[dict[str, Any]]] = {
         dk: [bucket[p] for p in sorted(bucket.keys())]
@@ -1428,9 +1446,10 @@ def parse_timetable_tables(
     if not bell_from_source:
         bell = get_default_bell_schedule(preset_key)
 
-    cycle_length = max(int(k) for k in grid.keys())
-    confidence = "high" if total_lessons >= cycle_length * 5 else "medium"
-    if confidence == "medium":
+    cycle_length = max(header_days)
+    complete = len(grid) == cycle_length and total_lessons >= cycle_length * 5
+    confidence = "high" if complete and not conflict else "medium"
+    if not complete:
         warnings.append("部分節次可能為空堂或被合併儲存格略過，匯入後建議用 `/timetable Day 1` 核對一次。")
 
     template = {
@@ -1535,7 +1554,7 @@ def parse_timetable_pdf(
             "template": {},
         }
 
-    return parse_timetable_tables(all_tables, full_text=full_text)
+    return parse_timetable_tables(all_tables, full_text=full_text, strict_periods=True)
 
 
 def build_elective_option_entries(options_list: list[dict[str, str]]) -> list[dict[str, str]]:
