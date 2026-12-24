@@ -397,6 +397,40 @@ async def decode_json_attachment(interaction: discord.Interaction, data: bytes, 
         return None
 
 
+class _OneShotConfirmation(discord.ui.View):
+    """Claim the first owner action before any response I/O, including cancellation."""
+
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+        super().__init__(timeout=120)
+        self.db = db
+        self.cooldowns = cooldowns
+        self.user_id = str(user_id)
+        self.lang = _user_lang(db, self.user_id)
+        self._claimed = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message(
+                tr(self.lang, "只有本人可以確認或取消此操作。", "Only the owner can confirm or cancel this."),
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def _claim(self, interaction: discord.Interaction) -> bool:
+        if not await self.interaction_check(interaction):
+            return False
+        if self._claimed or self.is_finished():
+            await interaction.response.send_message(
+                tr(self.lang, "此確認已失效，請重新開啟。", "This confirmation has expired. Please reopen it."),
+                ephemeral=True,
+            )
+            return False
+        self._claimed = True
+        self.stop()
+        return True
+
+
 class _OwnerScopedSubMenu(discord.ui.View):
     def __init__(
         self,

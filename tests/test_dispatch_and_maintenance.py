@@ -71,6 +71,23 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.list_due_dm_push_users("2026-12-07", "21:00"), [])
         self.assertEqual(self.db.list_due_dm_push_users("0001-01-01", "00:00"), [])
 
+    async def test_inflight_delivery_does_not_mark_new_slot_as_delivered(self):
+        async def send(**kwargs):
+            self.db.update_user_dm_push("701", enabled=True, push_time="22:00")
+
+        self.receiver.send.side_effect = send
+        result = await self.client.dispatch_due_dm_pushes(NOW)
+        self.assertEqual(result["sent"], 1)
+        self.assertEqual(len(self.db.list_due_dm_push_users("2026-12-07", "22:00")), 1)
+
+    async def test_inflight_delivery_cannot_move_delivery_date_backwards(self):
+        async def send(**kwargs):
+            self.db.mark_dm_pushed("701", "2026-12-08")
+
+        self.receiver.send.side_effect = send
+        await self.client.dispatch_due_dm_pushes(NOW)
+        self.assertEqual(self.db.get_user("701")["dm_last_pushed_date"], "2026-12-08")
+
     async def test_failed_delivery_can_be_retried(self):
         self.receiver.send.side_effect = [OSError("temporary"), None]
         self.assertEqual((await self.client.dispatch_due_dm_pushes(NOW))["errors"], 1)

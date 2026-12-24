@@ -1913,6 +1913,50 @@ def _import_bell_schedule(raw: dict[str, Any]) -> dict[str, Any] | None:
     return built
 
 
+def _import_electives(data: dict[str, Any]) -> tuple[dict[str, list[dict[str, str]]], dict[str, str]]:
+    """Use the same group identities as the resolver before saving any options."""
+    raw_groups = data.get("elective_groups")
+    if raw_groups is None:
+        return {}, {}
+    if not isinstance(raw_groups, dict):
+        raise ValueError("`elective_groups` 必須為物件。")
+    groups: dict[str, list[dict[str, str]]] = {}
+    labels: dict[str, str] = {}
+    for raw_name, options in raw_groups.items():
+        name = raw_name.strip()
+        key = _normalize_group_key(name)
+        if not key or not isinstance(options, list) or not options:
+            raise ValueError("選修組別必須有名稱及至少一個有效選項。")
+        if key in labels:
+            raise ValueError(f"選修組別重複：`{labels[key]}` 和 `{name}` 對應到同一組。")
+        labels[key] = name
+        groups[name] = []
+        for option in options:
+            subject = option.get("subject") if isinstance(option, dict) else None
+            if not isinstance(subject, str) or not subject.strip():
+                raise ValueError(f"選修組別 `{name}` 的選項缺少有效的 `subject`。")
+            groups[name].append({
+                "subject": subject.strip().upper(),
+                "teacher": str(option.get("teacher") or "").strip(),
+                "room": str(option.get("room") or "").strip(),
+            })
+
+    selected: dict[str, str] = {}
+    saved = data.get("selected_electives")
+    if isinstance(saved, dict):
+        for alias, value in saved.items():
+            group = labels.get(_normalize_group_key(alias))
+            if group is None:
+                continue
+            if group in selected:
+                raise ValueError(f"選修組別 `{group}` 有重複的選擇。")
+            pick = value.strip().upper() if isinstance(value, str) else ""
+            if pick not in {e["option_id"] for e in build_elective_option_entries(groups[group])}:
+                raise ValueError(f"選修組別 `{group}` 的選擇無效，請檢查 `selected_electives`。")
+            selected[group] = pick
+    return groups, selected
+
+
 def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> dict[str, Any]:
     """
     Track B entry point: parse and strictly validate JSON produced by any free AI
@@ -2024,7 +2068,17 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
                 if strict_periods or "grid" in data:
                     return {"ok": False, "error": conflict, "template": {}}
                 warnings.append(conflict)
-            overrides = item.get("room_override") if isinstance(item.get("room_override"), dict) else {}
+            overrides: dict[str, str] = {}
+            raw_overrides = item.get("room_override")
+            if raw_overrides is not None:
+                if not isinstance(raw_overrides, dict):
+                    return {"ok": False, "error": "`room_override` 必須為物件。", "template": {}}
+                for subject, room in raw_overrides.items():
+                    key = subject.strip().upper()
+                    if not key or key in overrides:
+                        return {"ok": False, "error": f"Day {day_num} 第 {period} 節的特例課室科目空白或重複。", "template": {}}
+                    if room is not None:
+                        overrides[key] = str(room).strip().upper()
             day_by_period[period] = {
                 "period": period,
                 "time": str(item.get("time") or ""),
@@ -2032,7 +2086,7 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
                 "teacher": str(item.get("teacher") or "").strip(),
                 "room": str(item.get("room") or "").strip(),
                 "note": str(item.get("note") or "").strip(),
-                "room_override": {str(ok).upper(): str(ov).upper() for ok, ov in overrides.items() if ov is not None},
+                "room_override": overrides,
             }
         normalized_grid[dk] = [day_by_period[p] for p in sorted(day_by_period.keys())]
 
@@ -2040,24 +2094,10 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
     if total_lessons == 0:
         return {"ok": False, "error": "課表 JSON 未包含任何有效課堂（總節數為 0）。", "template": {}}
 
-    raw_groups = data.get("elective_groups") or {}
-    normalized_groups: dict[str, list[dict[str, str]]] = {}
-    if isinstance(raw_groups, dict):
-        for g_name, opts in raw_groups.items():
-            if not isinstance(opts, list):
-                continue
-            clean_opts: list[dict[str, str]] = []
-            for opt in opts:
-                if isinstance(opt, dict) and isinstance(opt.get("subject"), str) and opt["subject"].strip():
-                    clean_opts.append(
-                        {
-                            "subject": opt["subject"].strip().upper(),
-                            "teacher": str(opt.get("teacher") or "").strip(),
-                            "room": str(opt.get("room") or "").strip(),
-                        }
-                    )
-            if clean_opts:
-                normalized_groups[str(g_name).strip()] = clean_opts
+    try:
+        normalized_groups, selected = _import_electives(data)
+    except ValueError as err:
+        return {"ok": False, "error": str(err), "template": {}}
 
     max_p = max((it["period"] for items in normalized_grid.values() for it in items), default=7)
     preset_key = "hk_9p" if max_p >= 9 else ("hk_8p" if max_p == 8 else "hk_7p")
@@ -2129,6 +2169,8 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
                 continue
             d_num = _parse_timetable_day_key(str(tk))
             if d_num is not None and 1 <= d_num <= 14:
+                if str(d_num) in normalized_tips:
+                    return {"ok": False, "error": f"Day {d_num} 的 `day_tips` 重複。", "template": {}}
                 normalized_tips[str(d_num)] = tip_s
 
     template = {
@@ -2144,15 +2186,8 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
         "day_tips": normalized_tips,
         "source_track": "ai_json",
     }
-    saved = data.get("selected_electives")
-    if isinstance(saved, dict) and normalized_groups:
-        valid = {
-            group: picked for group, opts in normalized_groups.items()
-            if isinstance((picked := saved.get(group)), str)
-            and picked in {e["option_id"] for e in build_elective_option_entries(opts)}
-        }
-        if valid:
-            template["selected_electives"] = valid
+    if selected:
+        template["selected_electives"] = selected
     edits = data.get("personal_lesson_edits")
     if isinstance(edits, dict) and normalized_groups:
         template["personal_lesson_edits"] = {

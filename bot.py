@@ -41,10 +41,14 @@ from ui_setup import (
     SetupDashboardView,
     ShareBotView,
     apply_demo_profile,
+    can_try_demo,
     build_share_bot_payload,
     resolve_interaction_client_id,
 )
-from ui_setup_common import _OwnerScopedModal, error_location, handle_ui_error, is_bot_dm, resolve_locale_lang
+from ui_setup_common import (
+    _OwnerScopedModal, StaleProfileError, error_location, handle_ui_error, is_bot_dm,
+    resolve_locale_lang, timetable_revision,
+)
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
     ("next_school", "下一個上課天（預設）", "🎒", "自動定位最近一個上課日（放學後自動切換下一天）"),
@@ -720,6 +724,11 @@ class TimetableBotClient(discord.Client):
                 self.open_setup_btn.label = tr(self.lang, "🛠️ 開啟 20 秒設定精靈", "🛠️ Open 20s Setup")
                 self.load_demo_btn.label = tr(self.lang, "✨ 一鍵載入虛構示例體驗", "✨ Try Sample Timetable")
 
+                user = db.get_user(self.owner_id)
+                self._revision = timetable_revision(user)
+                if not can_try_demo(user):
+                    self.remove_item(self.load_demo_btn)
+
             @discord.ui.button(label="🛠️ 開啟 20 秒設定精靈", style=discord.ButtonStyle.primary)
             async def open_setup_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
                 if str(interaction.user.id) != self.owner_id:
@@ -751,9 +760,17 @@ class TimetableBotClient(discord.Client):
                     return
                 fallback_lang = _resolve_interaction_lang(db, interaction)
                 await interaction.response.defer()
-                existing_u = db.get_user(self.owner_id)
-                init_lang = None if (existing_u and existing_u.get("language")) else fallback_lang
-                await asyncio.to_thread(apply_demo_profile, db, self.owner_id, language=init_lang)
+                stale_message = tr(
+                    fallback_lang, "課表或校曆已變更，請重新執行 `/timetable`。",
+                    "Your timetable or calendar changed. Run `/timetable` again.",
+                )
+                try:
+                    demo = await asyncio.to_thread(
+                        apply_demo_profile, db, self.owner_id, language=fallback_lang, expected_revision=self._revision,
+                    )
+                except StaleProfileError:
+                    await interaction.followup.send(stale_message, ephemeral=True)
+                    return
                 payload, runtime_cfg = await asyncio.to_thread(
                     build_user_schedule_payload,
                     db,
@@ -761,6 +778,9 @@ class TimetableBotClient(discord.Client):
                     mode="next_school",
                     now_dt=get_local_now(),
                 )
+                if timetable_revision(db.get_user(self.owner_id)) != timetable_revision(demo):
+                    await interaction.followup.send(stale_message, ephemeral=True)
+                    return
                 is_ephemeral = _msg_is_ephemeral(interaction)
                 user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
                 demo_view = PersistentTimetableView(
@@ -1319,7 +1339,7 @@ class TimetableBotClient(discord.Client):
                     ),
                     embed=embed,
                 )
-                await asyncio.to_thread(self.db.mark_dm_pushed, uid, target_date)
+                await asyncio.to_thread(self.db.record_dm_delivery, fresh, target_date)
                 stats["sent"] += 1
             except (discord.Forbidden, discord.NotFound):
                 disabled = fresh and await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=True)

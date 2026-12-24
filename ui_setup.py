@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 from datetime import date
 from typing import Any
 
@@ -73,11 +74,13 @@ from timetable_parser import (
 )
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup_common import (
+    _OneShotConfirmation,
     _OwnerScopedModal,
     _OwnerScopedSubMenu,
     _ProfileChangeModal,
     StaleProfileError,
     current_profile,
+    timetable_revision,
     decode_json_attachment,
     _dashboard_for_user,
     _user_lang,
@@ -165,10 +168,23 @@ def _localize_modal_err(err_msg: str, lang: str) -> str:
     return s
 
 
+def can_try_demo(user: dict[str, Any] | None) -> bool:
+    return not user or not (
+        user.get("school_key") or user.get("managed_class_id") or user.get("calibration")
+        or _user_has_timetable(user)
+    )
+
+
 @atomic
-def apply_demo_profile(db: TimetableDB, user_id: str, *, language: str | None = None) -> dict[str, Any]:
-    """Load fictional example school + timetable into SQLite for instant 1-click trial."""
-    db.leave_managed_class(user_id)
+def apply_demo_profile(
+    db: TimetableDB, user_id: str, *, language: str | None = None, expected_revision: bytes | None = None,
+) -> dict[str, Any]:
+    """Only load a trial into an unconfigured profile, even after a delayed click."""
+    user = db.get_user(user_id)
+    if not can_try_demo(user) or (expected_revision is not None and timetable_revision(user) != expected_revision):
+        raise StaleProfileError
+    if user and user.get("language"):
+        language = None
     demo = load_example_template()
     school_key = "demo-example-school"
     # Keep the shared demo school anchored stably instead of shifting it on every trial click
@@ -1336,6 +1352,18 @@ class PasteAiJsonModal(_ProfileChangeModal):
         await handle_ui_error(self.db, interaction, error, source="PasteAiJsonModal")
 
 
+# Bound downloads as well as pdfplumber's working set. Never block the event loop
+# or queue attachments behind another user's parse.
+_PDF_SLOT = threading.Lock()
+
+
+def _pdf_finished(worker: asyncio.Future[Any]) -> None:
+    _PDF_SLOT.release()
+    # The interaction may have been cancelled while its worker was running.
+    if not worker.cancelled():
+        worker.exception()
+
+
 class UploadTimetablePdfModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
@@ -1502,29 +1530,9 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 ephemeral=True,
             )
             return
-        wait_s = self.cooldowns.check_and_touch(self.user_id, "pdf_parse", 12.0)
-        if wait_s > 0:
-            await interaction.response.send_message(
-                tr(lang, f"⏳ 請 `{wait_s}` 秒後再上傳 PDF。", f"⏳ Please wait `{wait_s}`s before uploading another PDF."),
-                ephemeral=True,
-            )
+        parsed = await self._read_pdf(interaction, att, lang)
+        if parsed is None:
             return
-
-        await interaction.response.defer()
-        raw_bytes = await att.read()
-        if len(raw_bytes) > MAX_PDF_BYTES:
-            await _finish_deferred_response(
-                interaction,
-                content=tr(
-                    lang,
-                    "⚠️ PDF 檔案超過 `2 MB` 上限，請只匯出課表那一頁再上傳！",
-                    "⚠️ PDF exceeds the `2 MB` limit. Please export only the timetable page.",
-                ),
-                embed=None,
-                view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
-            )
-            return
-        parsed = await asyncio.to_thread(parse_timetable_pdf, raw_bytes)
         if not parsed["ok"]:
             err_s = to_zh_hans(parsed["error"]) if lang == "zh-Hans" else parsed["error"]
             await _finish_deferred_response(
@@ -1566,6 +1574,57 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 embed=embed,
                 view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
             )
+
+    async def _read_pdf(
+        self, interaction: discord.Interaction, att: discord.Attachment, lang: str,
+    ) -> dict[str, Any] | None:
+        if not _PDF_SLOT.acquire(blocking=False):
+            await interaction.response.send_message(
+                tr(lang, "⏳ 正在處理另一份 PDF，請稍後再試。你的檔案尚未下載。",
+                   "⏳ Another PDF is being processed. Please retry shortly. Your file was not downloaded."),
+                ephemeral=True,
+            )
+            return None
+
+        worker = None
+        try:
+            wait_s = self.cooldowns.check_and_touch(self.user_id, "pdf_parse", 12.0)
+            if wait_s > 0:
+                await interaction.response.send_message(
+                    tr(lang, f"⏳ 請 `{wait_s}` 秒後再上傳 PDF。", f"⏳ Please wait `{wait_s}`s before uploading another PDF."),
+                    ephemeral=True,
+                )
+                return None
+
+            await interaction.response.defer()
+            try:
+                raw_bytes = await asyncio.wait_for(att.read(), timeout=30)
+            except asyncio.TimeoutError:
+                await _finish_deferred_response(
+                    interaction,
+                    content=tr(lang, "⚠️ PDF 下載逾時，請稍後再試。", "⚠️ PDF download timed out. Please try again."),
+                    view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+                )
+                return None
+            if len(raw_bytes) > MAX_PDF_BYTES:
+                await _finish_deferred_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        "⚠️ PDF 檔案超過 `2 MB` 上限，請只匯出課表那一頁再上傳！",
+                        "⚠️ PDF exceeds the `2 MB` limit. Please export only the timetable page.",
+                    ),
+                    view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+                )
+                return None
+
+            worker = asyncio.get_running_loop().run_in_executor(None, parse_timetable_pdf, raw_bytes)
+            worker.add_done_callback(_pdf_finished)
+            # Cancelling the interaction cannot interrupt a running parser thread.
+            return await asyncio.shield(worker)
+        finally:
+            if worker is None:
+                _PDF_SLOT.release()
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="UploadTimetablePdfModal")
@@ -2130,6 +2189,7 @@ class CalibrationView(discord.ui.View):
         school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
         cal_mode = (school or {}).get("calendar_mode", "offline")
         is_odd_even = (cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
+        self._revision = timetable_revision(user)
         has_calibration = bool(user and user.get("calibration"))
 
         set_day_btn = discord.ui.Button(
@@ -2198,9 +2258,14 @@ class CalibrationView(discord.ui.View):
 
     async def _on_reset(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        cur_user = self.db.get_user(self.user_id)
-        reset_src = "personal_cleared" if (cur_user and cur_user.get("managed_class_id")) else "personal"
-        self.db.update_user_calibration(self.user_id, None, source=reset_src)
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                cur_user = self.db.get_user(self.user_id)
+                reset_src = "personal_cleared" if (cur_user and cur_user.get("managed_class_id")) else "personal"
+                self.db.update_user_calibration(self.user_id, None, source=reset_src)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         msg = tr(lang, "✅ 已清除手動覆蓋，恢復跟隨學校原校曆！", "✅ Manual calibration cleared — back to original school calendar!")
         if self.from_setup:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -2220,35 +2285,29 @@ class CalibrationView(discord.ui.View):
         await handle_ui_error(self.db, interaction, error, source="CalibrationView")
 
 
-class ConfirmDeleteView(discord.ui.View):
+class ConfirmDeleteView(_OneShotConfirmation):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
-        super().__init__(timeout=120)
-        self.db = db
-        self.cooldowns = cooldowns
-        self.user_id = str(user_id)
-        self.lang = _user_lang(db, self.user_id)
+        super().__init__(db, cooldowns, user_id)
+        self._revision = db.deletion_revision(self.user_id)
         self.confirm_delete_btn.label = tr(self.lang, "⚠️ 確認徹底刪除我的全部資料", "⚠️ Permanently Delete All My Data")
         self.cancel_btn.label = tr(self.lang, "取消", "Cancel")
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if str(interaction.user.id) != self.user_id:
-            await interaction.response.send_message(
-                tr(self.lang, "只有本人可以操作自己的資料設定哦。", "Only the owner can manage their data."),
-                ephemeral=True,
-            )
-            return False
-        return True
-
     @discord.ui.button(label="⚠️ 確認徹底刪除我的全部資料", style=discord.ButtonStyle.danger)
     async def confirm_delete_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._claim(interaction):
+            return
         lang = _user_lang(self.db, self.user_id)
-        if str(interaction.user.id) != self.user_id:
+        with self.db.transaction():
+            stale = self.db.deletion_revision(self.user_id) != self._revision
+            if not stale:
+                stats = self.db.delete_user_data(self.user_id, delete_created_share_codes=True)
+        if stale:
             await interaction.response.send_message(
-                tr(lang, "只有本人可以刪除自己的資料哦。", "Only the owner can delete their data."),
+                tr(lang, "⚠️ 資料已變更，未刪除任何內容。請從 `/setup` 重新確認。",
+                   "⚠️ Your data changed. Nothing was deleted. Confirm again from `/setup`."),
                 ephemeral=True,
             )
             return
-        stats = self.db.delete_user_data(self.user_id, delete_created_share_codes=True)
         mc_line_zh = f"\n- 已解散你管理的託管班別：`{stats['deleted_managed_classes']}` 個（同學課表均保留）" if stats.get("deleted_managed_classes") else ""
         mc_line_en = f"\n- Disbanded managed class(es): `{stats['deleted_managed_classes']}` (classmates' data kept)" if stats.get("deleted_managed_classes") else ""
         await interaction.response.edit_message(
@@ -2271,13 +2330,9 @@ class ConfirmDeleteView(discord.ui.View):
 
     @discord.ui.button(label="取消", style=discord.ButtonStyle.secondary)
     async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        lang = _user_lang(self.db, self.user_id)
-        if str(interaction.user.id) != self.user_id:
-            await interaction.response.send_message(
-                tr(lang, "只有本人可以取消此操作哦。", "Only the owner can cancel this."),
-                ephemeral=True,
-            )
+        if not await self._claim(interaction):
             return
+        lang = _user_lang(self.db, self.user_id)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
             content=tr(lang, "已取消刪除操作，你的資料完好無損。", "Deletion cancelled — your data is safe."),
@@ -2303,6 +2358,11 @@ class DmPushSettingsView(discord.ui.View):
         self.lang = lang
         enabled = bool(user and user.get("dm_push_enabled"))
         cur_time = (user or {}).get("dm_push_time") or "21:00"
+
+        self._enabled = enabled
+        self._time = cur_time
+        self._revision = timetable_revision(user)
+        self._used = False
 
         toggle_btn = discord.ui.Button(
             label=(
@@ -2356,10 +2416,47 @@ class DmPushSettingsView(discord.ui.View):
             return False
         return True
 
+    def _matches(self, user: dict[str, Any] | None) -> bool:
+        return bool(
+            user and not self._used
+            and user["dm_push_enabled"] == self._enabled
+            and user["dm_push_time"] == self._time
+            and timetable_revision(user) == self._revision
+        )
+
+    def _stale_message(self) -> str:
+        return tr(self.lang, "⚠️ 提醒設定或課表已變更，請從 `/setup` 重新打開提醒設定。",
+                  "⚠️ Your reminders or timetable changed. Reopen reminder settings from `/setup`.")
+
+    def _save_settings(self, *, enabled: bool, chosen: str | None = None) -> tuple[dict[str, Any], bool]:
+        """Apply the displayed action and its delivery marker in one transaction."""
+        with self.db.transaction():
+            user = self.db.get_user(self.user_id)
+            if not self._matches(user):
+                raise StaleProfileError
+            updated = self.db.update_user_dm_push(self.user_id, enabled=enabled, push_time=chosen)
+            if updated is None:
+                raise StaleProfileError
+            skip_tonight = False
+            if enabled:
+                now = get_local_now()
+                today = now.date().isoformat()
+                slot = updated["dm_push_time"]
+                skip_tonight = now.strftime("%H:%M") > slot or (
+                    slot == self._time and updated["dm_last_pushed_date"] >= today
+                )
+                if skip_tonight:
+                    self.db.mark_dm_pushed(self.user_id, max(today, updated["dm_last_pushed_date"]))
+                elif chosen is not None and slot != self._time:
+                    self.db.mark_dm_pushed(self.user_id, "")
+        self._used = True
+        return updated, skip_tonight
+
     async def _on_toggle(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         user = self.db.get_user(self.user_id)
-        if user is None or not any((user.get("cycle_days") or {}).values()):
+        next_state = not self._enabled
+        if next_state and (user is None or not any((user.get("cycle_days") or {}).values())):
             await interaction.response.send_message(
                 tr(
                     lang,
@@ -2369,25 +2466,20 @@ class DmPushSettingsView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        next_state = not bool(user.get("dm_push_enabled"))
-        updated = self.db.update_user_dm_push(self.user_id, enabled=next_state)
-        if updated is None:
-            await interaction.response.send_message(
-                tr(lang, "⚠️ 找不到你的課表資料，請先執行 `/setup`！", "⚠️ Profile not found — please run `/setup` first!"),
-                ephemeral=True,
-            )
+        try:
+            updated, skip_tonight = self._save_settings(enabled=next_state)
+        except StaleProfileError:
+            await interaction.response.send_message(self._stale_message(), ephemeral=True)
             return
         extra_note = ""
         if next_state:
-            now_local = get_local_now()
-            if now_local.strftime("%H:%M") > updated["dm_push_time"]:
-                self.db.mark_dm_pushed(self.user_id, now_local.date().isoformat())
+            if skip_tonight:
                 extra_note = tr(
                     lang,
                     f"\n💡 今晚 `{updated['dm_push_time']}` 時段已過，將自明晚起自動推送；如需立即預覽可點「🧪 立即試發一次私訊」。",
                     f"\n💡 Tonight's `{updated['dm_push_time']}` slot has passed — pushes start tomorrow night (tap `🧪 Send Test DM` to preview now).",
                 )
-            if not user.get("school_key") or self.db.get_school(user["school_key"]) is None:
+            if not updated.get("school_key") or self.db.get_school(updated["school_key"]) is None:
                 extra_note += tr(
                     lang,
                     "\n⚠️ 你目前尚未綁定學校校曆，請返回主頁點「📅 校曆設定」，每晚推送才能辨識明天是 Day 幾哦！",
@@ -2421,28 +2513,23 @@ class DmPushSettingsView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        chosen = interaction.data["values"][0]  # type: ignore[index]
-        updated = self.db.update_user_dm_push(self.user_id, enabled=True, push_time=chosen)
-        if updated is None:
-            await interaction.response.send_message(
-                tr(
-                    lang,
-                    "請先匯入課表（或點示例體驗）後再設定時間哦！",
-                    "Please import a timetable before setting a DM time!",
-                ),
-                ephemeral=True,
-            )
+        values = (interaction.data or {}).get("values", [])
+        if not self._enabled or len(values) != 1 or values[0] not in DM_TIME_PRESETS:
+            await interaction.response.send_message(self._stale_message(), ephemeral=True)
             return
-        now_local = get_local_now()
-        if now_local.strftime("%H:%M") > chosen:
-            self.db.mark_dm_pushed(self.user_id, now_local.date().isoformat())
+        chosen = values[0]
+        try:
+            _, skip_tonight = self._save_settings(enabled=True, chosen=chosen)
+        except StaleProfileError:
+            await interaction.response.send_message(self._stale_message(), ephemeral=True)
+            return
+        if skip_tonight:
             note = tr(
                 lang,
                 f"（今晚 `{chosen}` 時段已過，將自明晚起自動推送；如需立即查看可點「🧪 立即試發一次私訊」）",
                 f" (tonight's `{chosen}` slot has passed — starts tomorrow night; tap `🧪 Send Test DM` to preview)",
             )
         else:
-            self.db.mark_dm_pushed(self.user_id, "")
             note = tr(
                 lang,
                 "（今晚就會按新時間推送；建議先點「🧪 立即試發一次私訊」確認 Discord 隱私允許收信）",
@@ -2467,6 +2554,9 @@ class DmPushSettingsView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        if not self._enabled or not self._matches(user):
+            await interaction.response.send_message(self._stale_message(), ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         payload, runtime_cfg = await asyncio.to_thread(
             build_user_schedule_payload,
@@ -2476,6 +2566,9 @@ class DmPushSettingsView(discord.ui.View):
             now_dt=get_local_now(),
             track_metrics=False,
         )
+        if not self._matches(self.db.get_user(self.user_id)):
+            await interaction.followup.send(self._stale_message(), ephemeral=True)
+            return
         if payload.get("kind") == "unconfigured":
             await interaction.followup.send(
                 tr(lang, "請先匯入課表後再測試私訊哦！", "Please import a timetable before sending a test DM!"),
@@ -2833,7 +2926,7 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         user = db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
         self.lang = lang
-        has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
+        self._revision = timetable_revision(user)
         has_timetable = _user_has_timetable(user)
 
         pdf_btn = discord.ui.Button(label=tr(lang, "📄 上傳 PDF", "📄 Upload PDF"), style=discord.ButtonStyle.primary, row=0)
@@ -2856,7 +2949,7 @@ class TimetableMenuView(_OwnerScopedSubMenu):
             edit_one_btn = discord.ui.Button(label=tr(lang, "📝 微調單節", "📝 Edit Day"), style=discord.ButtonStyle.secondary, row=1)
             edit_one_btn.callback = self._on_edit_single_lesson  # type: ignore[method-assign]
             self.add_item(edit_one_btn)
-        elif not has_school:
+        elif can_try_demo(user):
             demo_btn = discord.ui.Button(label=tr(lang, "✨ 體驗示例", "✨ Try Demo"), style=discord.ButtonStyle.secondary, row=1)
             demo_btn.callback = self._on_demo  # type: ignore[method-assign]
             self.add_item(demo_btn)
@@ -2914,7 +3007,11 @@ class TimetableMenuView(_OwnerScopedSubMenu):
 
     async def _on_demo(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        apply_demo_profile(self.db, self.user_id)
+        try:
+            apply_demo_profile(self.db, self.user_id, expected_revision=self._revision)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
             content=tr(

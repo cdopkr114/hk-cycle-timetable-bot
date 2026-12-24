@@ -9,6 +9,7 @@ Zero chat logs, real names, or student IDs are ever stored.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -1095,6 +1096,17 @@ class TimetableDB:
                         due.append(user_obj)
             return due
 
+    def record_dm_delivery(self, profile: dict[str, Any], target_date: str) -> None:
+        """A successful in-flight send only counts for its original profile and slot."""
+        with self.transaction() as cur:
+            cur.execute(
+                "UPDATE users SET dm_last_pushed_date = ? "
+                "WHERE discord_user_id = ? AND created_at = ? AND dm_push_time = ? "
+                "AND dm_push_enabled = 1 AND COALESCE(dm_last_pushed_date, '') < ?",
+                (target_date, profile["discord_user_id"], profile["created_at"],
+                 profile["dm_push_time"], target_date),
+            )
+
     def mark_dm_pushed(self, discord_user_id: str | int, local_date_iso: str) -> None:
         uid = str(discord_user_id)
         with self.transaction():
@@ -1768,6 +1780,24 @@ class TimetableDB:
             return cur.rowcount > 0
 
     # ---------- Privacy deletion ----------
+
+    def deletion_revision(self, discord_user_id: str | int) -> bytes:
+        """Fingerprint the scope of a pending account deletion without storing its data in a view."""
+        uid = str(discord_user_id)
+        with self._lock:
+            profile = self._conn.execute(
+                "SELECT * FROM users WHERE discord_user_id = ?", (uid,)
+            ).fetchone()
+            classes = self._conn.execute(
+                "SELECT class_id, version, join_code, join_count FROM managed_classes "
+                "WHERE manager_user_id = ? ORDER BY class_id", (uid,)
+            )
+            codes = self._conn.execute(
+                "SELECT code FROM share_codes WHERE creator_user_id = ? ORDER BY code", (uid,)
+            )
+            scope = (tuple(profile) if profile else None, [tuple(row) for row in classes],
+                     [row[0] for row in codes])
+            return hashlib.sha256(_json_dumps(scope).encode()).digest()
 
     def delete_user_data(
         self,
