@@ -73,11 +73,13 @@ from timetable_parser import (
 )
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup_common import (
+    _OneShotConfirmation,
     _OwnerScopedModal,
     _OwnerScopedSubMenu,
     _ProfileChangeModal,
     StaleProfileError,
     current_profile,
+    timetable_revision,
     decode_json_attachment,
     _dashboard_for_user,
     _user_lang,
@@ -2130,6 +2132,7 @@ class CalibrationView(discord.ui.View):
         school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
         cal_mode = (school or {}).get("calendar_mode", "offline")
         is_odd_even = (cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
+        self._revision = timetable_revision(user)
         has_calibration = bool(user and user.get("calibration"))
 
         set_day_btn = discord.ui.Button(
@@ -2198,9 +2201,14 @@ class CalibrationView(discord.ui.View):
 
     async def _on_reset(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        cur_user = self.db.get_user(self.user_id)
-        reset_src = "personal_cleared" if (cur_user and cur_user.get("managed_class_id")) else "personal"
-        self.db.update_user_calibration(self.user_id, None, source=reset_src)
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                cur_user = self.db.get_user(self.user_id)
+                reset_src = "personal_cleared" if (cur_user and cur_user.get("managed_class_id")) else "personal"
+                self.db.update_user_calibration(self.user_id, None, source=reset_src)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         msg = tr(lang, "✅ 已清除手動覆蓋，恢復跟隨學校原校曆！", "✅ Manual calibration cleared — back to original school calendar!")
         if self.from_setup:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -2220,35 +2228,29 @@ class CalibrationView(discord.ui.View):
         await handle_ui_error(self.db, interaction, error, source="CalibrationView")
 
 
-class ConfirmDeleteView(discord.ui.View):
+class ConfirmDeleteView(_OneShotConfirmation):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
-        super().__init__(timeout=120)
-        self.db = db
-        self.cooldowns = cooldowns
-        self.user_id = str(user_id)
-        self.lang = _user_lang(db, self.user_id)
+        super().__init__(db, cooldowns, user_id)
+        self._revision = db.deletion_revision(self.user_id)
         self.confirm_delete_btn.label = tr(self.lang, "⚠️ 確認徹底刪除我的全部資料", "⚠️ Permanently Delete All My Data")
         self.cancel_btn.label = tr(self.lang, "取消", "Cancel")
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if str(interaction.user.id) != self.user_id:
-            await interaction.response.send_message(
-                tr(self.lang, "只有本人可以操作自己的資料設定哦。", "Only the owner can manage their data."),
-                ephemeral=True,
-            )
-            return False
-        return True
-
     @discord.ui.button(label="⚠️ 確認徹底刪除我的全部資料", style=discord.ButtonStyle.danger)
     async def confirm_delete_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._claim(interaction):
+            return
         lang = _user_lang(self.db, self.user_id)
-        if str(interaction.user.id) != self.user_id:
+        with self.db.transaction():
+            stale = self.db.deletion_revision(self.user_id) != self._revision
+            if not stale:
+                stats = self.db.delete_user_data(self.user_id, delete_created_share_codes=True)
+        if stale:
             await interaction.response.send_message(
-                tr(lang, "只有本人可以刪除自己的資料哦。", "Only the owner can delete their data."),
+                tr(lang, "⚠️ 資料已變更，未刪除任何內容。請從 `/setup` 重新確認。",
+                   "⚠️ Your data changed. Nothing was deleted. Confirm again from `/setup`."),
                 ephemeral=True,
             )
             return
-        stats = self.db.delete_user_data(self.user_id, delete_created_share_codes=True)
         mc_line_zh = f"\n- 已解散你管理的託管班別：`{stats['deleted_managed_classes']}` 個（同學課表均保留）" if stats.get("deleted_managed_classes") else ""
         mc_line_en = f"\n- Disbanded managed class(es): `{stats['deleted_managed_classes']}` (classmates' data kept)" if stats.get("deleted_managed_classes") else ""
         await interaction.response.edit_message(
@@ -2271,13 +2273,9 @@ class ConfirmDeleteView(discord.ui.View):
 
     @discord.ui.button(label="取消", style=discord.ButtonStyle.secondary)
     async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        lang = _user_lang(self.db, self.user_id)
-        if str(interaction.user.id) != self.user_id:
-            await interaction.response.send_message(
-                tr(lang, "只有本人可以取消此操作哦。", "Only the owner can cancel this."),
-                ephemeral=True,
-            )
+        if not await self._claim(interaction):
             return
+        lang = _user_lang(self.db, self.user_id)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
             content=tr(lang, "已取消刪除操作，你的資料完好無損。", "Deletion cancelled — your data is safe."),

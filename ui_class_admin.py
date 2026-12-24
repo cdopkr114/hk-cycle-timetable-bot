@@ -40,6 +40,7 @@ from schedule_engine import (
 )
 from ui_embeds import build_class_admin_embed
 from ui_setup_common import (
+    _OneShotConfirmation,
     _OwnerScopedModal,
     _OwnerScopedSubMenu,
     _ProfileChangeModal,
@@ -604,35 +605,28 @@ class ImportClassPackModal(_ProfileChangeModal):
         await handle_ui_error(self.db, interaction, error, source="ImportClassPackModal")
 
 
-class ConfirmDisbandClassView(discord.ui.View):
+class ConfirmDisbandClassView(_OneShotConfirmation):
     """Two-step confirmation before disbanding a managed class (members keep personal timetables)."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str, class_id: str) -> None:
-        super().__init__(timeout=120)
-        self.db = db
-        self.cooldowns = cooldowns
-        self.user_id = str(user_id)
+        super().__init__(db, cooldowns, user_id)
         self.class_id = class_id
-        self.lang = _user_lang(db, self.user_id)
-        self._version = (db.get_managed_class(class_id) or {}).get("version")
+        self._revision = self._class_revision(db.get_managed_class(class_id))
         self.confirm_btn.label = tr(self.lang, "⚠️ 確認解散同步（保留同學課表）", "⚠️ Confirm Disband (Keep Data)")
         self.cancel_btn.label = tr(self.lang, "取消", "Cancel")
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if str(interaction.user.id) != self.user_id:
-            await interaction.response.send_message(
-                tr(self.lang, "只有班別管理者本人可以操作哦。", "Only the class manager can do this."),
-                ephemeral=True,
-            )
-            return False
-        return True
+    @staticmethod
+    def _class_revision(cls: dict[str, Any] | None) -> tuple[Any, ...]:
+        return tuple((cls or {}).get(key) for key in ("version", "join_code", "join_count"))
 
     @discord.ui.button(label="⚠️ 確認解散同步（保留同學課表）", style=discord.ButtonStyle.danger)
     async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._claim(interaction):
+            return
         lang = _user_lang(self.db, self.user_id)
         with self.db.transaction():
             current = self.db.get_managed_class(self.class_id)
-            stale = current is None or current["version"] != self._version
+            stale = current is None or self._class_revision(current) != self._revision
             res = None if stale else self.db.disband_managed_class(self.class_id, self.user_id)
         if stale:
             await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
@@ -656,6 +650,8 @@ class ConfirmDisbandClassView(discord.ui.View):
 
     @discord.ui.button(label="取消", style=discord.ButtonStyle.secondary)
     async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._claim(interaction):
+            return
         lang = _user_lang(self.db, self.user_id)
         role, metrics = resolve_class_console_state(self.db, self.user_id)
         await interaction.response.edit_message(

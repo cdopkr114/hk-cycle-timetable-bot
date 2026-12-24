@@ -9,6 +9,7 @@ Zero chat logs, real names, or student IDs are ever stored.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -1768,6 +1769,24 @@ class TimetableDB:
             return cur.rowcount > 0
 
     # ---------- Privacy deletion ----------
+
+    def deletion_revision(self, discord_user_id: str | int) -> bytes:
+        """Fingerprint the scope of a pending account deletion without storing its data in a view."""
+        uid = str(discord_user_id)
+        with self._lock:
+            profile = self._conn.execute(
+                "SELECT * FROM users WHERE discord_user_id = ?", (uid,)
+            ).fetchone()
+            classes = self._conn.execute(
+                "SELECT class_id, version, join_code, join_count FROM managed_classes "
+                "WHERE manager_user_id = ? ORDER BY class_id", (uid,)
+            )
+            codes = self._conn.execute(
+                "SELECT code FROM share_codes WHERE creator_user_id = ? ORDER BY code", (uid,)
+            )
+            scope = (tuple(profile) if profile else None, [tuple(row) for row in classes],
+                     [row[0] for row in codes])
+            return hashlib.sha256(_json_dumps(scope).encode()).digest()
 
     def delete_user_data(
         self,
