@@ -327,6 +327,24 @@ def _dashboard_for_user(
     return build_setup_dashboard_embed(user, school, lang_override=lang_override), user
 
 
+class _OwnerScopedModal(discord.ui.Modal):
+    """Expire abandoned forms and check ownership before dispatching on_submit."""
+    user_id: str
+
+    def __init__(self, *, title: str) -> None:
+        super().__init__(title=title, timeout=1800)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if str(interaction.user.id) == str(self.user_id):
+            return True
+        await interaction.response.send_message(
+            tr(resolve_locale_lang(interaction), "這份表單屬於其他同學，請自行重新開啟。",
+               "This form belongs to another user. Please open your own."),
+            ephemeral=True,
+        )
+        return False
+
+
 class _OwnerScopedSubMenu(discord.ui.View):
     def __init__(
         self,

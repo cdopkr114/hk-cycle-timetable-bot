@@ -40,7 +40,9 @@ from schedule_engine import (
 )
 from ui_embeds import build_class_admin_embed
 from ui_setup_common import (
+    _OwnerScopedModal,
     _OwnerScopedSubMenu,
+    editor_context,
     _user_lang,
     clamp_content,
     edit_or_send_modal_response,
@@ -50,7 +52,10 @@ from ui_setup_common import (
 
 MAX_CLASS_PACK_BYTES = 512 * 1024
 
+_STALE_FORM = "班別或課表已變更，請重新開啟 `/class` 後再試。"
+
 _EN_SYNC_ERROR_MAP: tuple[tuple[str, str], ...] = (
+    (_STALE_FORM, "Class or timetable changed. Reopen `/class` and try again."),
     ("尚未建立個人課表", "No personal timetable yet. Please finish `/setup` first."),
     ("尚未匯入任何班別課表", "No class timetable imported yet — cannot publish a class template."),
     ("找不到指定的託管班別", "Managed class not found."),
@@ -126,7 +131,7 @@ def resolve_class_console_state(
     return "none", None
 
 
-class ClassPublishNoteModal(discord.ui.Modal):
+class ClassPublishNoteModal(_OwnerScopedModal):
     """Publish v1 or push vN+1 class timetable update with optional change note."""
 
     def __init__(
@@ -150,6 +155,8 @@ class ClassPublishNoteModal(discord.ui.Modal):
         self.class_id = class_id
         self.lang = lang
 
+        self._draft = self._draft_state()
+
         self.note_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
             placeholder=tr(
@@ -167,6 +174,25 @@ class ClassPublishNoteModal(discord.ui.Modal):
             )
         )
 
+    def _draft_state(self) -> tuple[Any, ...]:
+        user = self.db.get_user(self.user_id) or {}
+        return editor_context(user) + tuple(user.get(k) for k in (
+            "homeroom", "raw_class_template", "cycle_days", "bell_schedule", "subjects", "calibration",
+        ))
+
+    def _publish(self, note: str) -> dict[str, Any]:
+        # Validate and publish under the same lock. A stale Create modal must
+        # never fall through to the service's implicit update of an existing class.
+        with self.db.transaction():
+            if self._draft != self._draft_state():
+                raise ValueError(_STALE_FORM)
+            if not self.class_id and (self.db.list_managed_classes_by_manager(self.user_id)
+                                      or (self.db.get_user(self.user_id) or {}).get("managed_class_id")):
+                raise ValueError(_STALE_FORM)
+            return publish_class_from_manager(
+                self.db, self.user_id, class_id=self.class_id, change_note=note,
+            )
+
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_publish", 8.0, lang)
@@ -174,13 +200,7 @@ class ClassPublishNoteModal(discord.ui.Modal):
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
         try:
-            res = await asyncio.to_thread(
-                publish_class_from_manager,
-                self.db,
-                self.user_id,
-                class_id=self.class_id,
-                change_note=self.note_input.value.strip(),
-            )
+            res = await asyncio.to_thread(self._publish, self.note_input.value.strip())
         except (ValueError, PermissionError) as err:
             await interaction.response.send_message(
                 f"⚠️ {_localize_sync_error(str(err), lang)}",
@@ -220,7 +240,7 @@ class ClassPublishNoteModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="ClassPublishNoteModal")
 
 
-class ClassCalibrationModal(discord.ui.Modal):
+class ClassCalibrationModal(_OwnerScopedModal):
     """Broadcast a class-wide typhoon/rainstorm calibration (or leave blank to reset)."""
 
     def __init__(
@@ -241,6 +261,7 @@ class ClassCalibrationModal(discord.ui.Modal):
         self.lang = lang
 
         cls = db.get_managed_class(class_id)
+        self._version = (cls or {}).get("version")
         school = db.get_school(cls["school_key"]) if (cls and cls.get("school_key")) else None
         self.cal_mode = (school or {}).get("calendar_mode", "offline")
         self.is_odd_even = (self.cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
@@ -295,6 +316,13 @@ class ClassCalibrationModal(discord.ui.Modal):
                     component=self.suspended_input,
                 )
             )
+
+    def _publish(self, calibration: dict[str, Any] | None) -> dict[str, Any]:
+        with self.db.transaction():
+            current = self.db.get_managed_class(self.class_id)
+            if not current or current["version"] != self._version:
+                raise ValueError(_STALE_FORM)
+            return publish_class_calibration(self.db, self.user_id, self.class_id, calibration)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
@@ -386,13 +414,7 @@ class ClassCalibrationModal(discord.ui.Modal):
             return
 
         try:
-            res = await asyncio.to_thread(
-                publish_class_calibration,
-                self.db,
-                self.user_id,
-                self.class_id,
-                calibration,
-            )
+            res = await asyncio.to_thread(self._publish, calibration)
         except (ValueError, PermissionError) as err:
             await interaction.response.send_message(
                 f"⚠️ {_localize_sync_error(str(err), lang)}",
@@ -431,7 +453,7 @@ class ClassCalibrationModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="ClassCalibrationModal")
 
 
-class JoinClassCodeModal(discord.ui.Modal):
+class JoinClassCodeModal(_OwnerScopedModal):
     """Redeem a CLS-XXXXXX join code directly from the /class console."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
@@ -504,7 +526,7 @@ class JoinClassCodeModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="JoinClassCodeModal")
 
 
-class ImportClassPackModal(discord.ui.Modal):
+class ImportClassPackModal(_OwnerScopedModal):
     """Upload a zero-PII b2c2b_class_pack_v1 .json file to deploy a managed class immediately."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
@@ -602,6 +624,7 @@ class ConfirmDisbandClassView(discord.ui.View):
         self.user_id = str(user_id)
         self.class_id = class_id
         self.lang = _user_lang(db, self.user_id)
+        self._version = (db.get_managed_class(class_id) or {}).get("version")
         self.confirm_btn.label = tr(self.lang, "⚠️ 確認解散同步（保留同學課表）", "⚠️ Confirm Disband (Keep Data)")
         self.cancel_btn.label = tr(self.lang, "取消", "Cancel")
 
@@ -617,7 +640,13 @@ class ConfirmDisbandClassView(discord.ui.View):
     @discord.ui.button(label="⚠️ 確認解散同步（保留同學課表）", style=discord.ButtonStyle.danger)
     async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         lang = _user_lang(self.db, self.user_id)
-        res = self.db.disband_managed_class(self.class_id, self.user_id)
+        with self.db.transaction():
+            current = self.db.get_managed_class(self.class_id)
+            stale = current is None or current["version"] != self._version
+            res = None if stale else self.db.disband_managed_class(self.class_id, self.user_id)
+        if stale:
+            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            return
         if res is None:
             await interaction.response.send_message(
                 tr(lang, "⚠️ 找不到該班別或無權解散。", "⚠️ Class not found or unauthorized."),
@@ -728,7 +757,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
     async def _on_copy_code(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         cls = self.db.get_managed_class(self.class_id)
-        if cls is None:
+        if cls is None or cls["manager_user_id"] != self.user_id:
             await interaction.response.send_message(tr(lang, "⚠️ 找不到該班別。", "⚠️ Class not found."), ephemeral=True)
             return
         await interaction.response.send_message(
