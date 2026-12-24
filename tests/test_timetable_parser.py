@@ -24,6 +24,10 @@ def _build_minimal_pdf_with_text(lines: list[str]) -> bytes:
         else:
             content_ops.append(f"0 -14 Td ({escaped}) Tj")
     content_ops.append("ET")
+    return _build_single_page_pdf(content_ops)
+
+
+def _build_single_page_pdf(content_ops: list[str]) -> bytes:
     stream_bytes = "\n".join(content_ops).encode("latin-1", errors="replace")
 
     objects = [

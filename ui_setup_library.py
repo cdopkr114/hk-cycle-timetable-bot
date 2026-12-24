@@ -20,7 +20,13 @@ from calendar_parser import (
 from db import CooldownManager, TimetableDB, infer_academic_year
 from i18n import to_zh_hans, tr
 from ui_setup_common import (
+    _OwnerScopedModal,
+    StaleProfileError,
+    current_profile,
+    reject_stale_edit,
+    timetable_revision,
     _OwnerScopedSubMenu,
+    decode_json_attachment,
     _dashboard_for_user,
     _user_lang,
     clamp_content,
@@ -84,7 +90,7 @@ def build_snapshot_preview_text(
     return clamp_content("\n".join(lines), 1950)
 
 
-class CalendarSearchModal(discord.ui.Modal):
+class CalendarSearchModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(title=tr(lang, "🔎 搜尋本校現成校曆快照", "🔎 Search School Calendar Library")[:45])
@@ -165,7 +171,7 @@ class CalendarSearchModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="CalendarSearchModal")
 
 
-class PasteCalendarJsonModal(discord.ui.Modal):
+class PasteCalendarJsonModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(title=tr(lang, "📥 貼上校曆 AI JSON（含星期交叉校驗）", "📥 Paste Calendar JSON")[:45])
@@ -249,7 +255,7 @@ class PasteCalendarJsonModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="PasteCalendarJsonModal")
 
 
-class UploadCalendarJsonModal(discord.ui.Modal):
+class UploadCalendarJsonModal(_OwnerScopedModal):
     """File upload modal for large school calendar JSON files (> 4000 chars)."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
@@ -319,7 +325,9 @@ class UploadCalendarJsonModal(discord.ui.Modal):
             except discord.HTTPException:
                 await interaction.followup.send(too_big, ephemeral=is_ephemeral)
             return
-        raw_txt = raw_bytes.decode("utf-8-sig", errors="replace")
+        raw_txt = await decode_json_attachment(interaction, raw_bytes, lang)
+        if raw_txt is None:
+            return
         file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         res = validate_calendar_json_with_weekday_crosscheck(
             raw_txt,
@@ -380,6 +388,7 @@ class CalendarSnapshotPickerView(discord.ui.View):
         self.db = db
         self.cooldowns = cooldowns
         self.user_id = str(user_id)
+        self._revision = timetable_revision(db.get_user(user_id))
         lang = _user_lang(db, self.user_id)
         self.lang = lang
         self.back_lib_btn.label = tr(lang, "⬅️ 返回校曆庫", "⬅️ Cal Library")
@@ -446,6 +455,12 @@ class CalendarSnapshotPickerView(discord.ui.View):
                     )[:100],
                 )
             )
+        self._options: dict[str, str] = {}
+        for index, option in enumerate(options):
+            original = option.value
+            if len(original) > 100:
+                option.value = f"entry:{index}"
+            self._options[option.value] = original
         sel = discord.ui.Select(
             placeholder=tr(lang, "選擇貴校已收錄的校曆一秒綁定...", "Choose a school calendar to bind instantly..."),
             options=options,
@@ -461,10 +476,22 @@ class CalendarSnapshotPickerView(discord.ui.View):
         if str(interaction.user.id) != self.user_id:
             await interaction.response.send_message(tr(lang, "只有本人可以操作哦。", "Only the owner can use this."), ephemeral=True)
             return
-        picked = str(interaction.data["values"][0])  # type: ignore[index]
+        values = (interaction.data or {}).get("values") or []
+        if len(values) != 1 or values[0] not in self._options:
+            await reject_stale_edit(interaction, lang)
+            return
+        picked = self._options[values[0]]
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                if picked.startswith("ics:"):
+                    bound = self.db.bind_existing_school(self.user_id, picked[4:])
+                else:
+                    adopted = self.db.adopt_calendar_snapshot(self.user_id, picked)
+                self._revision = timetable_revision(self.db.get_user(self.user_id))
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         if picked.startswith("ics:"):
-            s_key = picked[4:]
-            bound = self.db.bind_existing_school(self.user_id, s_key)
             if bound is None:
                 await interaction.response.send_message(
                     tr(lang, "⚠️ 找不到該學校校曆。", "⚠️ School calendar not found."),
@@ -519,7 +546,6 @@ class CalendarSnapshotPickerView(discord.ui.View):
                 view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
             )
             return
-        adopted = self.db.adopt_calendar_snapshot(self.user_id, picked)
         if adopted is None:
             await interaction.response.send_message(
                 tr(lang, "⚠️ 找不到該校曆快照。", "⚠️ Calendar snapshot not found."),
@@ -587,9 +613,10 @@ class SnapshotPreviewConfirmView(discord.ui.View):
         self.db = db
         self.cooldowns = cooldowns
         self.user_id = str(user_id)
+        self._revision = timetable_revision(db.get_user(user_id))
         self.draft = draft
         self.existing_match = existing_match
-        self._published = False
+        self._consumed = False
         lang = _user_lang(db, self.user_id)
         self.lang = lang
         self.confirm_publish_btn.label = tr(lang, "✅ 核對無誤，存入本校資料庫並套用", "✅ Verified — Save & Apply")
@@ -614,7 +641,15 @@ class SnapshotPreviewConfirmView(discord.ui.View):
         if str(interaction.user.id) != self.user_id or self.existing_match is None:
             await interaction.response.send_message(tr(lang, "只有本人可以確認哦。", "Only the owner can confirm."), ephemeral=True)
             return
-        adopted = self.db.adopt_calendar_snapshot(self.user_id, self.existing_match["snapshot_id"])
+        if self._consumed:
+            await reject_stale_edit(interaction, lang)
+            return
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                adopted = self.db.adopt_calendar_snapshot(self.user_id, self.existing_match["snapshot_id"])
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         if adopted is None:
             await interaction.response.send_message(
                 tr(
@@ -625,6 +660,7 @@ class SnapshotPreviewConfirmView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        self._consumed = True
         snap, _ = adopted
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
@@ -645,27 +681,29 @@ class SnapshotPreviewConfirmView(discord.ui.View):
         if str(interaction.user.id) != self.user_id:
             await interaction.response.send_message(tr(lang, "只有本人可以確認哦。", "Only the owner can confirm."), ephemeral=True)
             return
-        if self._published:
-            await interaction.response.send_message(
-                tr(lang, "此校曆草稿已經儲存。", "This calendar draft has already been saved."), ephemeral=True,
-            )
+        if self._consumed:
+            await reject_stale_edit(interaction, lang)
             return
-        with self.db.transaction():
-            snap = self.db.create_calendar_snapshot(
-                school_name=self.draft["school_name"],
-                academic_year=self.draft["academic_year"],
-                calendar_payload=self.draft["calendar_payload"],
-                calendar_mode=self.draft["calendar_mode"],
-                cycle_length=int(self.draft["cycle_length"]),
-                source_url=self.draft.get("source_url", ""),
-                source_sha256=self.draft.get("source_sha256", ""),
-                creator_user_id=self.user_id,
-                initial_adopt_count=0,
-            )
-            adopted = self.db.adopt_calendar_snapshot(self.user_id, snap["snapshot_id"])
-            if adopted is None:
-                raise RuntimeError("New calendar snapshot could not be applied")
-        self._published = True
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                snap = self.db.create_calendar_snapshot(
+                    school_name=self.draft["school_name"],
+                    academic_year=self.draft["academic_year"],
+                    calendar_payload=self.draft["calendar_payload"],
+                    calendar_mode=self.draft["calendar_mode"],
+                    cycle_length=int(self.draft["cycle_length"]),
+                    source_url=self.draft.get("source_url", ""),
+                    source_sha256=self.draft.get("source_sha256", ""),
+                    creator_user_id=self.user_id,
+                    initial_adopt_count=0,
+                )
+                adopted = self.db.adopt_calendar_snapshot(self.user_id, snap["snapshot_id"])
+                if adopted is None:
+                    raise RuntimeError("New calendar snapshot could not be applied")
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
+        self._consumed = True
         snap, _ = adopted
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
@@ -686,6 +724,10 @@ class SnapshotPreviewConfirmView(discord.ui.View):
         if str(interaction.user.id) != self.user_id:
             await interaction.response.send_message(tr(lang, "只有本人可以操作哦。", "Only the owner can use this."), ephemeral=True)
             return
+        if self._consumed:
+            await reject_stale_edit(interaction, lang)
+            return
+        self._consumed = True
         await interaction.response.edit_message(
             content=tr(lang, "已取消儲存校曆草稿。", "Cancelled saving calendar draft."),
             embed=None,

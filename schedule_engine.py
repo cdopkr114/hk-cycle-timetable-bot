@@ -36,6 +36,7 @@ from hk_holidays import (
     normalize_subject_code_base,
     resolve_day_tip,
 )
+from cycle_labels import ROMAN_PATTERN, chinese_day_number
 from i18n import localize_event_text, normalize_lang, to_zh_hans, tr, weekday_name
 from ics_utils import (
     COMPRESSED_KEYWORDS,
@@ -1671,19 +1672,12 @@ def _build_payload_with_cal(
         if m_day:
             day_num_q = int(m_day.group(1))
         else:
-            m_zh_d = re.fullmatch(r"第\s*([1-9]\d?|[一二三四五六七八九十])\s*[日天]", custom_q)
-            if m_zh_d:
-                tok_z = m_zh_d.group(1)
-                zh_num_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-                day_num_q = int(tok_z) if tok_z.isdigit() else zh_num_map.get(tok_z)
-            else:
-                m_rom_d = re.fullmatch(r"(?:cycle\s*day\s*|day\s*)(viii|vii|vi|iv|ix|iii|ii|i|v|x)", q_low)
-                if m_rom_d:
-                    day_num_q = ROMAN_DAY_MAP.get(m_rom_d.group(1).upper())
-                else:
-                    m_let_d = re.fullmatch(r"(?:cycle\s*day\s*|day\s*)([a-h])", q_low)
-                    if m_let_d:
-                        day_num_q = LETTER_DAY_MAP.get(m_let_d.group(1).upper())
+            day_num_q = chinese_day_number(custom_q)
+            if day_num_q is None:
+                marker = re.fullmatch(rf"(?:cycle\s*day|day)\s*({ROMAN_PATTERN}|[a-h])", q_low, re.I)
+                if marker:
+                    token = marker.group(1).upper()
+                    day_num_q = ROMAN_DAY_MAP.get(token) or LETTER_DAY_MAP.get(token)
 
         if day_num_q is not None:
             day_num = day_num_q

@@ -166,8 +166,18 @@ class TimetableDB:
             self.db_path = p
             self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-        if not self._is_special_uri:
+        try:
+            # SQLite resolves URI escapes, query parameters and in-memory modes.
+            # A file: URI may still refer to the live file in the rotation directory.
+            filename = self._conn.execute("PRAGMA database_list").fetchone()["file"]
+            self._file_backed = bool(filename)
+            if self._file_backed and self._is_special_uri:
+                self.db_path = Path(filename)
+            self._init_schema()
+        except BaseException:
+            self._conn.close()
+            raise
+        if self._file_backed:
             for p_item in (
                 self.db_path,
                 Path(f"{self.db_path}-wal"),
@@ -180,13 +190,16 @@ class TimetableDB:
                     pass
 
     def _init_schema(self) -> None:
-        with self._lock:
+        # executescript starts outside a transaction. Begin inside the script
+        # so a failure in a later ALTER/INDEX rolls back the entire migration.
+        with self._lock, self._conn:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
             cur.execute("PRAGMA foreign_keys=ON;")
             cur.execute("PRAGMA busy_timeout=5000;")
             cur.executescript(
                 """
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS schools (
                     school_key TEXT PRIMARY KEY,
                     name TEXT NOT NULL DEFAULT '',
@@ -305,7 +318,6 @@ class TimetableDB:
                 legacy_cnt = int(cur.execute("SELECT COUNT(*) FROM ai_usage_log").fetchone()[0])
                 if legacy_cnt == 0:
                     cur.execute("DROP TABLE ai_usage_log")
-            self._conn.commit()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Cursor]:
@@ -1900,7 +1912,7 @@ class TimetableDB:
             try:
                 if path.is_symlink() or not path.is_file():
                     continue
-                if not self._is_special_uri and path.samefile(self.db_path):
+                if self._file_backed and path.samefile(self.db_path):
                     continue
             except OSError:
                 continue
@@ -1923,6 +1935,13 @@ class TimetableDB:
 
     def backup_to(self, dest_dir: Path | str | None = None, *, keep_count: int = 7) -> Path:
         """Create a consistent 0600 online SQLite backup snapshot atomically without stalling the event loop."""
+        if self._is_special_uri:
+            # Copying the same connection during a write would wait forever
+            # for the calling thread to commit. Keep a consistent lock order.
+            with self._lock, self._backup_lock:
+                if self._conn.in_transaction:
+                    raise RuntimeError("Cannot back up the writing connection during a transaction")
+                return self._create_backup(dest_dir, keep_count)
         with self._backup_lock:
             return self._create_backup(dest_dir, keep_count)
 
@@ -1947,7 +1966,7 @@ class TimetableDB:
         dst_conn: sqlite3.Connection | None = None
         try:
             dst_conn = sqlite3.connect(str(tmp_path))
-            if not self._is_special_uri and self.db_path.exists():
+            if not self._is_special_uri:
                 # Separate read-only connection allows WAL snapshot copy without blocking main self._lock
                 src_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
                 src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0)
@@ -1955,6 +1974,11 @@ class TimetableDB:
             else:
                 with self._lock:
                     self._conn.backup(dst_conn)
+            # A backup inherits WAL mode. Make the standalone snapshot readable
+            # without creating -wal/-shm files, leaving the live journal untouched.
+            mode = dst_conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+            if mode != "delete":
+                raise sqlite3.OperationalError("Cannot finalize standalone backup")
             dst_conn.close()
             dst_conn = None
             if src_conn is not None:
@@ -1988,6 +2012,9 @@ class TimetableDB:
             existing = sorted(previous, key=_backup_sort_key, reverse=True)
             for stale in existing[keep_count - 1:]:
                 try:
+                    # An opened/restored snapshot may still have uncheckpointed data.
+                    if any(os.path.lexists(f"{stale}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
+                        continue
                     stale.unlink()
                 except OSError:
                     pass

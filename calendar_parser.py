@@ -14,6 +14,7 @@ import urllib.parse
 from datetime import date, timedelta
 from typing import Any
 
+from cycle_labels import ROMAN_PATTERN, chinese_day_number
 from db import infer_academic_year
 from i18n import normalize_lang, to_zh_hans
 from json_import import load_import_json
@@ -44,18 +45,14 @@ def _parse_cycle_day_value(raw: Any) -> int | None:
     )
     if m_num:
         return int(next(g for g in m_num.groups() if g is not None))
-    m_rom = re.fullmatch(r"(?:(?:c(?:ycle)?\s*)?\d{1,2}\s*[-/]\s*|(?:cycle\s*day\s*|day\s*))(viii|vii|vi|iv|ix|iii|ii|i|v|x)", s, re.I)
+    m_rom = re.fullmatch(rf"(?:(?:c(?:ycle)?\s*)?\d{{1,2}}\s*[-/]\s*|(?:cycle\s*day\s*|day\s*))({ROMAN_PATTERN})", s, re.I)
     if m_rom:
         return ROMAN_DAY_MAP.get(m_rom.group(1).upper())
     m_let = re.fullmatch(r"(?:cycle\s*day\s*|day\s*)([a-h])", s, re.I)
     if m_let:
         return LETTER_DAY_MAP.get(m_let.group(1).upper())
-    m_zh = re.fullmatch(r"第\s*([1-9]\d?|[一二三四五六七八九十])\s*[日天]", s)
-    if m_zh:
-        tok = m_zh.group(1)
-        zh_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-        return int(tok) if tok.isdigit() else zh_map.get(tok)
-    return None
+    return chinese_day_number(s)
+
 
 WEEKDAY_TOKEN_MAP: dict[str, int] = {
     "mon": 0,

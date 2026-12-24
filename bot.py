@@ -44,7 +44,7 @@ from ui_setup import (
     build_share_bot_payload,
     resolve_interaction_client_id,
 )
-from ui_setup_common import error_location, handle_ui_error, is_bot_dm, resolve_locale_lang
+from ui_setup_common import _OwnerScopedModal, error_location, handle_ui_error, is_bot_dm, resolve_locale_lang
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
     ("next_school", "下一個上課天（預設）", "🎒", "自動定位最近一個上課日（放學後自動切換下一天）"),
@@ -351,7 +351,7 @@ def _extract_card_cursor(message: Any) -> tuple[str, Any]:
     return "none", None
 
 
-class QuickLookupModal(discord.ui.Modal):
+class QuickLookupModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(title=tr(lang, "🔎 查詢指定日期或循環日", "🔎 Lookup Date or Cycle Day")[:45])
@@ -667,6 +667,9 @@ class TimetableBotClient(discord.Client):
         self._bg_task: asyncio.Task[Any] | None = None
         self._dm_task: asyncio.Task[Any] | None = None
         self._dm_dispatch_lock = asyncio.Lock()
+        self._setup_lock = asyncio.Lock()
+        self._shutdown_lock = asyncio.Lock()
+        self._stopping = False
         self._register_commands()
 
     def _is_channel_allowed(self, interaction: discord.Interaction) -> bool:
@@ -1216,6 +1219,18 @@ class TimetableBotClient(discord.Client):
                     print(f"⚠️ Daily backup warning ({type(bk_err).__name__}) {error_location(bk_err)}", file=sys.stderr)
             await asyncio.sleep(6 * 3600)
 
+    def _record_unsent_dm(self, profile: dict[str, Any], target_date: str, *, disable: bool) -> bool:
+        """Do not apply a stale skip or delivery failure to a newly edited profile."""
+        uid = profile["discord_user_id"]
+        with self.db.transaction():
+            if self.db.get_user(uid) != profile:
+                return False
+            if disable:
+                self.db.update_user_dm_push(uid, enabled=False)
+            else:
+                self.db.mark_dm_pushed(uid, target_date)
+            return True
+
     async def dispatch_due_dm_pushes(self, now_dt: datetime | None = None) -> dict[str, int]:
         """Deliver nightly tomorrow-school-day timetable cards to users whose HKT push time is due."""
         async with self._dm_dispatch_lock:
@@ -1233,7 +1248,7 @@ class TimetableBotClient(discord.Client):
 
         stats = {"sent": 0, "skipped": 0, "forbidden_disabled": 0, "errors": 0}
         for u in due_users:
-            if self.is_closed():
+            if self._stopping or self.is_closed():
                 break
             uid = str(u["discord_user_id"])
             target_date = str(u.get("_push_target_date") or local_date_iso)
@@ -1243,13 +1258,14 @@ class TimetableBotClient(discord.Client):
                     and (profile.get("dm_last_pushed_date") or "") < target
                 )
 
+            fresh = None
             try:
                 fresh = await asyncio.to_thread(self.db.get_user, uid)
                 if not fresh or not still_due(fresh):
                     stats["skipped"] += 1
                     continue
                 if not any((fresh.get("cycle_days") or {}).values()):
-                    await asyncio.to_thread(self.db.mark_dm_pushed, uid, target_date)
+                    await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=False)
                     stats["skipped"] += 1
                     continue
 
@@ -1274,15 +1290,15 @@ class TimetableBotClient(discord.Client):
                     or payload.get("not_found")
                     or not info.get("cycle_day")
                 ):
-                    await asyncio.to_thread(self.db.mark_dm_pushed, uid, target_date)
+                    await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=False)
                     stats["skipped"] += 1
                     continue
 
                 try:
                     uid_int = int(uid)
                 except ValueError:
-                    await asyncio.to_thread(self.db.update_user_dm_push, uid, enabled=False)
-                    stats["forbidden_disabled"] += 1
+                    disabled = await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=True)
+                    stats["forbidden_disabled" if disabled else "skipped"] += 1
                     continue
                 discord_user = self.get_user(uid_int)
                 if discord_user is None:
@@ -1290,7 +1306,7 @@ class TimetableBotClient(discord.Client):
                 # Both the calendar refresh and Discord lookup may take several
                 # seconds. Respect opt-outs, deletions and edits during that time.
                 latest = await asyncio.to_thread(self.db.get_user, uid)
-                if self.is_closed() or not still_due(latest) or latest != fresh:
+                if self._stopping or self.is_closed() or not still_due(latest) or latest != fresh:
                     stats["skipped"] += 1
                     continue
                 embed = build_timetable_embed(payload, runtime_cfg)
@@ -1306,8 +1322,8 @@ class TimetableBotClient(discord.Client):
                 await asyncio.to_thread(self.db.mark_dm_pushed, uid, target_date)
                 stats["sent"] += 1
             except (discord.Forbidden, discord.NotFound):
-                await asyncio.to_thread(self.db.update_user_dm_push, uid, enabled=False)
-                stats["forbidden_disabled"] += 1
+                disabled = fresh and await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=True)
+                stats["forbidden_disabled" if disabled else "skipped"] += 1
             except Exception as err:
                 print(f"⚠️ Nightly DM push warning: {type(err).__name__}", file=sys.stderr)
                 stats["errors"] += 1
@@ -1323,6 +1339,13 @@ class TimetableBotClient(discord.Client):
             await asyncio.sleep(60)
 
     async def setup_hook(self) -> None:
+        async with self._setup_lock:
+            if self._stopping or self.is_closed():
+                return
+            await self._register_discord_resources()
+            self._ensure_workers()
+
+    async def _register_discord_resources(self) -> None:
         if self.tree.translator is None:
             await self.tree.set_translator(TimetableTranslator())
         if not self._views_registered:
@@ -1336,20 +1359,35 @@ class TimetableBotClient(discord.Client):
             else:
                 await self.tree.sync()
             self._synced = True
+
+    def _ensure_workers(self) -> None:
+        if not self._synced or self._stopping or self.is_closed():
+            return
         if self._bg_task is None or self._bg_task.done():
             self._bg_task = asyncio.create_task(self.periodic_ics_refresh_loop())
         if self._dm_task is None or self._dm_task.done():
             self._dm_task = asyncio.create_task(self.nightly_dm_push_loop())
 
     async def on_ready(self) -> None:
-        print(f"✅ HK Cycle Timetable Bot online as {self.user}", flush=True)
+        if not self._stopping and not self.is_closed():
+            self._ensure_workers()
+            print(f"✅ HK Cycle Timetable Bot online as {self.user}", flush=True)
+
+    async def on_resumed(self) -> None:
+        self._ensure_workers()
 
     async def close(self) -> None:
-        if self._bg_task is not None and not self._bg_task.done():
-            self._bg_task.cancel()
-        if self._dm_task is not None and not self._dm_task.done():
-            self._dm_task.cancel()
-        await super().close()
+        self._stopping = True
+        async with self._shutdown_lock:
+            workers = [t for t in (self._bg_task, self._dm_task)
+                       if t is not None and t is not asyncio.current_task()]
+            for worker in workers:
+                if not worker.done():
+                    worker.cancel()
+            try:
+                await asyncio.gather(*workers, return_exceptions=True)
+            finally:
+                await super().close()
 
 
 def main() -> None:

@@ -73,7 +73,12 @@ from timetable_parser import (
 )
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup_common import (
+    _OwnerScopedModal,
     _OwnerScopedSubMenu,
+    _ProfileChangeModal,
+    StaleProfileError,
+    current_profile,
+    decode_json_attachment,
     _dashboard_for_user,
     _user_lang,
     build_bot_share_links,
@@ -525,15 +530,14 @@ async def _finish_deferred_response(
 # ==================== Modals ====================
 
 
-class WebsiteIcsModal(discord.ui.Modal):
+class WebsiteIcsModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
+            db=db, user_id=user_id,
             title=tr(lang, "🌐 自動探測學校官網校曆 (.ics)", "🌐 Auto-Detect School Calendar (.ics)")[:45]
         )
-        self.db = db
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
 
         self.url_input = discord.ui.TextInput(
@@ -623,6 +627,29 @@ class WebsiteIcsModal(discord.ui.Modal):
             )
             return
 
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                self._bind_school(info, custom_name)
+        except StaleProfileError:
+            await _finish_deferred_response(
+                interaction, content=tr(lang, "⚠️ 課表已變更，請重新開啟 `/setup` 再綁定。",
+                                        "⚠️ Timetable changed. Reopen `/setup` to bind the calendar."),
+                view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
+            )
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await _finish_deferred_response(
+            interaction,
+            content=tr(
+                lang,
+                f"✅ **成功綁定學校公開校曆！** 已自動抓回 `{info['cycle_days_count']}` 天循環日（Day 1–{info['cycle_length']}）與 `{info['events_count']}` 條活動。",
+                f"✅ **School `.ics` calendar bound!** Fetched `{info['cycle_days_count']}` cycle days (Day 1–{info['cycle_length']}) & `{info['events_count']}` events.",
+            ),
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    def _bind_school(self, info: dict[str, Any], custom_name: str) -> None:
         existing_sch = self.db.get_school(info["school_key"])
         if existing_sch is not None:
             display_name = existing_sch.get("name") or custom_name or info["name_hint"]
@@ -643,14 +670,14 @@ class WebsiteIcsModal(discord.ui.Modal):
             existing_evs = list(existing_sch.get("cache_events") or [])
             new_evs = list(info["event_ranges"] or [])
             if existing_evs and existing_sch.get("events_ics_url") and (
-                not info["events_ics_url"] or info["events_ics_url"] == existing_sch.get("events_ics_url")
+                not info["events_ics_url"] and cyc_url == existing_sch.get("cycle_ics_url")
             ):
                 seen_ev_keys = {(e.get("start"), e.get("end"), e.get("summary")) for e in existing_evs}
                 merged_events = existing_evs + [
                     e for e in new_evs if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev_keys
                 ]
             else:
-                merged_events = new_evs or existing_evs
+                merged_events = new_evs
         else:
             display_name = custom_name or info["name_hint"]
             short_name = custom_name or display_name[:18]
@@ -682,31 +709,19 @@ class WebsiteIcsModal(discord.ui.Modal):
         )
         self.db.leave_managed_class(self.user_id)
         self.db.upsert_user(self.user_id, school_key=school["school_key"], clear_calibration=True)
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await _finish_deferred_response(
-            interaction,
-            content=tr(
-                lang,
-                f"✅ **成功綁定學校公開校曆！** 已自動抓回 `{info['cycle_days_count']}` 天循環日（Day 1–{info['cycle_length']}）與 `{info['events_count']}` 條活動。",
-                f"✅ **School `.ics` calendar bound!** Fetched `{info['cycle_days_count']}` cycle days (Day 1–{info['cycle_length']}) & `{info['events_count']}` events.",
-            ),
-            embed=embed,
-            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
-        )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="WebsiteIcsModal")
 
 
-class OfflineCalendarModal(discord.ui.Modal):
+class OfflineCalendarModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
+            db=db, user_id=user_id,
             title=tr(lang, "📆 離線循環周設定（無需官網 .ics）", "📆 Offline Cycle Day Setup")[:45]
         )
-        self.db = db
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
         today_iso = get_local_now().date().isoformat()
 
@@ -824,30 +839,34 @@ class OfflineCalendarModal(discord.ui.Modal):
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
-        with self.db.transaction():
-            school_key = f"offline-{make_school_key(f'{self.user_id}:{s_name}')}"
-            if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-                school_key = f"{school_key}-{secrets.token_hex(3)}"
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                school_key = f"offline-{make_school_key(f'{self.user_id}:{s_name}')}"
+                if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+                    school_key = f"{school_key}-{secrets.token_hex(3)}"
 
-            self.db.upsert_school(
-                school_key=school_key,
-                name=s_name,
-                short_name=s_name[:18],
-                calendar_mode="offline",
-                cycle_length=c_len,
-                offline_config={
-                    "cycle_length": c_len,
-                    "anchor_date": anchor_d,
-                    "anchor_day": anchor_day,
-                    "use_hk_holidays": use_hk,
-                    "school_weekdays": [0, 1, 2, 3, 4],
-                    "holidays": holidays_list,
-                    "exams": [],
-                    "compressed": [],
-                },
-            )
-            self.db.leave_managed_class(self.user_id)
-            self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+                self.db.upsert_school(
+                    school_key=school_key,
+                    name=s_name,
+                    short_name=s_name[:18],
+                    calendar_mode="offline",
+                    cycle_length=c_len,
+                    offline_config={
+                        "cycle_length": c_len,
+                        "anchor_date": anchor_d,
+                        "anchor_day": anchor_day,
+                        "use_hk_holidays": use_hk,
+                        "school_weekdays": [0, 1, 2, 3, 4],
+                        "holidays": holidays_list,
+                        "exams": [],
+                        "compressed": [],
+                    },
+                )
+                self.db.leave_managed_class(self.user_id)
+                self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -864,15 +883,14 @@ class OfflineCalendarModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="OfflineCalendarModal")
 
 
-class OddEvenCalendarModal(discord.ui.Modal):
+class OddEvenCalendarModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
+            db=db, user_id=user_id,
             title=tr(lang, "🗓️ 固定單雙周設定（Week A / Week B）", "🗓️ Fixed Odd/Even Week (Week A / B)")[:45]
         )
-        self.db = db
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
         today_iso = get_local_now().date().isoformat()
 
@@ -956,31 +974,35 @@ class OddEvenCalendarModal(discord.ui.Modal):
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
-        with self.db.transaction():
-            school_key = f"oddeven-{make_school_key(f'{self.user_id}:{s_name}')}"
-            if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-                school_key = f"{school_key}-{secrets.token_hex(3)}"
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                school_key = f"oddeven-{make_school_key(f'{self.user_id}:{s_name}')}"
+                if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+                    school_key = f"{school_key}-{secrets.token_hex(3)}"
 
-            self.db.upsert_school(
-                school_key=school_key,
-                name=s_name,
-                short_name=s_name[:18],
-                calendar_mode="odd_even",
-                cycle_length=10,
-                offline_config={
-                    "calendar_mode": "odd_even",
-                    "cycle_length": 10,
-                    "anchor_date": anchor_d,
-                    "anchor_week": anchor_week,
-                    "use_hk_holidays": use_hk,
-                    "school_weekdays": [0, 1, 2, 3, 4],
-                    "holidays": holidays_list,
-                    "exams": [],
-                    "compressed": [],
-                },
-            )
-            self.db.leave_managed_class(self.user_id)
-            self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+                self.db.upsert_school(
+                    school_key=school_key,
+                    name=s_name,
+                    short_name=s_name[:18],
+                    calendar_mode="odd_even",
+                    cycle_length=10,
+                    offline_config={
+                        "calendar_mode": "odd_even",
+                        "cycle_length": 10,
+                        "anchor_date": anchor_d,
+                        "anchor_week": anchor_week,
+                        "use_hk_holidays": use_hk,
+                        "school_weekdays": [0, 1, 2, 3, 4],
+                        "holidays": holidays_list,
+                        "exams": [],
+                        "compressed": [],
+                    },
+                )
+                self.db.leave_managed_class(self.user_id)
+                self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -999,15 +1021,13 @@ class OddEvenCalendarModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="OddEvenCalendarModal")
 
 
-class WeeklyCalendarModal(discord.ui.Modal):
+class WeeklyCalendarModal(_ProfileChangeModal):
     """Fixed Monday-Friday calendar setup (ideal for HK primary schools & fixed-week secondary schools)."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
-        super().__init__(title=tr(lang, "🏫 固定星期一至五（小學／固定週）", "🏫 Fixed Weekly (Primary Mon–Fri)")[:45])
-        self.db = db
+        super().__init__(db=db, user_id=user_id, title=tr(lang, "🏫 固定星期一至五（小學／固定週）", "🏫 Fixed Weekly (Primary Mon–Fri)")[:45])
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
 
         self.school_name = discord.ui.TextInput(
@@ -1063,29 +1083,33 @@ class WeeklyCalendarModal(discord.ui.Modal):
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
-        with self.db.transaction():
-            school_key = f"weekly-{make_school_key(f'{self.user_id}:{s_name}')}"
-            if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-                school_key = f"{school_key}-{secrets.token_hex(3)}"
+        try:
+            with current_profile(self.db, self.user_id, self._revision):
+                school_key = f"weekly-{make_school_key(f'{self.user_id}:{s_name}')}"
+                if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+                    school_key = f"{school_key}-{secrets.token_hex(3)}"
 
-            self.db.upsert_school(
-                school_key=school_key,
-                name=s_name,
-                short_name=s_name[:18],
-                calendar_mode="weekly",
-                cycle_length=5,
-                offline_config={
-                    "calendar_mode": "weekly",
-                    "cycle_length": 5,
-                    "use_hk_holidays": use_hk,
-                    "school_weekdays": [0, 1, 2, 3, 4],
-                    "holidays": holidays_list,
-                    "exams": [],
-                    "compressed": [],
-                },
-            )
-            self.db.leave_managed_class(self.user_id)
-            self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+                self.db.upsert_school(
+                    school_key=school_key,
+                    name=s_name,
+                    short_name=s_name[:18],
+                    calendar_mode="weekly",
+                    cycle_length=5,
+                    offline_config={
+                        "calendar_mode": "weekly",
+                        "cycle_length": 5,
+                        "use_hk_holidays": use_hk,
+                        "school_weekdays": [0, 1, 2, 3, 4],
+                        "holidays": holidays_list,
+                        "exams": [],
+                        "compressed": [],
+                    },
+                )
+                self.db.leave_managed_class(self.user_id)
+                self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -1102,13 +1126,11 @@ class WeeklyCalendarModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="WeeklyCalendarModal")
 
 
-class ShareCodeRedeemModal(discord.ui.Modal):
+class ShareCodeRedeemModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
-        super().__init__(title=tr(lang, "🔗 輸入同班 10 秒分享碼", "🔗 Redeem Classmate Share Code")[:45])
-        self.db = db
+        super().__init__(db=db, user_id=user_id, title=tr(lang, "🔗 輸入同班 10 秒分享碼", "🔗 Redeem Classmate Share Code")[:45])
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
 
         self.code_input = discord.ui.TextInput(
@@ -1130,7 +1152,10 @@ class ShareCodeRedeemModal(discord.ui.Modal):
             from class_sync_service import join_managed_class
 
             try:
-                joined = join_managed_class(self.db, self.user_id, raw_code)
+                joined = self._apply_if_current(join_managed_class, raw_code)
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
             except ValueError as err:
                 err_s = (
                     "You already manage a class. Please disband it in `/class` before joining another."
@@ -1177,7 +1202,19 @@ class ShareCodeRedeemModal(discord.ui.Modal):
                 )
             return
 
-        redeemed = self.db.redeem_share_code(raw_code)
+        def redeem(db: TimetableDB, uid: str) -> tuple[dict[str, Any], dict[str, Any], bool] | None:
+            code = db.redeem_share_code(raw_code)
+            if code is None:
+                return None
+            tpl = code["payload"].get("template") or {}
+            _, picker = apply_template_to_user(db, uid, tpl, school_key=code["school_key"] or None)
+            return code, tpl, picker
+
+        try:
+            redeemed = self._apply_if_current(redeem)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         if redeemed is None:
             await interaction.response.send_message(
                 tr(
@@ -1189,10 +1226,7 @@ class ShareCodeRedeemModal(discord.ui.Modal):
             )
             return
 
-        payload = redeemed["payload"]
-        template = payload.get("template") or {}
-        school_key = redeemed["school_key"] or None
-        _, needs_picker = apply_template_to_user(self.db, self.user_id, template, school_key=school_key)
+        redeemed, template, needs_picker = redeemed
 
         if needs_picker:
             await edit_or_send_modal_response(
@@ -1224,13 +1258,11 @@ class ShareCodeRedeemModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="ShareCodeRedeemModal")
 
 
-class PasteAiJsonModal(discord.ui.Modal):
+class PasteAiJsonModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
-        super().__init__(title=tr(lang, "📥 貼上 AI 轉換後的課表 JSON", "📥 Paste Timetable JSON")[:45])
-        self.db = db
+        super().__init__(db=db, user_id=user_id, title=tr(lang, "📥 貼上 AI 轉換後的課表 JSON", "📥 Paste Timetable JSON")[:45])
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
 
         self.json_input = discord.ui.TextInput(
@@ -1271,7 +1303,11 @@ class PasteAiJsonModal(discord.ui.Modal):
             return
 
         template = parsed["template"]
-        _, needs_picker = apply_template_to_user(self.db, self.user_id, template)
+        try:
+            _, needs_picker = self._apply_if_current(apply_template_to_user, template)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         if needs_picker:
             await edit_or_send_modal_response(
                 interaction,
@@ -1300,15 +1336,14 @@ class PasteAiJsonModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="PasteAiJsonModal")
 
 
-class UploadTimetablePdfModal(discord.ui.Modal):
+class UploadTimetablePdfModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
+            db=db, user_id=user_id,
             title=tr(lang, "📄 上傳班別課表 PDF（本地免費解析）", "📄 Upload Timetable PDF / JSON")[:45]
         )
-        self.db = db
         self.cooldowns = cooldowns
-        self.user_id = str(user_id)
         self.lang = lang
         self.pdf_upload = discord.ui.FileUpload(min_values=1, max_values=1, required=True)
         self.add_item(
@@ -1322,6 +1357,19 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                 component=self.pdf_upload,
             )
         )
+
+    async def _save_upload(self, interaction: discord.Interaction, template: dict[str, Any]) -> bool | None:
+        try:
+            _, needs_picker = self._apply_if_current(apply_template_to_user, template)
+            return needs_picker
+        except StaleProfileError:
+            await _finish_deferred_response(
+                interaction,
+                content=tr(self.lang, "⚠️ 課表已變更，請重新開啟 `/setup` 再匯入。",
+                           "⚠️ Timetable changed. Reopen `/setup` before importing."),
+                view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+            )
+            return None
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
@@ -1367,7 +1415,9 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                     view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
                 )
                 return
-            raw_txt = raw_bytes.decode("utf-8-sig", errors="replace")
+            raw_txt = await decode_json_attachment(interaction, raw_bytes, lang)
+            if raw_txt is None:
+                return
             if fname.endswith(".txt") and "{" not in raw_txt:
                 await _finish_deferred_response(
                     interaction,
@@ -1391,7 +1441,9 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                 )
                 return
             tpl = parsed["template"]
-            _, needs_picker = apply_template_to_user(self.db, self.user_id, tpl)
+            needs_picker = await self._save_upload(interaction, tpl)
+            if needs_picker is None:
+                return
             if needs_picker:
                 await _finish_deferred_response(
                     interaction,
@@ -1484,7 +1536,9 @@ class UploadTimetablePdfModal(discord.ui.Modal):
             return
 
         tpl = parsed["template"]
-        _, needs_picker = apply_template_to_user(self.db, self.user_id, tpl)
+        needs_picker = await self._save_upload(interaction, tpl)
+        if needs_picker is None:
+            return
         warns = [to_zh_hans(w) if lang == "zh-Hans" else w for w in (parsed.get("warnings") or [])]
         warn_txt = ("\n⚠️ " + "\n⚠️ ".join(warns)) if warns else ""
         if needs_picker:
@@ -1517,7 +1571,7 @@ class UploadTimetablePdfModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="UploadTimetablePdfModal")
 
 
-class CalibrationModal(discord.ui.Modal):
+class CalibrationModal(_OwnerScopedModal):
     def __init__(
         self,
         db: TimetableDB,
@@ -1831,7 +1885,7 @@ def _truncate_lines_to_limit(text: str, limit: int = 2000) -> str:
     return "\n".join(kept)
 
 
-class EditOfflineEventsModal(discord.ui.Modal):
+class EditOfflineEventsModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(title=tr(lang, "✏️ 編輯學校假期・考試・壓縮日", "✏️ Edit Holidays, Exams & Compressed")[:45])

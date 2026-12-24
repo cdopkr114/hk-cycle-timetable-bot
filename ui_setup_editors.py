@@ -29,6 +29,7 @@ from timetable_parser import (
     parse_bell_periods_text,
 )
 from ui_setup_common import (
+    _OwnerScopedModal,
     _OwnerScopedSubMenu,
     _dashboard_for_user,
     _user_lang,
@@ -194,7 +195,7 @@ def _normalize_subject_code(raw: str) -> str:
     return txt
 
 
-class EditLessonDetailModal(discord.ui.Modal):
+class EditLessonDetailModal(_OwnerScopedModal):
     """Pre-filled modal for editing or deleting a single selected lesson period."""
 
     def __init__(
@@ -362,7 +363,7 @@ class EditLessonDetailModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="EditLessonDetailModal")
 
 
-class AddLessonModal(discord.ui.Modal):
+class AddLessonModal(_OwnerScopedModal):
     """Modal for adding a new period to the currently viewed Day."""
 
     def __init__(
@@ -507,7 +508,7 @@ class AddLessonModal(discord.ui.Modal):
         await handle_ui_error(self.db, interaction, error, source="AddLessonModal")
 
 
-class EditDayTipModal(discord.ui.Modal):
+class EditDayTipModal(_OwnerScopedModal):
     """Pre-filled modal for editing or clearing the daily reminder tip of a selected Day."""
 
     def __init__(
@@ -628,7 +629,7 @@ def build_user_backup_json(user: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
-class CustomBellModal(discord.ui.Modal):
+class CustomBellModal(_OwnerScopedModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
