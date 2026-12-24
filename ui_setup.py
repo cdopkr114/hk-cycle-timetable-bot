@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 from datetime import date
 from typing import Any
 
@@ -1351,6 +1352,18 @@ class PasteAiJsonModal(_ProfileChangeModal):
         await handle_ui_error(self.db, interaction, error, source="PasteAiJsonModal")
 
 
+# Bound downloads as well as pdfplumber's working set. Never block the event loop
+# or queue attachments behind another user's parse.
+_PDF_SLOT = threading.Lock()
+
+
+def _pdf_finished(worker: asyncio.Future[Any]) -> None:
+    _PDF_SLOT.release()
+    # The interaction may have been cancelled while its worker was running.
+    if not worker.cancelled():
+        worker.exception()
+
+
 class UploadTimetablePdfModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
@@ -1517,29 +1530,9 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 ephemeral=True,
             )
             return
-        wait_s = self.cooldowns.check_and_touch(self.user_id, "pdf_parse", 12.0)
-        if wait_s > 0:
-            await interaction.response.send_message(
-                tr(lang, f"⏳ 請 `{wait_s}` 秒後再上傳 PDF。", f"⏳ Please wait `{wait_s}`s before uploading another PDF."),
-                ephemeral=True,
-            )
+        parsed = await self._read_pdf(interaction, att, lang)
+        if parsed is None:
             return
-
-        await interaction.response.defer()
-        raw_bytes = await att.read()
-        if len(raw_bytes) > MAX_PDF_BYTES:
-            await _finish_deferred_response(
-                interaction,
-                content=tr(
-                    lang,
-                    "⚠️ PDF 檔案超過 `2 MB` 上限，請只匯出課表那一頁再上傳！",
-                    "⚠️ PDF exceeds the `2 MB` limit. Please export only the timetable page.",
-                ),
-                embed=None,
-                view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
-            )
-            return
-        parsed = await asyncio.to_thread(parse_timetable_pdf, raw_bytes)
         if not parsed["ok"]:
             err_s = to_zh_hans(parsed["error"]) if lang == "zh-Hans" else parsed["error"]
             await _finish_deferred_response(
@@ -1581,6 +1574,57 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 embed=embed,
                 view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
             )
+
+    async def _read_pdf(
+        self, interaction: discord.Interaction, att: discord.Attachment, lang: str,
+    ) -> dict[str, Any] | None:
+        if not _PDF_SLOT.acquire(blocking=False):
+            await interaction.response.send_message(
+                tr(lang, "⏳ 正在處理另一份 PDF，請稍後再試。你的檔案尚未下載。",
+                   "⏳ Another PDF is being processed. Please retry shortly. Your file was not downloaded."),
+                ephemeral=True,
+            )
+            return None
+
+        worker = None
+        try:
+            wait_s = self.cooldowns.check_and_touch(self.user_id, "pdf_parse", 12.0)
+            if wait_s > 0:
+                await interaction.response.send_message(
+                    tr(lang, f"⏳ 請 `{wait_s}` 秒後再上傳 PDF。", f"⏳ Please wait `{wait_s}`s before uploading another PDF."),
+                    ephemeral=True,
+                )
+                return None
+
+            await interaction.response.defer()
+            try:
+                raw_bytes = await asyncio.wait_for(att.read(), timeout=30)
+            except asyncio.TimeoutError:
+                await _finish_deferred_response(
+                    interaction,
+                    content=tr(lang, "⚠️ PDF 下載逾時，請稍後再試。", "⚠️ PDF download timed out. Please try again."),
+                    view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+                )
+                return None
+            if len(raw_bytes) > MAX_PDF_BYTES:
+                await _finish_deferred_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        "⚠️ PDF 檔案超過 `2 MB` 上限，請只匯出課表那一頁再上傳！",
+                        "⚠️ PDF exceeds the `2 MB` limit. Please export only the timetable page.",
+                    ),
+                    view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+                )
+                return None
+
+            worker = asyncio.get_running_loop().run_in_executor(None, parse_timetable_pdf, raw_bytes)
+            worker.add_done_callback(_pdf_finished)
+            # Cancelling the interaction cannot interrupt a running parser thread.
+            return await asyncio.shield(worker)
+        finally:
+            if worker is None:
+                _PDF_SLOT.release()
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="UploadTimetablePdfModal")
