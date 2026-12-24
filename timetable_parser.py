@@ -19,6 +19,7 @@ import re
 from copy import deepcopy
 from typing import Any
 
+from cycle_labels import ROMAN_DAY_MAP, ROMAN_PATTERN, ZH_DAY_MAP
 from hk_holidays import (
     DEFAULT_SUBJECTS,
     build_auto_day_reminders,
@@ -41,16 +42,8 @@ NON_LESSON_RE = re.compile(
 )
 DAY_HEADER_RE = re.compile(r"\b(?:Day|Cycle\s*Day|D)\s*([1-9]\d?)\b", re.I)
 DAY_ZH_HEADER_RE = re.compile(r"(?:第\s*([1-9]\d?|十[一二三四]|[一二三四五六七八九十])\s*[日天]|循[環环][日周週]\s*([1-9]\d?|十[一二三四]|[一二三四五六七八九十]))")
-DAY_ROMAN_HEADER_RE = re.compile(r"\b(?:Day|Cycle\s*Day)\s*(XIV|XIII|XII|XI|IX|VIII|VII|VI|IV|X|V|III|II|I)\b", re.I)
+DAY_ROMAN_HEADER_RE = re.compile(rf"\b(?:Day|Cycle\s*Day)\s*({ROMAN_PATTERN})\b", re.I)
 DAY_ALPHA_HEADER_RE = re.compile(r"\b(?:Day|Cycle\s*Day)\s*([A-H])\b", re.I)
-_ZH_DAY_NUM_MAP = {
-    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
-    "十一": 11, "十二": 12, "十三": 13, "十四": 14,
-}
-_ROMAN_DAY_NUM_MAP = {
-    "I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7,
-    "VIII": 8, "IX": 9, "X": 10, "XI": 11, "XII": 12, "XIII": 13, "XIV": 14,
-}
 WEEKDAY_HEADER_PATTERNS: list[tuple[re.Pattern[str], int]] = [
     (re.compile(r"(?:\bMon(?:day)?\b|[週周]一|星期一)", re.I), 1),
     (re.compile(r"(?:\bTue(?:s|sday)?\b|[週周]二|星期二)", re.I), 2),
@@ -77,11 +70,11 @@ def _extract_header_day_num(cell_text: str) -> int | None:
             d_num = int(tok)
             if 1 <= d_num <= 14:
                 return d_num
-        elif tok in _ZH_DAY_NUM_MAP:
-            return _ZH_DAY_NUM_MAP[tok]
+        elif tok in ZH_DAY_MAP:
+            return ZH_DAY_MAP[tok]
     m_rom = DAY_ROMAN_HEADER_RE.search(s)
     if m_rom:
-        return _ROMAN_DAY_NUM_MAP.get(m_rom.group(1).upper())
+        return ROMAN_DAY_MAP.get(m_rom.group(1).upper())
     m_alp = DAY_ALPHA_HEADER_RE.search(s)
     if m_alp:
         return ord(m_alp.group(1).upper()) - ord("A") + 1
@@ -598,7 +591,7 @@ def parse_period_and_time(cell_text: str) -> tuple[int | None, str]:
     # Support Chinese numeral periods (第一節..第十四節)
     m_zh_p = re.search(r"第\s*(十[一二三四]|[一二三四五六七八九十])\s*[節节]?", cleaned_no_time)
     if m_zh_p:
-        p_num = _ZH_DAY_NUM_MAP.get(m_zh_p.group(1))
+        p_num = ZH_DAY_MAP.get(m_zh_p.group(1))
         if p_num is not None and 1 <= p_num <= 16:
             return p_num, tm
 

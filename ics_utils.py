@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from cycle_labels import ROMAN_DAY_MAP, ROMAN_PATTERN, chinese_day_number
 from ssrf_guard import validate_public_https_url
 
 HOLIDAY_KEYWORDS = (
@@ -92,15 +93,15 @@ _EXAM_WORD_RE = re.compile(r"\b(?:re-?)?exam(?:ination)?s?\b|\bmid-?term\s+test\
 _MULTI_CYCLE_RANGE_RE = re.compile(
     r"\bday\s*(?:"
     r"(?:[1-9]|1[0-4])\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:[1-9]|1[0-4])(?!\s*[:/])|"
-    r"(?:VIII|VII|VI|IV|IX|III|II|I|V|X)\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:VIII|VII|VI|IV|IX|III|II|I|V|X)(?!\s*[:/])|"
+    rf"(?:{ROMAN_PATTERN})\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:{ROMAN_PATTERN})(?!\s*[:/])|"
     r"[A-H]\s*(?:[-–—~]|to|至)\s*(?:day\s*)?[A-H](?!\s*[:/])"
     r")\b",
     re.I,
 )
 _PURE_CYCLE_MARKER_RE = re.compile(
     r"^(?:"
-    r"(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*(?:[1-9]|1[0-4]|VIII|VII|VI|IV|IX|III|II|I|V|X|[A-H])|"
-    r"(?:C(?:ycle)?\s*)?\d{1,2}\s*[-/]\s*(?:VIII|VII|VI|IV|IX|III|II|I|V|X)"
+    rf"(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*(?:[1-9]|1[0-4]|{ROMAN_PATTERN}|[A-H])|"
+    rf"(?:C(?:ycle)?\s*)?\d{{1,2}}\s*[-/]\s*(?:{ROMAN_PATTERN})"
     r")$",
     re.I,
 )
@@ -112,19 +113,6 @@ NON_CYCLE_DAY_RE = re.compile(
     r"term\s*test|study\s*tour|retreat|rehearsal|festival)\b",
     re.I,
 )
-
-ROMAN_DAY_MAP: dict[str, int] = {
-    "I": 1,
-    "II": 2,
-    "III": 3,
-    "IV": 4,
-    "V": 5,
-    "VI": 6,
-    "VII": 7,
-    "VIII": 8,
-    "IX": 9,
-    "X": 10,
-}
 
 LETTER_DAY_MAP: dict[str, int] = {
     "A": 1,
@@ -946,18 +934,22 @@ def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, i
 
         # Pattern 1: Explicit 'Day 1', 'Cycle Day 3', 'Cycle 2 Day 4' (excluding Sports Day / Exam Day etc.)
         m_explicit = re.match(r"^(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*([1-9]|1[0-4])\b", summary, re.I)
-        if m_explicit and not NON_CYCLE_DAY_RE.search(summary):
+        zh_day = chinese_day_number(summary)
+        if zh_day is not None:
+            day_num = zh_day
+            is_strong = True
+        elif m_explicit and not NON_CYCLE_DAY_RE.search(summary):
             day_num = int(m_explicit.group(1))
             is_strong = True
         else:
             # Pattern 2: Roman numeral cycle markers such as '1-I', '12-VI', 'C1-IV', 'Day IV'
             m_roman_cycle = re.fullmatch(
-                r"(?:C(?:ycle)?\s*)?\d{1,2}\s*[-/]\s*(VIII|VII|VI|IV|IX|III|II|I|V|X)",
+                rf"(?:C(?:ycle)?\s*)?\d{{1,2}}\s*[-/]\s*({ROMAN_PATTERN})",
                 summary,
                 re.I,
             )
             m_roman_day = re.match(
-                r"^(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*(VIII|VII|VI|IV|IX|III|II|I|V|X)\b",
+                rf"^(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*({ROMAN_PATTERN})\b",
                 summary,
                 re.I,
             )
@@ -997,7 +989,9 @@ def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, i
 
 def _is_pure_cycle_marker_event(summary: str) -> bool:
     """Return True if *summary* is solely a bare cycle-day marker (e.g. 'Day 1', 'Cycle 2 Day 3', '1-IV')."""
-    return bool(_PURE_CYCLE_MARKER_RE.fullmatch((summary or "").strip()))
+    label = (summary or "").strip()
+    zh_day = chinese_day_number(label)
+    return bool(_PURE_CYCLE_MARKER_RE.fullmatch(label)) or (zh_day is not None and 1 <= zh_day <= 14)
 
 
 def _build_event_ranges(
