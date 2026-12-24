@@ -17,8 +17,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"https"})
 ALLOWED_PORTS: Final[frozenset[int | None]] = frozenset({None, 443})
@@ -314,9 +315,13 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Enforce SSRF validation on every redirect hop, cap hops, and avoid unbounded fp.read()."""
 
-    def __init__(self, max_redirects: int = MAX_REDIRECTS, *, deadline: float | None = None) -> None:
+    def __init__(
+        self, max_redirects: int = MAX_REDIRECTS, *, deadline: float | None = None,
+        is_excluded: Callable[[str], bool] | None = None,
+    ) -> None:
         super().__init__()
         self._max_redirects = max_redirects
+        self._is_excluded = is_excluded
         self._deadline = deadline
         self._hops = 0
 
@@ -327,6 +332,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if self._hops > self._max_redirects:
             raise SSRFBlockedError(f"重新導向次數超過安全上限（{self._max_redirects} 次）。")
         absolute_next = urllib.parse.urljoin(req.full_url, newurl)
+        if self._is_excluded and self._is_excluded(absolute_next):
+            raise FetchBlockedError("opt_out", "此網站已退出校曆目錄。")
         safe_next = validate_public_https_url(absolute_next, resolve_dns=True)
         return super().redirect_request(req, fp, code, msg, headers, safe_next)
 
@@ -515,8 +522,8 @@ def _decompress_bounded(raw_bytes: bytes, content_encoding: str, max_bytes: int)
                     tail = decomp.flush()
                     total_out += len(tail)
                     chunk += tail
-            except zlib.error:
-                raise FetchBlockedError("network_error", "回應 gzip 解壓失敗。")
+            except zlib.error as err:
+                raise FetchBlockedError("network_error", "回應 gzip 解壓失敗。") from err
             if total_out > max_bytes:
                 raise FetchBlockedError(
                     "too_large",
@@ -524,8 +531,8 @@ def _decompress_bounded(raw_bytes: bytes, content_encoding: str, max_bytes: int)
                 )
             out_parts.append(chunk)
             if not decomp.eof:
-                break
-            nxt = decomp.unused_data
+                raise FetchBlockedError("network_error", "回應 gzip 資料不完整。")
+            nxt = decomp.unused_data.lstrip(b"\x00")
             if not nxt or len(nxt) >= len(remaining):
                 break
             remaining = nxt
@@ -539,10 +546,10 @@ def _decompress_bounded(raw_bytes: bytes, content_encoding: str, max_bytes: int)
                 out += decomp.flush()
         except zlib.error:
             try:
-                raw_decomp = zlib.decompressobj(-zlib.MAX_WBITS)
-                out = raw_decomp.decompress(raw_bytes, max_length=max_bytes + 1)
+                decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                out = decomp.decompress(raw_bytes, max_length=max_bytes + 1)
                 if len(out) <= max_bytes:
-                    out += raw_decomp.flush()
+                    out += decomp.flush()
             except zlib.error as err2:
                 raise FetchBlockedError("network_error", f"回應解壓失敗：{err2}") from err2
         if len(out) > max_bytes:
@@ -550,6 +557,8 @@ def _decompress_bounded(raw_bytes: bytes, content_encoding: str, max_bytes: int)
                 "too_large",
                 f"目標檔案解壓後大小超過安全上限（{max_bytes // (1024 * 1024)} MB）。",
             )
+        if not decomp.eof:
+            raise FetchBlockedError("network_error", "回應 deflate 資料不完整。")
         return out
 
     raise FetchBlockedError("network_error", f"不支援的回應壓縮格式：{enc[:24]}")
@@ -596,19 +605,22 @@ def _read_bounded_with_deadline(stream: Any, max_bytes: int, deadline: float, *,
 def safe_fetch_text(
     url: str,
     *,
-    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int = MAX_HTML_BYTES,
+    is_excluded: Callable[[str], bool] | None = None,
 ) -> SafeFetchResult:
     """
     Fetch a public HTTPS resource with zero-TOCTOU DNS-pinned SSRF protection,
     bounded streaming read, global deadline, and friendly Cloudflare/intranet diagnostics.
     """
     deadline = time.monotonic() + max(0.5, float(timeout))
+    if is_excluded and is_excluded(url):
+        raise FetchBlockedError("opt_out", "此網站已退出校曆目錄。")
     validated_url = validate_public_https_url(url, resolve_dns=True)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _PinnedHTTPSHandler(deadline=deadline),
-        _SafeRedirectHandler(max_redirects=MAX_REDIRECTS, deadline=deadline),
+        _SafeRedirectHandler(max_redirects=MAX_REDIRECTS, deadline=deadline, is_excluded=is_excluded),
     )
     req = urllib.request.Request(
         validated_url,
@@ -682,7 +694,7 @@ def safe_fetch_text(
                 "forbidden",
                 f"學校伺服器拒絕訪問（HTTP {err.code}），可能屬於內網頁面或防爬蟲限制；建議改用「📆 離線循環周推算」。",
             ) from err
-        raise FetchBlockedError("http_error", f"抓取失敗（HTTP {err.code}）：{err.reason}") from err
+        raise FetchBlockedError("http_error", f"抓取失敗（HTTP {err.code}）。") from err
     except urllib.error.URLError as err:
         if isinstance(err.reason, SSRFBlockedError):
             raise err.reason from err
@@ -690,8 +702,8 @@ def safe_fetch_text(
             raise err.reason from err
         if isinstance(err.reason, TimeoutError):
             raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。") from err
-        raise FetchBlockedError("network_error", f"無法連線至目標網站：{err.reason}") from err
+        raise FetchBlockedError("network_error", "無法連線至目標網站。") from err
     except TimeoutError as err:
         raise FetchBlockedError("timeout", "連線逾時，學校官網回應過慢或暫時無法存取。") from err
     except (http.client.HTTPException, UnicodeError, OSError) as err:
-        raise FetchBlockedError("network_error", f"目標網站連線中斷或回應異常：{err}") from err
+        raise FetchBlockedError("network_error", "目標網站連線中斷或回應異常。") from err

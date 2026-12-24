@@ -26,6 +26,7 @@ from hk_holidays import (
     merge_subject_metadata,
 )
 from i18n import normalize_lang, to_zh_hans
+from json_import import load_import_json
 
 MAX_PDF_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_PDF_PAGES = 3
@@ -244,7 +245,7 @@ def normalize_time_range(raw: str) -> str:
     # Strip room identifiers like 'Room 1.02' or 'Rm. 2.04' so dots aren't misread as times
     s = re.sub(r"\b(?:Room|Rm\.?|Hall)\s*\d+[.:]\d+[A-Z]?\b", " ", s, flags=re.I)
     m_glued = re.search(
-        r"(上午|下午)?\s*(\d{1,2}[:.]\d{2})\s*(a\.?m\.?|p\.?m\.?)?\s*(?:[-~至到]|to)?\s*(上午|下午)?\s*(\d{1,2}[:.]\d{2})\s*(a\.?m\.?|p\.?m\.?)?",
+        r"(上午|下午)?\s*(\d{1,2}[:.]\d{2})\s*(a\.?m\.?|p\.?m\.?)?\s*(?:[-~至到]|to)?\s*(上午|下午)?\s*(\d{1,2}[:.]\d{2})(?!\d)\s*(a\.?m\.?|p\.?m\.?)?",
         s,
         re.I,
     )
@@ -260,6 +261,8 @@ def normalize_time_range(raw: str) -> str:
     h2, m2 = hm2
     mer1_low = mer1.strip().lower().rstrip(".")
     mer2_low = mer2.strip().lower().rstrip(".")
+    if not mer1_low and mer2_low in ("am", "a.m", "上午") and h1 == 12:
+        h1 = 0
     # Propagate afternoon meridiem across ranges like '下午1:40-2:25' / '1:40 PM - 2:25' / '7:00-7:45 PM'
     if mer1_low in ("pm", "p.m", "下午") and not mer2_low and 1 <= h2 <= 11 and (h2 + 12) * 60 + m2 > h1 * 60 + m1:
         h2 += 12
@@ -312,6 +315,8 @@ def parse_bell_periods_text(raw_text: str, *, lang: str = "zh-Hant") -> dict[str
             continue
 
         norm_line = line.translate(_FULLWIDTH_TRANS)
+        # A glued separator in "P3:09:30" is part of the prefix, not "3:09".
+        norm_line = re.sub(r"^((?:P|Period)?\s*\d{1,2}):(?=\d{1,2}[:.]\d{2})", r"\1 ", norm_line, flags=re.I)
         p_num: int | None = None
         tm = ""
         m_glued = re.match(r"^\s*P?(\d{1,2})(\d{2}:\d{2}.*)$", norm_line, re.I)
@@ -374,8 +379,17 @@ def parse_bell_periods_text(raw_text: str, *, lang: str = "zh-Hant") -> dict[str
                     f"Period number `{assigned_p}` is out of range (supports 1–16).",
                 )
             )
+        if str(assigned_p) in periods:
+            raise ValueError(_tr(lang, f"第 {assigned_p} 節的鐘點重複。", f"Duplicate time for period {assigned_p}."))
         periods[str(assigned_p)] = tm
-        next_p = max(next_p + 1, assigned_p + 1)
+        next_p = max(next_p, assigned_p + 1)
+    ordered = _infer_afternoon_rollover(_normalize_periods_dict(periods))
+    for previous, current in zip(ordered, ordered[1:], strict=False):
+        if current[2] < previous[3]:
+            raise ValueError(_tr(
+                lang, f"第 {previous[0]}、{current[0]} 節時間重疊或次序有誤。",
+                f"Periods {previous[0]} and {current[0]} overlap or are out of order.",
+            ))
     return periods
 
 
@@ -1460,12 +1474,12 @@ def parse_timetable_pdf(
 
     try:
         import pdfplumber  # Lazy import so unit tests or lightweight tools stay fast
-    except ImportError as err:
+    except ImportError:
         return {
             "ok": False,
             "confidence": "low",
             "warnings": [],
-            "error": f"本機未安裝 `pdfplumber` 依賴：{err}",
+            "error": "本機未安裝 `pdfplumber` 依賴。",
             "template": {},
         }
 
@@ -1497,12 +1511,12 @@ def parse_timetable_pdf(
                         all_tables.append(tbl)
                 if hasattr(page, "flush_cache"):
                     page.flush_cache()
-    except Exception as err:
+    except Exception:
         return {
             "ok": False,
             "confidence": "low",
             "warnings": [],
-            "error": f"無法讀取此 PDF（可能已加密或檔案損毀）：{err}",
+            "error": "無法讀取此 PDF（可能已加密或檔案損毀）。",
             "template": {},
         }
     finally:
@@ -1536,6 +1550,7 @@ def build_elective_option_entries(options_list: list[dict[str, str]]) -> list[di
         if subj:
             counts[subj] = counts.get(subj, 0) + 1
 
+    used_ids: set[str] = set()
     seen_idx: dict[str, int] = {}
     entries: list[dict[str, str]] = []
     for opt in options_list:
@@ -1553,6 +1568,13 @@ def build_elective_option_entries(options_list: list[dict[str, str]]) -> list[di
             option_id = f"{subj[: max(1, 100 - len(suffix))]}{suffix}"
             tag = room or teacher or f"組別{seen_idx[subj]}"
             label = f"{subj} ({tag})"[:100]
+        # Truncation or a literal name like CHEM#1 may collide with an existing ID.
+        if option_id in used_ids:
+            suffix = f"#{len(entries) + 1}"
+            while f"{subj[:100 - len(suffix)]}{suffix}" in used_ids:
+                suffix = f"#{int(suffix[1:]) + 1}"
+            option_id = f"{subj[:100 - len(suffix)]}{suffix}"
+        used_ids.add(option_id)
         entries.append(
             {
                 "option_id": option_id,
@@ -1563,6 +1585,65 @@ def build_elective_option_entries(options_list: list[dict[str, str]]) -> list[di
             }
         )
     return entries
+
+
+def match_elective_choices(
+    elective_groups: dict[str, list[dict[str, str]]],
+    existing_user: dict[str, Any] | None,
+) -> dict[str, str]:
+    """Preserve a student's chosen elective options across class template version updates."""
+    if not elective_groups:
+        return {}
+    prior_raw: dict[str, str] = {}
+    prior_norm: dict[str, str] = {}
+    prior_tokens: list[str] = []
+    if existing_user:
+        raw_sel = ((existing_user.get("raw_class_template") or {}).get("selected_electives")) or {}
+        if isinstance(raw_sel, dict):
+            for pk, pv in raw_sel.items():
+                if str(pk).strip() and str(pv).strip():
+                    v_up = str(pv).strip().upper()
+                    prior_raw[str(pk).strip()] = v_up
+                    prior_norm[_normalize_group_key(str(pk))] = v_up
+        prior_tokens = [
+            t.strip().upper()
+            for t in str(existing_user.get("electives_summary") or "").split("/")
+            if t.strip()
+        ]
+    prior_groups = {
+        _normalize_group_key(group): opts
+        for group, opts in (((existing_user or {}).get("raw_class_template") or {}).get("elective_groups") or {}).items()
+    }
+    chosen: dict[str, str] = {}
+    for g_idx, (g_name, opts) in enumerate(elective_groups.items()):
+        entries = build_elective_option_entries(opts)
+        if not entries:
+            continue
+        valid_ids = {e["option_id"].upper(): e["option_id"] for e in entries}
+        subj_map: dict[str, str] = {}
+        for e in entries:
+            subj_map.setdefault(e["subject"].upper(), e["option_id"])
+        picked = ""
+        cand = prior_raw.get(g_name) or prior_norm.get(_normalize_group_key(g_name), "")
+        if cand:
+            old_entries = build_elective_option_entries(prior_groups.get(_normalize_group_key(g_name), []))
+            old = next((e for e in old_entries if e["option_id"].upper() == cand), None)
+            if old:
+                # Duplicate subjects get positional IDs. Match the actual class before its old index.
+                same_subject = [e for e in entries if e["subject"] == old["subject"]]
+                for keys in (("teacher", "room"), ("teacher",), ("room",)):
+                    if not any(old[k] for k in keys):
+                        continue
+                    matches = [e for e in same_subject if all(e[k] == old[k] for k in keys)]
+                    if len(matches) == 1:
+                        picked = matches[0]["option_id"]
+                        break
+            picked = picked or valid_ids.get(cand) or subj_map.get(cand.split("#", 1)[0], "")
+        if not picked and g_idx < len(prior_tokens):
+            tok = prior_tokens[g_idx]
+            picked = valid_ids.get(tok) or subj_map.get(tok, "")
+        chosen[g_name] = picked or entries[0]["option_id"]
+    return chosen
 
 
 def resolve_template_with_electives(
@@ -1618,7 +1699,13 @@ def resolve_template_with_electives(
                 teacher = opt_meta.get("teacher") or teacher
                 default_room = opt_meta.get("room") or room
                 ov_room = overrides.get(chosen_tok) or overrides.get(subj.upper())
-                if ov_room:
+                personal = (template.get("personal_lesson_edits") or {}).get(f"{day_key}:{p}")
+                if isinstance(personal, dict) and personal.get("option") == chosen_tok:
+                    teacher = personal["teacher"]
+                    room = personal["room"]
+                    if note == "選修組別" or note.startswith(("含特例課室覆蓋(", "特例課室 ")):
+                        note = ""
+                elif ov_room:
                     room = ov_room
                     note = f"特例課室 {room}"
                     special_notes.append(f"第 {p} 節 **{subj}** 改於 **`{room}`** 上課（非平時課室）")
@@ -1715,7 +1802,7 @@ def _parse_timetable_day_key(raw_key: str) -> int | None:
     if not s:
         return None
 
-    m_num = re.fullmatch(r"(?:day\s*|cycle\s*day\s*|d\s*)?(\d+)", s, re.I)
+    m_num = re.fullmatch(r"(?:day\s*|cycle\s*day\s*|d\s*)?(\d{1,4})", s, re.I)
     if m_num:
         return int(m_num.group(1))
 
@@ -1765,30 +1852,78 @@ def _parse_json_int_field(val: Any) -> int | None:
         return val
     if isinstance(val, str):
         s = val.strip()
-        m_p = re.fullmatch(r"(?:p|period|第)?\s*(\d+)\s*[節节]?", s, re.I)
+        m_p = re.fullmatch(r"(?:p|period|第)?\s*(\d{1,4})\s*[節节]?", s, re.I)
         if m_p:
             return int(m_p.group(1))
     return None
 
 
-def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
+def _import_bell_schedule(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Rebuild validated periods, preserving optional labels and valid custom splits."""
+    regular = raw.get("regular") if isinstance(raw.get("regular"), dict) else {}
+    compressed = raw.get("compressed") if isinstance(raw.get("compressed"), dict) else {}
+    built = build_bell_schedule_from_periods(regular.get("periods") or {}, compressed.get("periods"))
+    if not built["regular"]:
+        return None
+    for name, block in (("regular", regular), ("compressed", compressed)):
+        target = built[name]
+        if not target:
+            continue
+        dismissal = block.get("dismissal_hm")
+        if (isinstance(dismissal, list) and len(dismissal) == 2 and all(type(n) is int for n in dismissal)
+                and 0 <= dismissal[0] <= 23 and 0 <= dismissal[1] <= 59):
+            target["dismissal_hm"] = dismissal
+        for key in ("morning_label", "afternoon_label", "summary_note"):
+            if key in target and isinstance(block.get(key), str) and block[key].strip():
+                target[key] = block[key]
+    split = _parse_json_int_field(regular.get("afternoon_start_period"))
+    if split is not None and 1 <= split <= 17:
+        built["regular"]["afternoon_start_period"] = split
+
+    groups = compressed.get("sections")
+    if built["compressed"] and isinstance(groups, list):
+        sections = []
+        covered: set[int] = set()
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("periods"), list):
+                continue
+            periods = []
+            for item in group["periods"]:
+                number = _parse_json_int_field(item)
+                if number is not None and 1 <= number <= 16 and number not in covered:
+                    covered.add(number)
+                    periods.append(number)
+            if periods:
+                label = group.get("label")
+                sections.append({"label": label if isinstance(label, str) and label.strip() else "⏱️", "periods": periods})
+        if sections:
+            built["compressed"]["sections"] = sections
+    return built
+
+
+def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> dict[str, Any]:
     """
     Track B entry point: parse and strictly validate JSON produced by any free AI
     (or edited manually from examples/timetable.example.json).
     Supports both resolved personal 'cycle_days' and class templates ('grid' + 'elective_groups').
+    Legacy cycle_days readers can still deduplicate periods. All interactive
+    imports use strict_periods so a conflict cannot overwrite a student's work.
     """
     cleaned = _strip_code_fences(raw_text)
     if not cleaned:
         return {"ok": False, "error": "貼上的 JSON 內容是空的。", "template": {}}
 
     try:
-        data = json.loads(cleaned)
+        data = load_import_json(cleaned)
     except json.JSONDecodeError as err:
         return {
             "ok": False,
             "error": f"JSON 格式有誤（第 {err.lineno} 行第 {err.colno} 字）：{err.msg}。請確認沒有漏掉括號或逗號。",
             "template": {},
         }
+
+    except ValueError as err:
+        return {"ok": False, "error": str(err), "template": {}}
 
     if not isinstance(data, dict):
         return {"ok": False, "error": "JSON 最外層必須是一個物件 `{...}`。", "template": {}}
@@ -1838,6 +1973,7 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
         }
 
     normalized_grid: dict[str, list[dict[str, Any]]] = {}
+    warnings: list[str] = []
     seen_day_keys: dict[str, str] = {}
     for k, lessons in raw_days.items():
         day_num = _parse_timetable_day_key(str(k))
@@ -1871,6 +2007,11 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
                 period = parsed_p
             if not (1 <= period <= 16):
                 return {"ok": False, "error": f"Day {day_num} 的節次編號 `{period}` 超出合理範圍（需介於 1 到 16）。", "template": {}}
+            if period in day_by_period:
+                conflict = f"Day {day_num} 第 {period} 節重複，請檢查課堂編號。"
+                if strict_periods or "grid" in data:
+                    return {"ok": False, "error": conflict, "template": {}}
+                warnings.append(conflict)
             overrides = item.get("room_override") if isinstance(item.get("room_override"), dict) else {}
             day_by_period[period] = {
                 "period": period,
@@ -1927,50 +2068,8 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
                 bell_from_source = True
 
     if bell is None and isinstance(data.get("bell_schedule"), dict):
-        bs = deepcopy(data["bell_schedule"])
-        if "regular" in bs and not isinstance(bs["regular"], dict):
-            bs["regular"] = {}
-        if "compressed" in bs and not isinstance(bs["compressed"], dict):
-            bs["compressed"] = {}
-        reg_p = ((bs.get("regular") or {}).get("periods")) if isinstance(bs.get("regular"), dict) else None
-        cmp_p = ((bs.get("compressed") or {}).get("periods")) if isinstance(bs.get("compressed"), dict) else None
-        if _normalize_periods_dict(reg_p):
-            built = build_bell_schedule_from_periods(reg_p, cmp_p)
-            if (built.get("regular") or {}).get("periods"):
-                reg_blk = bs.get("regular") or {}
-                reg_blk["periods"] = built["regular"]["periods"]
-                if not reg_blk.get("dismissal_hm"):
-                    reg_blk["dismissal_hm"] = built["regular"]["dismissal_hm"]
-                if not reg_blk.get("morning_label"):
-                    reg_blk["morning_label"] = built["regular"]["morning_label"]
-                if not reg_blk.get("afternoon_label"):
-                    reg_blk["afternoon_label"] = built["regular"]["afternoon_label"]
-                asp_raw = _parse_json_int_field(reg_blk.get("afternoon_start_period"))
-                reg_blk["afternoon_start_period"] = asp_raw if asp_raw is not None else built["regular"]["afternoon_start_period"]
-                bs["regular"] = reg_blk
-                if built.get("compressed") and isinstance(bs.get("compressed"), dict):
-                    cmp_blk = bs["compressed"]
-                    cmp_blk["periods"] = built["compressed"]["periods"]
-                    for fld in ("summary_note", "dismissal_hm", "sections"):
-                        if not cmp_blk.get(fld):
-                            cmp_blk[fld] = built["compressed"][fld]
-                    if isinstance(cmp_blk.get("sections"), list):
-                        clean_secs = []
-                        for sec in cmp_blk["sections"]:
-                            if isinstance(sec, dict) and isinstance(sec.get("periods"), list):
-                                p_ints = [
-                                    pv for pv in (_parse_json_int_field(x) for x in sec["periods"])
-                                    if pv is not None and 1 <= pv <= 16
-                                ]
-                                if p_ints:
-                                    clean_secs.append({**sec, "periods": p_ints})
-                        cmp_blk["sections"] = clean_secs or built["compressed"]["sections"]
-                    else:
-                        cmp_blk["sections"] = built["compressed"]["sections"]
-                elif built.get("compressed") and not bs.get("compressed"):
-                    bs["compressed"] = built["compressed"]
-                bell = bs
-                bell_from_source = True
+        bell = _import_bell_schedule(data["bell_schedule"])
+        bell_from_source = bool(bell)
 
     if bell is None:
         inferred_reg: dict[str, str] = {}
@@ -2033,4 +2132,21 @@ def parse_ai_json_timetable(raw_text: str) -> dict[str, Any]:
         "day_tips": normalized_tips,
         "source_track": "ai_json",
     }
-    return {"ok": True, "error": "", "template": template}
+    saved = data.get("selected_electives")
+    if isinstance(saved, dict) and normalized_groups:
+        valid = {
+            group: picked for group, opts in normalized_groups.items()
+            if isinstance((picked := saved.get(group)), str)
+            and picked in {e["option_id"] for e in build_elective_option_entries(opts)}
+        }
+        if valid:
+            template["selected_electives"] = valid
+    edits = data.get("personal_lesson_edits")
+    if isinstance(edits, dict) and normalized_groups:
+        template["personal_lesson_edits"] = {
+            key: {field: item[field] for field in ("option", "teacher", "room")}
+            for key, item in edits.items()
+            if re.fullmatch(r"(?:[1-9]|1[0-4]):(?:[1-9]|1[0-6])", key) and isinstance(item, dict)
+            and all(isinstance(item.get(field), str) for field in ("option", "teacher", "room"))
+        }
+    return {"ok": True, "error": "", "template": template, "warnings": warnings}

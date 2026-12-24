@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import traceback
 import urllib.parse
 from typing import Any
 
@@ -19,6 +20,30 @@ from i18n import normalize_lang, tr
 from ui_embeds import build_setup_dashboard_embed
 
 _UI_LOGGER = logging.getLogger(__name__)
+
+
+def error_location(error: BaseException) -> str:
+    """Keep useful locations without printing exception messages, input or local variables."""
+    frames = [
+        f"{os.path.basename(frame.f_code.co_filename)}:{line} {frame.f_code.co_name}"
+        for frame, line in traceback.walk_tb(error.__traceback__)
+    ]
+    return " -> ".join(frames[-6:])
+
+
+def editor_context(user: dict[str, Any] | None) -> tuple[Any, ...]:
+    """Identify the school and class version from which a form was opened."""
+    return tuple((user or {}).get(key) for key in (
+        "school_key", "managed_class_id", "synced_class_version", "class_name", "created_at",
+    ))
+
+
+async def reject_stale_edit(interaction: discord.Interaction, lang: str) -> None:
+    await interaction.response.send_message(
+        tr(lang, "⚠️ 課表或校曆已變更，請從 `/setup` 重新打開編輯頁。",
+           "⚠️ Your timetable or calendar has changed. Reopen the editor from `/setup`."),
+        ephemeral=True,
+    )
 
 
 def resolve_locale_lang(interaction: Any) -> str:
@@ -44,12 +69,11 @@ async def handle_ui_error(
     """
     err_id = f"ERR-{secrets.token_hex(2).upper()}"
     _UI_LOGGER.error(
-        "[%s] %s failed (%s): %s",
+        "[%s] %s failed (%s) %s",
         err_id,
         source,
         type(error).__name__,
-        error,
-        exc_info=(type(error), error, error.__traceback__),
+        error_location(error),
     )
     lang = "zh-Hant"
     try:

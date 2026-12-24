@@ -471,7 +471,6 @@ class CalendarSnapshotPickerView(discord.ui.View):
                     ephemeral=True,
                 )
                 return
-            self.db.leave_managed_class(self.user_id)
             embed, _ = _dashboard_for_user(self.db, self.user_id)
             days_cnt = len(bound.get("cache_cycle_days") or {})
             ev_cnt = len(bound.get("cache_events") or {})
@@ -527,7 +526,6 @@ class CalendarSnapshotPickerView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        self.db.leave_managed_class(self.user_id)
         snap, _ = adopted
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
@@ -591,6 +589,7 @@ class SnapshotPreviewConfirmView(discord.ui.View):
         self.user_id = str(user_id)
         self.draft = draft
         self.existing_match = existing_match
+        self._published = False
         lang = _user_lang(db, self.user_id)
         self.lang = lang
         self.confirm_publish_btn.label = tr(lang, "✅ 核對無誤，存入本校資料庫並套用", "✅ Verified — Save & Apply")
@@ -646,28 +645,27 @@ class SnapshotPreviewConfirmView(discord.ui.View):
         if str(interaction.user.id) != self.user_id:
             await interaction.response.send_message(tr(lang, "只有本人可以確認哦。", "Only the owner can confirm."), ephemeral=True)
             return
-        snap = self.db.create_calendar_snapshot(
-            school_name=self.draft["school_name"],
-            academic_year=self.draft["academic_year"],
-            calendar_payload=self.draft["calendar_payload"],
-            calendar_mode=self.draft["calendar_mode"],
-            cycle_length=int(self.draft["cycle_length"]),
-            source_url=self.draft.get("source_url", ""),
-            source_sha256=self.draft.get("source_sha256", ""),
-            creator_user_id=self.user_id,
-            initial_adopt_count=0,
-        )
-        adopted = self.db.adopt_calendar_snapshot(self.user_id, snap["snapshot_id"])
-        if adopted is None:
+        if self._published:
             await interaction.response.send_message(
-                tr(
-                    lang,
-                    "⚠️ 套用校曆快照時遇到異常，請重新點一次按鈕或搜尋校曆庫套用。",
-                    "⚠️ Could not apply the snapshot right now — please try again or search the library.",
-                ),
-                ephemeral=True,
+                tr(lang, "此校曆草稿已經儲存。", "This calendar draft has already been saved."), ephemeral=True,
             )
             return
+        with self.db.transaction():
+            snap = self.db.create_calendar_snapshot(
+                school_name=self.draft["school_name"],
+                academic_year=self.draft["academic_year"],
+                calendar_payload=self.draft["calendar_payload"],
+                calendar_mode=self.draft["calendar_mode"],
+                cycle_length=int(self.draft["cycle_length"]),
+                source_url=self.draft.get("source_url", ""),
+                source_sha256=self.draft.get("source_sha256", ""),
+                creator_user_id=self.user_id,
+                initial_adopt_count=0,
+            )
+            adopted = self.db.adopt_calendar_snapshot(self.user_id, snap["snapshot_id"])
+            if adopted is None:
+                raise RuntimeError("New calendar snapshot could not be applied")
+        self._published = True
         snap, _ = adopted
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(

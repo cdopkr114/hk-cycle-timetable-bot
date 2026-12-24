@@ -1975,13 +1975,15 @@ class TestUIAndBot(unittest.TestCase):
             cycle_days={"1": [{"period": 1, "subject": "ENG"}]},
         )
         self.db.update_user_calibration("u_cal_hol", {"anchor_date": "2026-12-24", "anchor_day": 1, "cycle_length": 6})
-        p_xmas, _ = build_user_schedule_payload(
-            self.db,
-            "u_cal_hol",
-            mode="next_school",
-            custom="2026-12-25",
-            now_dt=datetime(2026, 12, 24, 9, 0, tzinfo=hkt),
-        )
+        # Exercise calibrated fallback without relying on DNS or an external server.
+        with patch("schedule_engine.safe_fetch_text", side_effect=FetchBlockedError("timeout", "timeout")):
+            p_xmas, _ = build_user_schedule_payload(
+                self.db,
+                "u_cal_hol",
+                mode="next_school",
+                custom="2026-12-25",
+                now_dt=datetime(2026, 12, 24, 9, 0, tzinfo=hkt),
+            )
         self.assertIsNone(p_xmas["info"]["cycle_day"])
         self.assertTrue(p_xmas["info"]["is_holiday"])
 

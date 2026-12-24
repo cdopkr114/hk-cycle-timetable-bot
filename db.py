@@ -17,9 +17,13 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+import weakref
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate, ParamSpec, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from i18n import normalize_lang
@@ -27,7 +31,8 @@ from i18n import normalize_lang
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "timetable.db"
 SHARE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-PUSH_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+PUSH_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$", re.ASCII)
+_BACKUP_NAME_RE = re.compile(r"timetable-[0-9]{8}-[0-9]{6}(?:-[0-9]{6}(?:-[0-9]+)?)?\.db")
 
 
 def _local_tz() -> timezone | ZoneInfo:
@@ -126,6 +131,18 @@ class CooldownManager:
 
 
 _UNSET: Any = object()
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def atomic(func: Callable[Concatenate[TimetableDB, _P], _T]) -> Callable[Concatenate[TimetableDB, _P], _T]:
+    """Run a synchronous service operation in one database transaction."""
+    @wraps(func)
+    def wrapped(db: TimetableDB, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        with db.transaction():
+            return func(db, *args, **kwargs)
+
+    return wrapped
 
 
 class TimetableDB:
@@ -133,9 +150,11 @@ class TimetableDB:
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         raw_path = db_path or os.getenv("DB_PATH") or DEFAULT_DB_PATH
-        raw_str = str(raw_path).strip()
+        raw_str = str(raw_path).strip() or str(DEFAULT_DB_PATH)
         self._is_special_uri = raw_str == ":memory:" or raw_str.startswith("file:")
         self._lock = threading.RLock()
+        self._backup_lock = threading.Lock()
+        self._refresh_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
         if self._is_special_uri:
             self.db_path = Path(raw_str)
             self._conn = sqlite3.connect(raw_str, check_same_thread=False, uri=raw_str.startswith("file:"))
@@ -143,7 +162,7 @@ class TimetableDB:
             p = Path(raw_str)
             if not p.is_absolute():
                 p = BASE_DIR / p
-            p.parent.mkdir(parents=True, exist_ok=True)
+            p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.db_path = p
             self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -155,7 +174,7 @@ class TimetableDB:
                 Path(f"{self.db_path}-shm"),
             ):
                 try:
-                    if p_item.exists():
+                    if not p_item.is_symlink() and p_item.is_file():
                         os.chmod(p_item, 0o600)
                 except OSError:
                     pass
@@ -288,6 +307,35 @@ class TimetableDB:
                     cur.execute("DROP TABLE ai_usage_log")
             self._conn.commit()
 
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Cursor]:
+        """Serialize a logical write across threads and nested repository calls.
+
+        Inner writes release only their savepoint. Only the outermost scope can
+        commit a publication, so a failed member update also rolls back its version.
+        Never await or perform network I/O inside this synchronous scope.
+        """
+        with self._lock:
+            nested = self._conn.in_transaction
+            cur = self._conn.cursor()
+            try:
+                cur.execute("SAVEPOINT hktt_write" if nested else "BEGIN IMMEDIATE")
+                try:
+                    yield cur
+                    if nested:
+                        cur.execute("RELEASE hktt_write")
+                    else:
+                        self._conn.commit()
+                except BaseException:
+                    if nested and self._conn.in_transaction:
+                        cur.execute("ROLLBACK TO hktt_write")
+                        cur.execute("RELEASE hktt_write")
+                    elif not nested:
+                        self._conn.rollback()
+                    raise
+            finally:
+                cur.close()
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -386,6 +434,19 @@ class TimetableDB:
 
     # ---------- School operations ----------
 
+    @contextmanager
+    def calendar_refresh(self, school_key: str) -> Iterator[bool]:
+        """Coalesce concurrent downloads without holding the SQLite lock during I/O."""
+        with self._lock:
+            lock = self._refresh_locks.setdefault(school_key, threading.Lock())
+        first = lock.acquire(blocking=False)
+        if not first:
+            lock.acquire()
+        try:
+            yield first
+        finally:
+            lock.release()
+
     def get_school(self, school_key: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
@@ -465,6 +526,11 @@ class TimetableDB:
                 now,
             ),
         )
+        if existing and (existing["cycle_ics_url"], existing["events_ics_url"]) != (next_cycle_url, next_events_url):
+            # Events can be a merge of both feeds. Do not reuse them for different sources.
+            self._update_school_cache_unlocked(
+                school_key, cycle_days={}, event_ranges=[], synced_at_ts=0, synced_at_local=""
+            )
         return self._row_to_school(
             self._conn.execute("SELECT * FROM schools WHERE school_key = ?", (school_key,)).fetchone()
         )  # type: ignore[return-value]
@@ -483,25 +549,20 @@ class TimetableDB:
         offline_config: dict[str, Any] | None = None,
         cache_ttl_seconds: int = 21600,
     ) -> dict[str, Any]:
-        with self._lock:
-            try:
-                rec = self._upsert_school_unlocked(
-                    school_key=school_key,
-                    name=name,
-                    short_name=short_name,
-                    calendar_mode=calendar_mode,
-                    calendar_page_url=calendar_page_url,
-                    cycle_ics_url=cycle_ics_url,
-                    events_ics_url=events_ics_url,
-                    cycle_length=cycle_length,
-                    offline_config=offline_config,
-                    cache_ttl_seconds=cache_ttl_seconds,
-                )
-                self._conn.commit()
-                return rec
-            except Exception:
-                self._conn.rollback()
-                raise
+        with self.transaction():
+            rec = self._upsert_school_unlocked(
+                school_key=school_key,
+                name=name,
+                short_name=short_name,
+                calendar_mode=calendar_mode,
+                calendar_page_url=calendar_page_url,
+                cycle_ics_url=cycle_ics_url,
+                events_ics_url=events_ics_url,
+                cycle_length=cycle_length,
+                offline_config=offline_config,
+                cache_ttl_seconds=cache_ttl_seconds,
+            )
+            return rec
 
     def _update_school_cache_unlocked(
         self,
@@ -545,20 +606,15 @@ class TimetableDB:
         synced_at_local: str,
         last_error: str = "",
     ) -> None:
-        with self._lock:
-            try:
-                self._update_school_cache_unlocked(
-                    school_key,
-                    cycle_days=cycle_days,
-                    event_ranges=event_ranges,
-                    synced_at_ts=synced_at_ts,
-                    synced_at_local=synced_at_local,
-                    last_error=last_error,
-                )
-                self._conn.commit()
-            except Exception:
-                self._conn.rollback()
-                raise
+        with self.transaction():
+            self._update_school_cache_unlocked(
+                school_key,
+                cycle_days=cycle_days,
+                event_ranges=event_ranges,
+                synced_at_ts=synced_at_ts,
+                synced_at_local=synced_at_local,
+                last_error=last_error,
+            )
 
     def list_active_ics_schools(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -692,10 +748,11 @@ class TimetableDB:
 
     def bind_existing_school(self, discord_user_id: str | int, school_key: str) -> dict[str, Any] | None:
         uid = str(discord_user_id)
-        with self._lock:
+        with self.transaction():
             school = self.get_school(school_key)
             if school is None:
                 return None
+            self.leave_managed_class(uid)
             self.upsert_user(uid, school_key=school["school_key"], clear_calibration=True)
             return school
 
@@ -892,29 +949,24 @@ class TimetableDB:
         calibration_source: str | None = None,
         language: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            try:
-                rec = self._upsert_user_unlocked(
-                    discord_user_id,
-                    school_key=school_key,
-                    class_name=class_name,
-                    homeroom=homeroom,
-                    electives_summary=electives_summary,
-                    bell_schedule=bell_schedule,
-                    subjects=subjects,
-                    cycle_days=cycle_days,
-                    raw_class_template=raw_class_template,
-                    day_tips=day_tips,
-                    calibration=calibration,
-                    clear_calibration=clear_calibration,
-                    calibration_source=calibration_source,
-                    language=language,
-                )
-                self._conn.commit()
-                return rec
-            except Exception:
-                self._conn.rollback()
-                raise
+        with self.transaction():
+            rec = self._upsert_user_unlocked(
+                discord_user_id,
+                school_key=school_key,
+                class_name=class_name,
+                homeroom=homeroom,
+                electives_summary=electives_summary,
+                bell_schedule=bell_schedule,
+                subjects=subjects,
+                cycle_days=cycle_days,
+                raw_class_template=raw_class_template,
+                day_tips=day_tips,
+                calibration=calibration,
+                clear_calibration=clear_calibration,
+                calibration_source=calibration_source,
+                language=language,
+            )
+            return rec
 
     def update_user_language(self, discord_user_id: str | int, language: str) -> dict[str, Any]:
         uid = str(discord_user_id)
@@ -937,18 +989,14 @@ class TimetableDB:
             existing = self.get_user(uid)
             if existing is None:
                 return None
-            try:
+            with self.transaction():
                 self._upsert_user_unlocked(
                     uid,
                     calibration=calibration,
                     clear_calibration=(calibration is None),
                     calibration_source=cal_src,
                 )
-                self._conn.commit()
                 return self.get_user(uid)
-            except Exception:
-                self._conn.rollback()
-                raise
 
     # ---------- Nightly DM Push ----------
 
@@ -967,7 +1015,7 @@ class TimetableDB:
         else:
             cleaned_time = None
 
-        with self._lock:
+        with self.transaction():
             existing = self.get_user(uid)
             if existing is None:
                 return None
@@ -982,7 +1030,6 @@ class TimetableDB:
                 """,
                 (1 if enabled else 0, next_time, _utc_now_iso(), uid),
             )
-            self._conn.commit()
             return self.get_user(uid)
 
     def list_due_dm_push_users(
@@ -991,6 +1038,7 @@ class TimetableDB:
         current_hm: str,
         *,
         max_lag_minutes: int = 45,
+        lightweight: bool = False,
     ) -> list[dict[str, Any]]:
         hm_clean = (current_hm or "").strip()
         if not PUSH_TIME_RE.fullmatch(hm_clean):
@@ -1002,11 +1050,12 @@ class TimetableDB:
         except Exception:
             return []
 
-        yesterday_iso = (ref_date - timedelta(days=1)).isoformat()
+        local_date_iso = ref_date.isoformat()
+        yesterday_iso = (ref_date - timedelta(days=1)).isoformat() if ref_date > date.min else ""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM users WHERE dm_push_enabled = 1"
-            ).fetchall()
+                "SELECT discord_user_id, dm_push_time, dm_last_pushed_date FROM users WHERE dm_push_enabled = 1"
+            )
             due: list[dict[str, Any]] = []
             for r in rows:
                 if r is None:
@@ -1020,7 +1069,7 @@ class TimetableDB:
 
                 target_push_date = ""
                 lag = cur_mins - p_mins
-                if 0 <= lag <= max_lag_minutes and last_pushed != local_date_iso:
+                if 0 <= lag <= max_lag_minutes and last_pushed < local_date_iso:
                     target_push_date = local_date_iso
                 elif cur_mins < max_lag_minutes and (not last_pushed or last_pushed < yesterday_iso):
                     # Handle midnight rollover (e.g. scheduled 23:55, checked at 00:05) without re-pushing today's users
@@ -1028,7 +1077,7 @@ class TimetableDB:
                     if 0 <= wrap_lag <= max_lag_minutes:
                         target_push_date = yesterday_iso
                 if target_push_date:
-                    user_obj = self._row_to_user(r)
+                    user_obj = dict(r) if lightweight else self.get_user(r["discord_user_id"])
                     if user_obj is not None:
                         user_obj["_push_target_date"] = target_push_date
                         due.append(user_obj)
@@ -1036,12 +1085,11 @@ class TimetableDB:
 
     def mark_dm_pushed(self, discord_user_id: str | int, local_date_iso: str) -> None:
         uid = str(discord_user_id)
-        with self._lock:
+        with self.transaction():
             self._conn.execute(
                 "UPDATE users SET dm_last_pushed_date = ? WHERE discord_user_id = ?",
                 (local_date_iso, uid),
             )
-            self._conn.commit()
 
     # ---------- Immutable School Calendar Snapshots (Anti-Poisoning) ----------
 
@@ -1090,7 +1138,7 @@ class TimetableDB:
         now = _utc_now_iso()
         uid = str(creator_user_id) if creator_user_id else ""
 
-        with self._lock:
+        with self.transaction():
             for _ in range(16):
                 suffix = "".join(secrets.choice(SHARE_ALPHABET) for _ in range(6))
                 snap_id = f"CAL-{suffix}"
@@ -1122,7 +1170,6 @@ class TimetableDB:
                             now,
                         ),
                     )
-                    self._conn.commit()
                     return self.get_calendar_snapshot(snap_id)  # type: ignore[return-value]
         raise RuntimeError("無法產生唯一校曆快照編號，請稍後再試。")
 
@@ -1222,7 +1269,7 @@ class TimetableDB:
         snapshot_id: str,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         uid = str(discord_user_id)
-        with self._lock:
+        with self.transaction():
             snap = self.get_calendar_snapshot(snapshot_id)
             if snap is None:
                 return None
@@ -1242,7 +1289,7 @@ class TimetableDB:
             existing_user = self.get_user(uid)
             prev_school_key = (existing_user or {}).get("school_key")
 
-            try:
+            with self.transaction():
                 self._upsert_school_unlocked(
                     school_key=school_key,
                     name=snap["school_name"],
@@ -1260,6 +1307,7 @@ class TimetableDB:
                     synced_at_local=f"校曆快照 {snap['snapshot_id']} ({snap['academic_year']})",
                     last_error="",
                 )
+                self.leave_managed_class(uid)
                 user_rec = self._upsert_user_unlocked(uid, school_key=school_key, clear_calibration=True)
                 is_creator_repeat = bool(uid and uid == snap.get("creator_user_id") and int(snap.get("adopt_count") or 0) >= 1)
                 if prev_school_key != school_key and not is_creator_repeat:
@@ -1267,12 +1315,8 @@ class TimetableDB:
                         "UPDATE calendar_snapshots SET adopt_count = adopt_count + 1 WHERE snapshot_id = ?",
                         (snap["snapshot_id"],),
                     )
-                self._conn.commit()
                 snap = self.get_calendar_snapshot(snap["snapshot_id"]) or snap
                 return snap, user_rec
-            except Exception:
-                self._conn.rollback()
-                raise
 
     # ---------- Share codes ----------
 
@@ -1287,7 +1331,7 @@ class TimetableDB:
         uid = str(creator_user_id)
         now_dt = datetime.now(timezone.utc).replace(microsecond=0)
         exp_dt = now_dt + timedelta(days=ttl_days)
-        with self._lock:
+        with self.transaction():
             for _ in range(16):
                 suffix = "".join(secrets.choice(SHARE_ALPHABET) for _ in range(6))
                 code = f"HK-{suffix}"
@@ -1312,7 +1356,6 @@ class TimetableDB:
                             exp_dt.isoformat(),
                         ),
                     )
-                    self._conn.commit()
                     return code
         raise RuntimeError("無法產生唯一分享碼，請稍後再試。")
 
@@ -1320,26 +1363,20 @@ class TimetableDB:
         code = (raw_code or "").strip().upper()
         if not code:
             return None
-        with self._lock:
+        with self.transaction():
             row = self._conn.execute(
                 "SELECT * FROM share_codes WHERE code = ?",
                 (code,),
             ).fetchone()
             if row is None:
                 return None
-            try:
-                expires_at = datetime.fromisoformat(row["expires_at"])
-                if expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=timezone.utc)
-            except Exception:
-                return None
-            if expires_at < datetime.now(timezone.utc):
+            expires_at = _parse_utc_dt(row["expires_at"])
+            if expires_at is None or expires_at <= datetime.now(timezone.utc):
                 return None
             self._conn.execute(
                 "UPDATE share_codes SET use_count = use_count + 1 WHERE code = ?",
                 (code,),
             )
-            self._conn.commit()
             return {
                 "code": row["code"],
                 "creator_user_id": row["creator_user_id"],
@@ -1353,17 +1390,14 @@ class TimetableDB:
     def prune_expired_share_codes(self, now_dt: datetime | None = None) -> int:
         """Delete expired share codes so unreferenced school caches can be garbage-collected."""
         ref_now = now_dt or datetime.now(timezone.utc)
-        with self._lock:
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        with self.transaction():
             rows = self._conn.execute("SELECT code, expires_at FROM share_codes").fetchall()
             expired_codes: list[str] = []
             for r in rows:
-                try:
-                    exp_dt = datetime.fromisoformat(r["expires_at"])
-                    if exp_dt.tzinfo is None:
-                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-                    if exp_dt < ref_now:
-                        expired_codes.append(r["code"])
-                except Exception:
+                exp_dt = _parse_utc_dt(r["expires_at"])
+                if exp_dt is None or exp_dt <= ref_now:
                     expired_codes.append(r["code"])
             if not expired_codes:
                 return 0
@@ -1371,7 +1405,6 @@ class TimetableDB:
                 "DELETE FROM share_codes WHERE code = ?",
                 [(c,) for c in expired_codes],
             )
-            self._conn.commit()
             return len(expired_codes)
 
     # ---------- B2C2B Managed Classes ----------
@@ -1445,12 +1478,11 @@ class TimetableDB:
         cid = (class_id or "").strip().upper()
         if not cid:
             return
-        with self._lock:
+        with self.transaction():
             self._conn.execute(
                 "UPDATE managed_classes SET query_count = query_count + 1 WHERE class_id = ?",
                 (cid,),
             )
-            self._conn.commit()
 
     def create_managed_class(
         self,
@@ -1466,48 +1498,42 @@ class TimetableDB:
     ) -> dict[str, Any]:
         uid = str(manager_user_id)
         now = _utc_now_iso()
-        with self._lock:
-            cur = self._conn.cursor()
-            try:
-                resolved_sk: str | None = None
-                if school_key and str(school_key).strip():
-                    cand = str(school_key).strip()
-                    if cur.execute("SELECT 1 FROM schools WHERE school_key = ?", (cand,)).fetchone() is not None:
-                        resolved_sk = cand
-                class_id = self._generate_unique_class_code_unlocked(cur, "class_id")
-                join_code = class_id
-                cal_json = _json_dumps(class_calibration) if class_calibration is not None else ""
-                cur.execute(
-                    """
-                    INSERT INTO managed_classes (
-                        class_id, join_code, manager_user_id, school_key, school_name,
-                        class_name, homeroom, template_json, class_calibration_json,
-                        version, last_change_note, join_count, query_count, sync_push_count,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, 0, 1, ?, ?)
-                    """,
-                    (
-                        class_id,
-                        join_code,
-                        uid,
-                        resolved_sk,
-                        str(school_name or ""),
-                        str(class_name or ""),
-                        str(homeroom or ""),
-                        _json_dumps(template),
-                        cal_json,
-                        str(last_change_note or "")[:160],
-                        now,
-                        now,
-                    ),
-                )
-                self._conn.commit()
-                return self._row_to_managed_class(
-                    self._conn.execute("SELECT * FROM managed_classes WHERE class_id = ?", (class_id,)).fetchone()
-                )  # type: ignore[return-value]
-            except Exception:
-                self._conn.rollback()
-                raise
+        with self.transaction() as cur:
+            resolved_sk: str | None = None
+            if school_key and str(school_key).strip():
+                cand = str(school_key).strip()
+                if cur.execute("SELECT 1 FROM schools WHERE school_key = ?", (cand,)).fetchone() is not None:
+                    resolved_sk = cand
+            class_id = self._generate_unique_class_code_unlocked(cur, "class_id")
+            join_code = class_id
+            cal_json = _json_dumps(class_calibration) if class_calibration is not None else ""
+            cur.execute(
+                """
+                INSERT INTO managed_classes (
+                    class_id, join_code, manager_user_id, school_key, school_name,
+                    class_name, homeroom, template_json, class_calibration_json,
+                    version, last_change_note, join_count, query_count, sync_push_count,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, 0, 1, ?, ?)
+                """,
+                (
+                    class_id,
+                    join_code,
+                    uid,
+                    resolved_sk,
+                    str(school_name or ""),
+                    str(class_name or ""),
+                    str(homeroom or ""),
+                    _json_dumps(template),
+                    cal_json,
+                    str(last_change_note or "")[:160],
+                    now,
+                    now,
+                ),
+            )
+            return self._row_to_managed_class(
+                self._conn.execute("SELECT * FROM managed_classes WHERE class_id = ?", (class_id,)).fetchone()
+            )  # type: ignore[return-value]
 
     def update_managed_class(
         self,
@@ -1526,68 +1552,62 @@ class TimetableDB:
         cid = (class_id or "").strip().upper()
         uid = str(manager_user_id)
         now = _utc_now_iso()
-        with self._lock:
-            cur = self._conn.cursor()
-            try:
-                row = cur.execute("SELECT * FROM managed_classes WHERE class_id = ?", (cid,)).fetchone()
-                if row is None or str(row["manager_user_id"]) != uid:
-                    return None
-                next_sk = row["school_key"]
-                if school_key is not _UNSET:
-                    if school_key and str(school_key).strip():
-                        cand = str(school_key).strip()
-                        if cur.execute("SELECT 1 FROM schools WHERE school_key = ?", (cand,)).fetchone() is not None:
-                            next_sk = cand
-                    else:
-                        next_sk = None
-                next_sname = row["school_name"] if school_name is _UNSET else str(school_name or "")
-                next_cname = row["class_name"] if class_name is _UNSET else str(class_name or "")
-                next_hr = row["homeroom"] if homeroom is _UNSET else str(homeroom or "")
-                next_tpl = row["template_json"] if template is _UNSET else _json_dumps(template or {})
-                if class_calibration is _UNSET:
-                    next_cal = row["class_calibration_json"]
+        with self.transaction() as cur:
+            row = cur.execute("SELECT * FROM managed_classes WHERE class_id = ?", (cid,)).fetchone()
+            if row is None or str(row["manager_user_id"]) != uid:
+                return None
+            next_sk = row["school_key"]
+            if school_key is not _UNSET:
+                if school_key and str(school_key).strip():
+                    cand = str(school_key).strip()
+                    if cur.execute("SELECT 1 FROM schools WHERE school_key = ?", (cand,)).fetchone() is not None:
+                        next_sk = cand
                 else:
-                    next_cal = _json_dumps(class_calibration) if class_calibration is not None else ""
-                next_note = row["last_change_note"] if last_change_note is _UNSET else str(last_change_note or "")[:160]
-                next_ver = int(row["version"] or 1) + (1 if bump_version else 0)
-                next_push = int(row["sync_push_count"] or 0) + (1 if bump_version else 0)
-                cur.execute(
-                    """
-                    UPDATE managed_classes
-                    SET school_key = ?,
-                        school_name = ?,
-                        class_name = ?,
-                        homeroom = ?,
-                        template_json = ?,
-                        class_calibration_json = ?,
-                        version = ?,
-                        last_change_note = ?,
-                        sync_push_count = ?,
-                        updated_at = ?
-                    WHERE class_id = ? AND manager_user_id = ?
-                    """,
-                    (
-                        next_sk,
-                        next_sname,
-                        next_cname,
-                        next_hr,
-                        next_tpl,
-                        next_cal,
-                        next_ver,
-                        next_note,
-                        next_push,
-                        now,
-                        cid,
-                        uid,
-                    ),
-                )
-                self._conn.commit()
-                return self._row_to_managed_class(
-                    self._conn.execute("SELECT * FROM managed_classes WHERE class_id = ?", (cid,)).fetchone()
-                )
-            except Exception:
-                self._conn.rollback()
-                raise
+                    next_sk = None
+            next_sname = row["school_name"] if school_name is _UNSET else str(school_name or "")
+            next_cname = row["class_name"] if class_name is _UNSET else str(class_name or "")
+            next_hr = row["homeroom"] if homeroom is _UNSET else str(homeroom or "")
+            next_tpl = row["template_json"] if template is _UNSET else _json_dumps(template or {})
+            if class_calibration is _UNSET:
+                next_cal = row["class_calibration_json"]
+            else:
+                next_cal = _json_dumps(class_calibration) if class_calibration is not None else ""
+            next_note = row["last_change_note"] if last_change_note is _UNSET else str(last_change_note or "")[:160]
+            next_ver = int(row["version"] or 1) + (1 if bump_version else 0)
+            next_push = int(row["sync_push_count"] or 0) + (1 if bump_version else 0)
+            cur.execute(
+                """
+                UPDATE managed_classes
+                SET school_key = ?,
+                    school_name = ?,
+                    class_name = ?,
+                    homeroom = ?,
+                    template_json = ?,
+                    class_calibration_json = ?,
+                    version = ?,
+                    last_change_note = ?,
+                    sync_push_count = ?,
+                    updated_at = ?
+                WHERE class_id = ? AND manager_user_id = ?
+                """,
+                (
+                    next_sk,
+                    next_sname,
+                    next_cname,
+                    next_hr,
+                    next_tpl,
+                    next_cal,
+                    next_ver,
+                    next_note,
+                    next_push,
+                    now,
+                    cid,
+                    uid,
+                ),
+            )
+            return self._row_to_managed_class(
+                self._conn.execute("SELECT * FROM managed_classes WHERE class_id = ?", (cid,)).fetchone()
+            )
 
     def rotate_managed_class_join_code(
         self,
@@ -1596,24 +1616,18 @@ class TimetableDB:
     ) -> dict[str, Any] | None:
         cid = (class_id or "").strip().upper()
         uid = str(manager_user_id)
-        with self._lock:
-            cur = self._conn.cursor()
-            try:
-                row = cur.execute("SELECT * FROM managed_classes WHERE class_id = ?", (cid,)).fetchone()
-                if row is None or str(row["manager_user_id"]) != uid:
-                    return None
-                new_code = self._generate_unique_class_code_unlocked(cur, "join_code")
-                cur.execute(
-                    "UPDATE managed_classes SET join_code = ?, updated_at = ? WHERE class_id = ? AND manager_user_id = ?",
-                    (new_code, _utc_now_iso(), cid, uid),
-                )
-                self._conn.commit()
-                return self._row_to_managed_class(
-                    self._conn.execute("SELECT * FROM managed_classes WHERE class_id = ?", (cid,)).fetchone()
-                )
-            except Exception:
-                self._conn.rollback()
-                raise
+        with self.transaction() as cur:
+            row = cur.execute("SELECT * FROM managed_classes WHERE class_id = ?", (cid,)).fetchone()
+            if row is None or str(row["manager_user_id"]) != uid:
+                return None
+            new_code = self._generate_unique_class_code_unlocked(cur, "join_code")
+            cur.execute(
+                "UPDATE managed_classes SET join_code = ?, updated_at = ? WHERE class_id = ? AND manager_user_id = ?",
+                (new_code, _utc_now_iso(), cid, uid),
+            )
+            return self._row_to_managed_class(
+                self._conn.execute("SELECT * FROM managed_classes WHERE class_id = ?", (cid,)).fetchone()
+            )
 
     def disband_managed_class(
         self,
@@ -1622,47 +1636,41 @@ class TimetableDB:
     ) -> dict[str, int] | None:
         cid = (class_id or "").strip().upper()
         uid = str(manager_user_id)
-        with self._lock:
-            cur = self._conn.cursor()
-            try:
-                row = cur.execute(
-                    "SELECT class_id, school_key FROM managed_classes WHERE class_id = ? AND manager_user_id = ?",
-                    (cid, uid),
+        with self.transaction() as cur:
+            row = cur.execute(
+                "SELECT class_id, school_key FROM managed_classes WHERE class_id = ? AND manager_user_id = ?",
+                (cid, uid),
+            ).fetchone()
+            if row is None:
+                return None
+            mc_school_key = str(row["school_key"] or "")
+            cur.execute(
+                """
+                UPDATE users
+                SET managed_class_id = '',
+                    synced_class_version = 0,
+                    calibration_source = 'personal',
+                    updated_at = ?
+                WHERE managed_class_id = ?
+                """,
+                (_utc_now_iso(), cid),
+            )
+            detached = cur.rowcount
+            cur.execute("DELETE FROM managed_classes WHERE class_id = ? AND manager_user_id = ?", (cid, uid))
+            # Garbage-collect unreferenced pack-* school rows so disbanded imports never accumulate
+            if mc_school_key.startswith("pack-"):
+                s_row = cur.execute(
+                    "SELECT offline_config_json FROM schools WHERE school_key = ?",
+                    (mc_school_key,),
                 ).fetchone()
-                if row is None:
-                    return None
-                mc_school_key = str(row["school_key"] or "")
-                cur.execute(
-                    """
-                    UPDATE users
-                    SET managed_class_id = '',
-                        synced_class_version = 0,
-                        calibration_source = 'personal',
-                        updated_at = ?
-                    WHERE managed_class_id = ?
-                    """,
-                    (_utc_now_iso(), cid),
-                )
-                detached = cur.rowcount
-                cur.execute("DELETE FROM managed_classes WHERE class_id = ? AND manager_user_id = ?", (cid, uid))
-                # Garbage-collect unreferenced pack-* school rows so disbanded imports never accumulate
-                if mc_school_key.startswith("pack-"):
-                    s_row = cur.execute(
-                        "SELECT offline_config_json FROM schools WHERE school_key = ?",
-                        (mc_school_key,),
-                    ).fetchone()
-                    off_cfg = _json_loads(s_row["offline_config_json"], {}) if s_row else {}
-                    if s_row is not None and not (isinstance(off_cfg, dict) and off_cfg.get("directory_source")):
-                        used = cur.execute("SELECT 1 FROM users WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
-                        shared = cur.execute("SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
-                        managed = cur.execute("SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
-                        if used is None and shared is None and managed is None:
-                            cur.execute("DELETE FROM schools WHERE school_key = ?", (mc_school_key,))
-                self._conn.commit()
-                return {"detached_members": detached}
-            except Exception:
-                self._conn.rollback()
-                raise
+                off_cfg = _json_loads(s_row["offline_config_json"], {}) if s_row else {}
+                if s_row is not None and not (isinstance(off_cfg, dict) and off_cfg.get("directory_source")):
+                    used = cur.execute("SELECT 1 FROM users WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
+                    shared = cur.execute("SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
+                    managed = cur.execute("SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
+                    if used is None and shared is None and managed is None:
+                        cur.execute("DELETE FROM schools WHERE school_key = ?", (mc_school_key,))
+            return {"detached_members": detached}
 
     def bind_user_to_managed_class(
         self,
@@ -1676,61 +1684,57 @@ class TimetableDB:
         uid = str(discord_user_id)
         cid = (class_id or "").strip().upper()
         now = _utc_now_iso()
-        with self._lock:
-            cur = self._conn.cursor()
-            try:
-                if not cid:
-                    return False
-                cls_exists = cur.execute(
-                    "SELECT 1 FROM managed_classes WHERE class_id = ? LIMIT 1",
+        with self.transaction() as cur:
+            if not cid:
+                return False
+            cls_exists = cur.execute(
+                "SELECT 1 FROM managed_classes WHERE class_id = ? LIMIT 1",
+                (cid,),
+            ).fetchone()
+            if cls_exists is None:
+                return False
+            prev_row = cur.execute(
+                "SELECT managed_class_id FROM users WHERE discord_user_id = ?",
+                (uid,),
+            ).fetchone()
+            if prev_row is None:
+                return False
+            was_already_in = str(prev_row["managed_class_id"] or "").upper() == cid
+            if calibration_source in ("personal", "class", "personal_cleared"):
+                u_cur = cur.execute(
+                    """
+                    UPDATE users
+                    SET managed_class_id = ?,
+                        synced_class_version = ?,
+                        calibration_source = ?,
+                        updated_at = ?
+                    WHERE discord_user_id = ?
+                    """,
+                    (cid, int(version), calibration_source, now, uid),
+                )
+            else:
+                u_cur = cur.execute(
+                    """
+                    UPDATE users
+                    SET managed_class_id = ?,
+                        synced_class_version = ?,
+                        updated_at = ?
+                    WHERE discord_user_id = ?
+                    """,
+                    (cid, int(version), now, uid),
+                )
+            if bump_join_count and not was_already_in and u_cur.rowcount > 0:
+                cur.execute(
+                    "UPDATE managed_classes SET join_count = join_count + 1 WHERE class_id = ?",
                     (cid,),
-                ).fetchone()
-                if cls_exists is None:
-                    return False
-                prev_row = cur.execute(
-                    "SELECT managed_class_id FROM users WHERE discord_user_id = ?",
-                    (uid,),
-                ).fetchone()
-                if prev_row is None:
-                    return False
-                was_already_in = str(prev_row["managed_class_id"] or "").upper() == cid
-                if calibration_source in ("personal", "class", "personal_cleared"):
-                    u_cur = cur.execute(
-                        """
-                        UPDATE users
-                        SET managed_class_id = ?,
-                            synced_class_version = ?,
-                            calibration_source = ?,
-                            updated_at = ?
-                        WHERE discord_user_id = ?
-                        """,
-                        (cid, int(version), calibration_source, now, uid),
-                    )
-                else:
-                    u_cur = cur.execute(
-                        """
-                        UPDATE users
-                        SET managed_class_id = ?,
-                            synced_class_version = ?,
-                            updated_at = ?
-                        WHERE discord_user_id = ?
-                        """,
-                        (cid, int(version), now, uid),
-                    )
-                if bump_join_count and not was_already_in and u_cur.rowcount > 0:
-                    cur.execute(
-                        "UPDATE managed_classes SET join_count = join_count + 1 WHERE class_id = ?",
-                        (cid,),
-                    )
-                self._conn.commit()
-                return u_cur.rowcount > 0
-            except Exception:
-                self._conn.rollback()
-                raise
+                )
+            return u_cur.rowcount > 0
 
-    def leave_managed_class(self, discord_user_id: str | int) -> bool:
+    def leave_managed_class(
+        self, discord_user_id: str | int, *, expected_class_id: str | None = None
+    ) -> bool:
         uid = str(discord_user_id)
-        with self._lock:
+        with self.transaction():
             cur = self._conn.execute(
                 """
                 UPDATE users
@@ -1740,15 +1744,15 @@ class TimetableDB:
                     updated_at = ?
                 WHERE discord_user_id = ?
                   AND managed_class_id != ''
+                  AND (? IS NULL OR managed_class_id = ?)
                   AND NOT EXISTS (
                       SELECT 1 FROM managed_classes
                       WHERE class_id = users.managed_class_id
                         AND manager_user_id = users.discord_user_id
                   )
                 """,
-                (_utc_now_iso(), uid),
+                (_utc_now_iso(), uid, expected_class_id, expected_class_id),
             )
-            self._conn.commit()
             return cur.rowcount > 0
 
     # ---------- Privacy deletion ----------
@@ -1760,137 +1764,147 @@ class TimetableDB:
         delete_created_share_codes: bool = True,
     ) -> dict[str, int]:
         uid = str(discord_user_id)
-        with self._lock:
-            cur = self._conn.cursor()
-            try:
-                now_utc = datetime.now(timezone.utc)
-                # 1. Record candidate schools referenced by this user before deleting user / share codes
-                cand_schools: set[str] = set()
-                u_row = cur.execute("SELECT school_key FROM users WHERE discord_user_id = ?", (uid,)).fetchone()
-                if u_row and u_row["school_key"]:
-                    cand_schools.add(str(u_row["school_key"]))
-                if delete_created_share_codes:
-                    for sr in cur.execute("SELECT school_key FROM share_codes WHERE creator_user_id = ?", (uid,)).fetchall():
-                        if sr["school_key"]:
-                            cand_schools.add(str(sr["school_key"]))
+        with self.transaction() as cur:
+            now_utc = datetime.now(timezone.utc)
+            # 1. Record candidate schools referenced by this user before deleting user / share codes
+            cand_schools: set[str] = set()
+            u_row = cur.execute("SELECT school_key FROM users WHERE discord_user_id = ?", (uid,)).fetchone()
+            if u_row and u_row["school_key"]:
+                cand_schools.add(str(u_row["school_key"]))
+            if delete_created_share_codes:
+                for sr in cur.execute("SELECT school_key FROM share_codes WHERE creator_user_id = ?", (uid,)).fetchall():
+                    if sr["school_key"]:
+                        cand_schools.add(str(sr["school_key"]))
 
-                # Detach members from any managed classes owned by this manager (keeping members' timetables intact!)
-                deleted_managed_classes = 0
-                mc_rows = cur.execute(
-                    "SELECT class_id, school_key FROM managed_classes WHERE manager_user_id = ?",
-                    (uid,),
-                ).fetchall()
-                for mr in mc_rows:
-                    mc_id = str(mr["class_id"])
-                    if mr["school_key"]:
-                        cand_schools.add(str(mr["school_key"]))
+            # Detach members from any managed classes owned by this manager (keeping members' timetables intact!)
+            deleted_managed_classes = 0
+            mc_rows = cur.execute(
+                "SELECT class_id, school_key FROM managed_classes WHERE manager_user_id = ?",
+                (uid,),
+            ).fetchall()
+            for mr in mc_rows:
+                mc_id = str(mr["class_id"])
+                if mr["school_key"]:
+                    cand_schools.add(str(mr["school_key"]))
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET managed_class_id = '',
+                        synced_class_version = 0,
+                        calibration_source = 'personal',
+                        updated_at = ?
+                    WHERE managed_class_id = ?
+                    """,
+                    (_utc_now_iso(), mc_id),
+                )
+                cur.execute("DELETE FROM managed_classes WHERE class_id = ?", (mc_id,))
+                deleted_managed_classes += cur.rowcount
+
+            cur.execute("DELETE FROM users WHERE discord_user_id = ?", (uid,))
+            deleted_users = cur.rowcount
+
+            deleted_codes = 0
+            if delete_created_share_codes:
+                cur.execute("DELETE FROM share_codes WHERE creator_user_id = ?", (uid,))
+                deleted_codes = cur.rowcount
+
+            # 2. Prune remaining expired / malformed share codes (other users) using Python UTC parsing
+            sc_rows = cur.execute("SELECT code, expires_at FROM share_codes").fetchall()
+            for sr in sc_rows:
+                exp_dt = _parse_utc_dt(sr["expires_at"])
+                if exp_dt is None or exp_dt < now_utc:
+                    cur.execute("DELETE FROM share_codes WHERE code = ?", (sr["code"],))
+
+            legacy_cols = {r["name"] for r in cur.execute("PRAGMA table_info(ai_usage_log)")}
+            if "discord_user_id" in legacy_cols:
+                cur.execute("DELETE FROM ai_usage_log WHERE discord_user_id = ?", (uid,))
+            elif "user_id" in legacy_cols:
+                cur.execute("DELETE FROM ai_usage_log WHERE user_id = ?", (uid,))
+
+            # 3. Preserve snapshots still used/adopted by other students or valid share codes
+            snap_rows = cur.execute(
+                "SELECT snapshot_id, adopt_count FROM calendar_snapshots WHERE creator_user_id = ?",
+                (uid,),
+            ).fetchall()
+            deleted_snapshots = 0
+            for sr in snap_rows:
+                sid = sr["snapshot_id"]
+                adopt_cnt = int(sr["adopt_count"] or 0)
+                expected_skey = f"snap-{sid.lower()}"
+                cand_schools.add(expected_skey)
+                ref = cur.execute(
+                    "SELECT 1 FROM users WHERE school_key = ? LIMIT 1",
+                    (expected_skey,),
+                ).fetchone()
+                sc_ref = cur.execute(
+                    "SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1",
+                    (expected_skey,),
+                ).fetchone()
+                mc_ref = cur.execute(
+                    "SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1",
+                    (expected_skey,),
+                ).fetchone()
+                if ref is not None or sc_ref is not None or mc_ref is not None or adopt_cnt > 1:
                     cur.execute(
-                        """
-                        UPDATE users
-                        SET managed_class_id = '',
-                            synced_class_version = 0,
-                            calibration_source = 'personal',
-                            updated_at = ?
-                        WHERE managed_class_id = ?
-                        """,
-                        (_utc_now_iso(), mc_id),
+                        "UPDATE calendar_snapshots SET creator_user_id = '' WHERE snapshot_id = ?",
+                        (sid,),
                     )
-                    cur.execute("DELETE FROM managed_classes WHERE class_id = ?", (mc_id,))
-                    deleted_managed_classes += cur.rowcount
+                else:
+                    cur.execute(
+                        "DELETE FROM calendar_snapshots WHERE snapshot_id = ?",
+                        (sid,),
+                    )
+                    deleted_snapshots += cur.rowcount
 
-                cur.execute("DELETE FROM users WHERE discord_user_id = ?", (uid,))
-                deleted_users = cur.rowcount
+            # 4. Garbage-collect ONLY candidate non-directory schools formerly tied to this user
+            cleaned_schools = 0
+            for skey in cand_schools:
+                if not skey or skey == "demo-example-school":
+                    continue
+                s_row = cur.execute(
+                    "SELECT offline_config_json FROM schools WHERE school_key = ?",
+                    (skey,),
+                ).fetchone()
+                if s_row is None:
+                    continue
+                off_cfg = _json_loads(s_row["offline_config_json"], {})
+                if isinstance(off_cfg, dict) and off_cfg.get("directory_source"):
+                    continue
+                still_used = cur.execute(
+                    "SELECT 1 FROM users WHERE school_key = ? LIMIT 1", (skey,)
+                ).fetchone()
+                still_shared = cur.execute(
+                    "SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1", (skey,)
+                ).fetchone()
+                still_managed = cur.execute(
+                    "SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1", (skey,)
+                ).fetchone()
+                if still_used is None and still_shared is None and still_managed is None:
+                    cur.execute("DELETE FROM schools WHERE school_key = ?", (skey,))
+                    cleaned_schools += cur.rowcount
 
-                deleted_codes = 0
-                if delete_created_share_codes:
-                    cur.execute("DELETE FROM share_codes WHERE creator_user_id = ?", (uid,))
-                    deleted_codes = cur.rowcount
-
-                # 2. Prune remaining expired / malformed share codes (other users) using Python UTC parsing
-                sc_rows = cur.execute("SELECT code, expires_at FROM share_codes").fetchall()
-                for sr in sc_rows:
-                    exp_dt = _parse_utc_dt(sr["expires_at"])
-                    if exp_dt is None or exp_dt < now_utc:
-                        cur.execute("DELETE FROM share_codes WHERE code = ?", (sr["code"],))
-
-                if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'").fetchone():
-                    cur.execute("DELETE FROM ai_usage_log WHERE discord_user_id = ?", (uid,))
-
-                # 3. Preserve snapshots still used/adopted by other students or valid share codes
-                snap_rows = cur.execute(
-                    "SELECT snapshot_id, adopt_count FROM calendar_snapshots WHERE creator_user_id = ?",
-                    (uid,),
-                ).fetchall()
-                deleted_snapshots = 0
-                for sr in snap_rows:
-                    sid = sr["snapshot_id"]
-                    adopt_cnt = int(sr["adopt_count"] or 0)
-                    expected_skey = f"snap-{sid.lower()}"
-                    cand_schools.add(expected_skey)
-                    ref = cur.execute(
-                        "SELECT 1 FROM users WHERE school_key = ? LIMIT 1",
-                        (expected_skey,),
-                    ).fetchone()
-                    sc_ref = cur.execute(
-                        "SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1",
-                        (expected_skey,),
-                    ).fetchone()
-                    mc_ref = cur.execute(
-                        "SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1",
-                        (expected_skey,),
-                    ).fetchone()
-                    if ref is not None or sc_ref is not None or mc_ref is not None or adopt_cnt > 1:
-                        cur.execute(
-                            "UPDATE calendar_snapshots SET creator_user_id = '' WHERE snapshot_id = ?",
-                            (sid,),
-                        )
-                    else:
-                        cur.execute(
-                            "DELETE FROM calendar_snapshots WHERE snapshot_id = ?",
-                            (sid,),
-                        )
-                        deleted_snapshots += cur.rowcount
-
-                # 4. Garbage-collect ONLY candidate non-directory schools formerly tied to this user
-                cleaned_schools = 0
-                for skey in cand_schools:
-                    if not skey or skey == "demo-example-school":
-                        continue
-                    s_row = cur.execute(
-                        "SELECT offline_config_json FROM schools WHERE school_key = ?",
-                        (skey,),
-                    ).fetchone()
-                    if s_row is None:
-                        continue
-                    off_cfg = _json_loads(s_row["offline_config_json"], {})
-                    if isinstance(off_cfg, dict) and off_cfg.get("directory_source"):
-                        continue
-                    still_used = cur.execute(
-                        "SELECT 1 FROM users WHERE school_key = ? LIMIT 1", (skey,)
-                    ).fetchone()
-                    still_shared = cur.execute(
-                        "SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1", (skey,)
-                    ).fetchone()
-                    still_managed = cur.execute(
-                        "SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1", (skey,)
-                    ).fetchone()
-                    if still_used is None and still_shared is None and still_managed is None:
-                        cur.execute("DELETE FROM schools WHERE school_key = ?", (skey,))
-                        cleaned_schools += cur.rowcount
-
-                self._conn.commit()
-                return {
-                    "deleted_users": deleted_users,
-                    "deleted_share_codes": deleted_codes,
-                    "deleted_snapshots": deleted_snapshots,
-                    "deleted_managed_classes": deleted_managed_classes,
-                    "cleaned_orphan_schools": cleaned_schools,
-                }
-            except Exception:
-                self._conn.rollback()
-                raise
+            return {
+                "deleted_users": deleted_users,
+                "deleted_share_codes": deleted_codes,
+                "deleted_snapshots": deleted_snapshots,
+                "deleted_managed_classes": deleted_managed_classes,
+                "cleaned_orphan_schools": cleaned_schools,
+            }
 
     # ---------- Safe online WAL backup ----------
+
+    def _backup_files(self, target_dir: Path) -> Iterator[Path]:
+        for path in target_dir.glob("timetable-*.db"):
+            if not _BACKUP_NAME_RE.fullmatch(path.name):
+                continue
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if not self._is_special_uri and path.samefile(self.db_path):
+                    continue
+            except OSError:
+                continue
+            yield path
 
     def latest_backup_mtime(self, dest_dir: Path | str | None = None) -> float:
         """Return the mtime of the newest existing SQLite backup file, or 0.0 if none exist."""
@@ -1898,7 +1912,7 @@ class TimetableDB:
         if not target_dir.exists():
             return 0.0
         latest = 0.0
-        for p in target_dir.glob("timetable-*.db"):
+        for p in self._backup_files(target_dir):
             try:
                 mt = p.stat().st_mtime
                 if mt > latest:
@@ -1909,16 +1923,18 @@ class TimetableDB:
 
     def backup_to(self, dest_dir: Path | str | None = None, *, keep_count: int = 7) -> Path:
         """Create a consistent 0600 online SQLite backup snapshot atomically without stalling the event loop."""
+        with self._backup_lock:
+            return self._create_backup(dest_dir, keep_count)
+
+    def _create_backup(self, dest_dir: Path | str | None, keep_count: int) -> Path:
         target_dir = Path(dest_dir) if dest_dir is not None else (self.db_path.parent / "backups")
-        target_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(target_dir, 0o700)
-        except OSError:
-            pass
+        if target_dir.is_symlink():
+            raise ValueError("Backup directory cannot be a symbolic link")
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         backup_path = target_dir / f"timetable-{stamp}.db"
         suffix_idx = 1
-        while backup_path.exists() or backup_path.with_suffix(".db.tmp").exists():
+        while os.path.lexists(backup_path) or os.path.lexists(backup_path.with_suffix(".db.tmp")):
             backup_path = target_dir / f"timetable-{stamp}-{suffix_idx}.db"
             suffix_idx += 1
         tmp_path = backup_path.with_suffix(".db.tmp")
@@ -1967,8 +1983,10 @@ class TimetableDB:
                 except OSError:
                     return (0.0, p.name)
 
-            existing = sorted(target_dir.glob("timetable-*.db"), key=_backup_sort_key)
-            for stale in existing[:-keep_count]:
+            # Always keep this snapshot even if an old file has a future mtime.
+            previous = (p for p in self._backup_files(target_dir) if p != backup_path)
+            existing = sorted(previous, key=_backup_sort_key, reverse=True)
+            for stale in existing[keep_count - 1:]:
                 try:
                     stale.unlink()
                 except OSError:
