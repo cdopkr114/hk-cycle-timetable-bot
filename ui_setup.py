@@ -167,10 +167,23 @@ def _localize_modal_err(err_msg: str, lang: str) -> str:
     return s
 
 
+def can_try_demo(user: dict[str, Any] | None) -> bool:
+    return not user or not (
+        user.get("school_key") or user.get("managed_class_id") or user.get("calibration")
+        or _user_has_timetable(user)
+    )
+
+
 @atomic
-def apply_demo_profile(db: TimetableDB, user_id: str, *, language: str | None = None) -> dict[str, Any]:
-    """Load fictional example school + timetable into SQLite for instant 1-click trial."""
-    db.leave_managed_class(user_id)
+def apply_demo_profile(
+    db: TimetableDB, user_id: str, *, language: str | None = None, expected_revision: bytes | None = None,
+) -> dict[str, Any]:
+    """Only load a trial into an unconfigured profile, even after a delayed click."""
+    user = db.get_user(user_id)
+    if not can_try_demo(user) or (expected_revision is not None and timetable_revision(user) != expected_revision):
+        raise StaleProfileError
+    if user and user.get("language"):
+        language = None
     demo = load_example_template()
     school_key = "demo-example-school"
     # Keep the shared demo school anchored stably instead of shifting it on every trial click
@@ -2869,7 +2882,7 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         user = db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
         self.lang = lang
-        has_school = bool(user and user.get("school_key") and db.get_school(user["school_key"]))
+        self._revision = timetable_revision(user)
         has_timetable = _user_has_timetable(user)
 
         pdf_btn = discord.ui.Button(label=tr(lang, "📄 上傳 PDF", "📄 Upload PDF"), style=discord.ButtonStyle.primary, row=0)
@@ -2892,7 +2905,7 @@ class TimetableMenuView(_OwnerScopedSubMenu):
             edit_one_btn = discord.ui.Button(label=tr(lang, "📝 微調單節", "📝 Edit Day"), style=discord.ButtonStyle.secondary, row=1)
             edit_one_btn.callback = self._on_edit_single_lesson  # type: ignore[method-assign]
             self.add_item(edit_one_btn)
-        elif not has_school:
+        elif can_try_demo(user):
             demo_btn = discord.ui.Button(label=tr(lang, "✨ 體驗示例", "✨ Try Demo"), style=discord.ButtonStyle.secondary, row=1)
             demo_btn.callback = self._on_demo  # type: ignore[method-assign]
             self.add_item(demo_btn)
@@ -2950,7 +2963,11 @@ class TimetableMenuView(_OwnerScopedSubMenu):
 
     async def _on_demo(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        apply_demo_profile(self.db, self.user_id)
+        try:
+            apply_demo_profile(self.db, self.user_id, expected_revision=self._revision)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
             content=tr(
