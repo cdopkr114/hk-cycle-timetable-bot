@@ -459,7 +459,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         if b_mode == "snapshot":
             desc_parts.append(tr(lang, "🏫 **當前使用校級不可變校曆快照**（免重複解析官網）", "🏫 **Using Shared School Calendar Snapshot**"))
         elif has_live_ics:
-            if sync_banner.get("live_ok"):
+            if sync_banner.get("live_ok") and not sync_banner.get("last_error"):
                 if b_mode in ("weekly", "offline", "odd_even") and not sync_banner.get("cycle_days_count"):
                     desc_parts.append(
                         tr(

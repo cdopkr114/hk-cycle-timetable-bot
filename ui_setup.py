@@ -32,15 +32,18 @@ from calendar_parser import (
     get_calendar_ai_conversion_prompt,
     validate_calendar_json_with_weekday_crosscheck,
 )
-from db import CooldownManager, TimetableDB, infer_academic_year
+from class_sync_service import strip_personal_template_fields
+from db import CooldownManager, TimetableDB, atomic, infer_academic_year
 from hk_holidays import (
     build_auto_day_reminders,
     get_default_bell_schedule,
     lookup_subject_meta,
     merge_subject_metadata,
+    matches_auto_tip,
 )
 from i18n import LANGUAGE_LABELS, normalize_lang, to_zh_hans, tr
 from schedule_engine import (
+    calibration_cycle_length,
     DEFAULT_CONFIG_PATH,
     build_user_schedule_payload,
     discover_school_ics,
@@ -62,6 +65,7 @@ from timetable_parser import (
     build_elective_option_entries,
     format_bell_periods_text,
     get_ai_conversion_prompt,
+    match_elective_choices,
     parse_ai_json_timetable,
     parse_bell_periods_text,
     parse_timetable_pdf,
@@ -76,8 +80,11 @@ from ui_setup_common import (
     build_share_bot_payload,
     clamp_content,
     edit_or_send_modal_response,
+    editor_context,
+    error_location,
     handle_ui_error,
     is_bot_dm,
+    reject_stale_edit,
     resolve_interaction_client_id,
 )
 from ui_setup_editors import (
@@ -153,6 +160,7 @@ def _localize_modal_err(err_msg: str, lang: str) -> str:
     return s
 
 
+@atomic
 def apply_demo_profile(db: TimetableDB, user_id: str, *, language: str | None = None) -> dict[str, Any]:
     """Load fictional example school + timetable into SQLite for instant 1-click trial."""
     db.leave_managed_class(user_id)
@@ -203,6 +211,7 @@ def apply_demo_profile(db: TimetableDB, user_id: str, *, language: str | None = 
     )
 
 
+@atomic
 def apply_template_to_user(
     db: TimetableDB,
     user_id: str,
@@ -216,45 +225,22 @@ def apply_template_to_user(
     returns (user_record, needs_elective_picker=True).
     """
     existing = db.get_user(user_id)
+    if existing and existing.get("managed_class_id"):
+        # A fresh personal import replaces a subscription. Managers keep their
+        # membership so they can preview their draft and publish it separately.
+        db.leave_managed_class(user_id)
     existing_school = (existing or {}).get("school_key")
     target_school = school_key if school_key is not None else existing_school
-    school_changed = bool(school_key and school_key != existing_school)
+    school_changed = (target_school or None) != existing_school
     elective_groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
 
     if elective_groups:
-        prior_sel_raw: dict[str, str] = {}
-        prior_sel_norm: dict[str, str] = {}
-        prior_summary_tokens: list[str] = []
-        if existing and not school_changed:
-            raw_prior = ((existing.get("raw_class_template") or {}).get("selected_electives")) or {}
-            if isinstance(raw_prior, dict):
-                for pk, pv in raw_prior.items():
-                    if str(pk).strip() and str(pv).strip():
-                        v_up = str(pv).strip().upper()
-                        prior_sel_raw[str(pk).strip()] = v_up
-                        prior_sel_norm[_normalize_group_key(str(pk))] = v_up
-            prior_summary_tokens = [
-                t.strip().upper()
-                for t in str(existing.get("electives_summary") or "").split("/")
-                if t.strip()
-            ]
-        default_sel: dict[str, str] = {}
-        for g_idx, (g, opts) in enumerate(elective_groups.items()):
-            entries = build_elective_option_entries(opts)
-            if not entries:
-                continue
-            valid_ids = {e["option_id"].upper(): e["option_id"] for e in entries}
-            subj_map: dict[str, str] = {}
-            for e in entries:
-                subj_map.setdefault(e["subject"].upper(), e["option_id"])
-            chosen_id = ""
-            cand = prior_sel_raw.get(g) or prior_sel_norm.get(_normalize_group_key(g), "")
-            if cand:
-                chosen_id = valid_ids.get(cand) or subj_map.get(cand.split("#", 1)[0], "")
-            if not chosen_id and g_idx < len(prior_summary_tokens):
-                tok = prior_summary_tokens[g_idx]
-                chosen_id = valid_ids.get(tok) or subj_map.get(tok, "")
-            default_sel[g] = chosen_id or entries[0]["option_id"]
+        default_sel = match_elective_choices(elective_groups, None if school_changed else existing)
+        for group, value in (template.get("selected_electives") or {}).items():
+            if group in elective_groups and value in {
+                e["option_id"] for e in build_elective_option_entries(elective_groups[group])
+            }:
+                default_sel[group] = value
         resolved = resolve_template_with_electives(template, default_sel)
         stored_template = {**template, "selected_electives": default_sel}
         needs_picker = bool(default_sel)
@@ -276,8 +262,7 @@ def apply_template_to_user(
             tip_clean = str(old_tip or "").strip()
             if not tip_clean or dk_s in explicit_tpl_tips:
                 continue
-            old_auto = build_auto_day_reminders(old_days.get(dk_s) or [], lang="zh-Hant")
-            if tip_clean != old_auto:
+            if not matches_auto_tip(tip_clean, old_days.get(dk_s) or []):
                 merged_tips[dk_s] = tip_clean
 
     existing_bell = (existing or {}).get("bell_schedule") or {}
@@ -314,7 +299,7 @@ class _ElectiveGroupSelect(discord.ui.Select):
     def __init__(
         self,
         group_name: str,
-        options_list: list[dict[str, str]],
+        entries: list[dict[str, str]],
         parent_view: "ElectivePickerView",
         *,
         default_option_id: str | None = None,
@@ -322,9 +307,7 @@ class _ElectiveGroupSelect(discord.ui.Select):
         self.group_name = group_name
         self.parent_view = parent_view
         lang = parent_view.lang
-        entries = build_elective_option_entries(options_list)[:25]
-        valid_ids = {e["option_id"] for e in entries}
-        chosen_default = default_option_id if (default_option_id in valid_ids) else (entries[0]["option_id"] if entries else "")
+        chosen_default = default_option_id
         select_options: list[discord.SelectOption] = []
         seen_vals: set[str] = set()
         for entry in entries:
@@ -381,36 +364,52 @@ class ElectivePickerView(discord.ui.View):
         self.confirm_btn.label = tr(self.lang, "✅ 確認選修並生成個人課表", "✅ Confirm Electives & Save")
         self.back_btn.label = tr(self.lang, "⬅️ 返回設定主頁", "⬅️ Back to Home")
         user_rec = db.get_user(self.user_id)
-        saved_map: dict[str, str] = {}
-        for src in (((user_rec or {}).get("raw_class_template") or {}).get("selected_electives"), template.get("selected_electives")):
-            if isinstance(src, dict):
-                for k, v in src.items():
-                    if str(k).strip() and str(v).strip():
-                        saved_map[str(k).strip()] = str(v).strip().upper()
-        summary_tokens = [
-            t.strip().upper()
-            for t in str((user_rec or {}).get("electives_summary") or "").split("/")
-            if t.strip()
-        ]
-
-        groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
-        rendered_selects = 0
-        for g_idx, (g_name, opts) in enumerate(groups.items()):
+        self._source = self._profile_state(user_rec)
+        groups = template.get("elective_groups") or {}
+        self.selected = match_elective_choices(groups, user_rec or {"raw_class_template": template})
+        # A view has five rows. Reserve the last for confirmation and page controls.
+        # Build IDs before chunking so option 26 never aliases option 1.
+        self.pages: list[list[tuple[str, list[dict[str, str]]]]] = [[]]
+        for group_name, opts in groups.items():
             entries = build_elective_option_entries(opts)
-            if entries:
-                valid_ids = {e["option_id"].upper(): e["option_id"] for e in entries}
-                chosen_id = ""
-                cand = saved_map.get(g_name, "")
-                if cand and cand in valid_ids:
-                    chosen_id = valid_ids[cand]
-                elif g_idx < len(summary_tokens) and summary_tokens[g_idx] in valid_ids:
-                    chosen_id = valid_ids[summary_tokens[g_idx]]
-                if not chosen_id:
-                    chosen_id = entries[0]["option_id"]
-                self.selected[g_name] = chosen_id
-                if rendered_selects < 4:
-                    self.add_item(_ElectiveGroupSelect(g_name, opts, self, default_option_id=chosen_id))
-                    rendered_selects += 1
+            for offset in range(0, len(entries), 25):
+                if offset or len(self.pages[-1]) == 4:
+                    self.pages.append([])
+                self.pages[-1].append((group_name, entries[offset:offset + 25]))
+        self.page = 0
+        if len(self.pages) == 1:
+            self.remove_item(self.prev_btn)
+            self.remove_item(self.next_btn)
+        self._show_page()
+
+    def _show_page(self) -> None:
+        for item in list(self.children):
+            if isinstance(item, _ElectiveGroupSelect):
+                self.remove_item(item)
+        for group, entries in self.pages[self.page]:
+            self.add_item(_ElectiveGroupSelect(group, entries, self, default_option_id=self.selected[group]))
+        self.prev_btn.disabled = self.page == 0
+        self.next_btn.disabled = self.page == len(self.pages) - 1
+        self.next_btn.label = f"{self.page + 1}/{len(self.pages)} ▶"
+
+    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary, row=4)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.page = max(0, self.page - 1)
+        self._show_page()
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary, row=4)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.page = min(len(self.pages) - 1, self.page + 1)
+        self._show_page()
+        await interaction.response.edit_message(view=self)
+
+    @staticmethod
+    def _profile_state(user: dict[str, Any] | None) -> tuple[Any, ...]:
+        # Language, reminders and notification settings may safely change while the picker is open.
+        return tuple((user or {}).get(k) for k in (
+            "school_key", "managed_class_id", "synced_class_version", "raw_class_template", "cycle_days"
+        ))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:
@@ -430,8 +429,32 @@ class ElectivePickerView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        resolved = resolve_template_with_electives(self.template, self.selected)
-        existing = self.db.get_user(self.user_id)
+        with self.db.transaction():
+            existing = self.db.get_user(self.user_id)
+            stale = existing is None or self._profile_state(existing) != self._source
+            if not stale:
+                resolved = self._save_selection(existing)
+        if stale:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 課表已變更，請重新開啟 `/setup` 選擇選修科。",
+                   "⚠️ Your timetable changed. Reopen `/setup` to choose electives."),
+                ephemeral=True,
+            )
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(
+                lang,
+                f"🎉 **個人選修已綁定完成！** 你的選修組合：`{resolved['electives_summary']}`\n現在隨時敲 `/timetable` 就可以查課表啦！",
+                f"🎉 **Electives saved!** Your electives: `{resolved['electives_summary']}`\nRun `/timetable` anytime to view your schedule!",
+            ),
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    def _save_selection(self, existing: dict[str, Any]) -> dict[str, Any]:
+        # A reminder cleared since import must not come back from the old grid.
+        resolved = resolve_template_with_electives({**self.template, "day_tips": {}}, self.selected)
         keep_bell = (existing or {}).get("bell_schedule") or resolved["bell_schedule"]
         merged_tips = dict(resolved["day_tips"])
         if existing:
@@ -440,8 +463,7 @@ class ElectivePickerView(discord.ui.View):
                 tip_clean = str(old_tip or "").strip()
                 if not tip_clean:
                     continue
-                old_auto = build_auto_day_reminders(old_days.get(str(dk)) or [], lang="zh-Hant")
-                if tip_clean != old_auto:
+                if not matches_auto_tip(tip_clean, old_days.get(str(dk)) or []):
                     merged_tips[str(dk)] = tip_clean
         stored_tpl = {**self.template, "selected_electives": dict(self.selected)}
         self.db.upsert_user(
@@ -455,16 +477,7 @@ class ElectivePickerView(discord.ui.View):
             raw_class_template=stored_tpl,
             day_tips=merged_tips,
         )
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.response.edit_message(
-            content=tr(
-                lang,
-                f"🎉 **個人選修已綁定完成！** 你的選修組合：`{resolved['electives_summary']}`\n現在隨時敲 `/timetable` 就可以查課表啦！",
-                f"🎉 **Electives saved!** Your electives: `{resolved['electives_summary']}`\nRun `/timetable` anytime to view your schedule!",
-            ),
-            embed=embed,
-            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
-        )
+        return resolved
 
     @discord.ui.button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary, row=4)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -597,7 +610,7 @@ class WebsiteIcsModal(discord.ui.Modal):
             return
         except Exception as err:
             err_id = f"ERR-{secrets.token_hex(2).upper()}"
-            _LOGGER.exception("[%s] WebsiteIcsModal probe failed: %s", err_id, err)
+            _LOGGER.error("[%s] WebsiteIcsModal probe failed (%s) %s", err_id, type(err).__name__, error_location(err))
             await _finish_deferred_response(
                 interaction,
                 content=tr(
@@ -811,29 +824,30 @@ class OfflineCalendarModal(discord.ui.Modal):
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
-        school_key = f"offline-{make_school_key(f'{self.user_id}:{s_name}')}"
-        if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-            school_key = f"{school_key}-{secrets.token_hex(3)}"
+        with self.db.transaction():
+            school_key = f"offline-{make_school_key(f'{self.user_id}:{s_name}')}"
+            if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+                school_key = f"{school_key}-{secrets.token_hex(3)}"
 
-        self.db.upsert_school(
-            school_key=school_key,
-            name=s_name,
-            short_name=s_name[:18],
-            calendar_mode="offline",
-            cycle_length=c_len,
-            offline_config={
-                "cycle_length": c_len,
-                "anchor_date": anchor_d,
-                "anchor_day": anchor_day,
-                "use_hk_holidays": use_hk,
-                "school_weekdays": [0, 1, 2, 3, 4],
-                "holidays": holidays_list,
-                "exams": [],
-                "compressed": [],
-            },
-        )
-        self.db.leave_managed_class(self.user_id)
-        self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+            self.db.upsert_school(
+                school_key=school_key,
+                name=s_name,
+                short_name=s_name[:18],
+                calendar_mode="offline",
+                cycle_length=c_len,
+                offline_config={
+                    "cycle_length": c_len,
+                    "anchor_date": anchor_d,
+                    "anchor_day": anchor_day,
+                    "use_hk_holidays": use_hk,
+                    "school_weekdays": [0, 1, 2, 3, 4],
+                    "holidays": holidays_list,
+                    "exams": [],
+                    "compressed": [],
+                },
+            )
+            self.db.leave_managed_class(self.user_id)
+            self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -942,30 +956,31 @@ class OddEvenCalendarModal(discord.ui.Modal):
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
-        school_key = f"oddeven-{make_school_key(f'{self.user_id}:{s_name}')}"
-        if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-            school_key = f"{school_key}-{secrets.token_hex(3)}"
+        with self.db.transaction():
+            school_key = f"oddeven-{make_school_key(f'{self.user_id}:{s_name}')}"
+            if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+                school_key = f"{school_key}-{secrets.token_hex(3)}"
 
-        self.db.upsert_school(
-            school_key=school_key,
-            name=s_name,
-            short_name=s_name[:18],
-            calendar_mode="odd_even",
-            cycle_length=10,
-            offline_config={
-                "calendar_mode": "odd_even",
-                "cycle_length": 10,
-                "anchor_date": anchor_d,
-                "anchor_week": anchor_week,
-                "use_hk_holidays": use_hk,
-                "school_weekdays": [0, 1, 2, 3, 4],
-                "holidays": holidays_list,
-                "exams": [],
-                "compressed": [],
-            },
-        )
-        self.db.leave_managed_class(self.user_id)
-        self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+            self.db.upsert_school(
+                school_key=school_key,
+                name=s_name,
+                short_name=s_name[:18],
+                calendar_mode="odd_even",
+                cycle_length=10,
+                offline_config={
+                    "calendar_mode": "odd_even",
+                    "cycle_length": 10,
+                    "anchor_date": anchor_d,
+                    "anchor_week": anchor_week,
+                    "use_hk_holidays": use_hk,
+                    "school_weekdays": [0, 1, 2, 3, 4],
+                    "holidays": holidays_list,
+                    "exams": [],
+                    "compressed": [],
+                },
+            )
+            self.db.leave_managed_class(self.user_id)
+            self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -1048,28 +1063,29 @@ class WeeklyCalendarModal(discord.ui.Modal):
 
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
-        school_key = f"weekly-{make_school_key(f'{self.user_id}:{s_name}')}"
-        if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-            school_key = f"{school_key}-{secrets.token_hex(3)}"
+        with self.db.transaction():
+            school_key = f"weekly-{make_school_key(f'{self.user_id}:{s_name}')}"
+            if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
+                school_key = f"{school_key}-{secrets.token_hex(3)}"
 
-        self.db.upsert_school(
-            school_key=school_key,
-            name=s_name,
-            short_name=s_name[:18],
-            calendar_mode="weekly",
-            cycle_length=5,
-            offline_config={
-                "calendar_mode": "weekly",
-                "cycle_length": 5,
-                "use_hk_holidays": use_hk,
-                "school_weekdays": [0, 1, 2, 3, 4],
-                "holidays": holidays_list,
-                "exams": [],
-                "compressed": [],
-            },
-        )
-        self.db.leave_managed_class(self.user_id)
-        self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+            self.db.upsert_school(
+                school_key=school_key,
+                name=s_name,
+                short_name=s_name[:18],
+                calendar_mode="weekly",
+                cycle_length=5,
+                offline_config={
+                    "calendar_mode": "weekly",
+                    "cycle_length": 5,
+                    "use_hk_holidays": use_hk,
+                    "school_weekdays": [0, 1, 2, 3, 4],
+                    "holidays": holidays_list,
+                    "exams": [],
+                    "compressed": [],
+                },
+            )
+            self.db.leave_managed_class(self.user_id)
+            self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -1176,7 +1192,6 @@ class ShareCodeRedeemModal(discord.ui.Modal):
         payload = redeemed["payload"]
         template = payload.get("template") or {}
         school_key = redeemed["school_key"] or None
-        self.db.leave_managed_class(self.user_id)
         _, needs_picker = apply_template_to_user(self.db, self.user_id, template, school_key=school_key)
 
         if needs_picker:
@@ -1233,7 +1248,7 @@ class PasteAiJsonModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        parsed = parse_ai_json_timetable(self.json_input.value)
+        parsed = parse_ai_json_timetable(self.json_input.value, strict_periods=True)
         if not parsed["ok"]:
             raw_err = to_zh_hans(parsed["error"]) if lang == "zh-Hans" else parsed["error"]
             err_msg = tr(lang, f"⚠️ **JSON 匯入失敗**：{raw_err}", f"⚠️ **JSON import failed**: {raw_err}")
@@ -1250,7 +1265,7 @@ class PasteAiJsonModal(discord.ui.Modal):
                     "2️⃣ Save it as a `.json` file and upload it via **`📄 Upload PDF`** (no character limit)!",
                 )
             await interaction.response.send_message(
-                err_msg,
+                clamp_content(err_msg),
                 ephemeral=True,
             )
             return
@@ -1365,7 +1380,7 @@ class UploadTimetablePdfModal(discord.ui.Modal):
                     view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
                 )
                 return
-            parsed = parse_ai_json_timetable(raw_txt)
+            parsed = parse_ai_json_timetable(raw_txt, strict_periods=True)
             if not parsed["ok"]:
                 err_s = to_zh_hans(parsed["error"]) if lang == "zh-Hans" else parsed["error"]
                 await _finish_deferred_response(
@@ -1527,6 +1542,7 @@ class CalibrationModal(discord.ui.Modal):
         is_odd_even = (cal_mode == "odd_even") or bool(off_cfg_init.get("anchor_week"))
         self.cal_mode = cal_mode
         self.is_odd_even = is_odd_even
+        self._source = (editor_context(user), (user or {}).get("calibration"))
         today_iso = get_local_now().date().isoformat()
 
         if cal_mode == "weekly":
@@ -1598,18 +1614,12 @@ class CalibrationModal(discord.ui.Modal):
                 ephemeral=True,
             )
             return
+        if self._source != (editor_context(user), user.get("calibration")):
+            await reject_stale_edit(interaction, lang)
+            return
         school = self.db.get_school(user["school_key"]) if user.get("school_key") else None
         cal_mode = (school or {}).get("calendar_mode", "offline")
-        max_user_day = max(
-            (int(k) for k in (user.get("cycle_days") or {}).keys() if str(k).isdigit()),
-            default=0,
-        )
-        school_cl = int((school or {}).get("cycle_length") or 0)
-        off_src = str(((school or {}).get("offline_config") or {}).get("directory_source") or "")
-        if cal_mode != "weekly" and (off_src in ("ics_events_only", "web_calendar_only") or not school_cl):
-            cycle_len = max(school_cl, max_user_day, 6)
-        else:
-            cycle_len = school_cl or max_user_day or 6
+        cycle_len = calibration_cycle_length(school, user.get("cycle_days") or {}, user.get("raw_class_template"))
 
         if cal_mode == "weekly":
             try:
@@ -1833,9 +1843,25 @@ class EditOfflineEventsModal(discord.ui.Modal):
         school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
         off_cfg = (school or {}).get("offline_config") or {}
 
+        self._source = (editor_context(user), off_cfg)
+        self._hidden = {}
+        defaults = {}
+        for key in ("holidays", "exams", "compressed"):
+            ranges = off_cfg.get(key) or []
+            visible = _truncate_lines_to_limit(format_date_ranges_text(ranges), 2000)
+            defaults[key] = visible
+            self._hidden[key] = ranges[len(visible.splitlines()):]
+
+        def overflow_hint(key: str) -> str | None:
+            count = len(self._hidden[key])
+            if not count:
+                return None
+            return tr(lang, f"另有 {count} 段未顯示，儲存時會保留。",
+                      f"{count} more ranges will be kept when you save.")
+
         self.holidays_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
-            default=_truncate_lines_to_limit(format_date_ranges_text(off_cfg.get("holidays")), 2000),
+            default=defaults["holidays"],
             placeholder=tr(
                 lang,
                 "例如：2026-12-21..2027-01-01 聖誕假期\n2027-02-02 旅行日",
@@ -1846,7 +1872,7 @@ class EditOfflineEventsModal(discord.ui.Modal):
         )
         self.exams_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
-            default=_truncate_lines_to_limit(format_date_ranges_text(off_cfg.get("exams")), 2000),
+            default=defaults["exams"],
             placeholder=tr(
                 lang,
                 "例如：2027-01-04..2027-01-15 上學期考試",
@@ -1857,7 +1883,7 @@ class EditOfflineEventsModal(discord.ui.Modal):
         )
         self.compressed_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
-            default=_truncate_lines_to_limit(format_date_ranges_text(off_cfg.get("compressed")), 2000),
+            default=defaults["compressed"],
             placeholder=tr(
                 lang,
                 "例如：2026-12-18 聖誕聯歡壓縮課表",
@@ -1869,18 +1895,21 @@ class EditOfflineEventsModal(discord.ui.Modal):
         self.add_item(
             discord.ui.Label(
                 text=tr(lang, "學校假期／陸運會等停課日（換行或逗號分隔）", "School Holidays / Sports Days")[:45],
+                description=overflow_hint("holidays"),
                 component=self.holidays_input,
             )
         )
         self.add_item(
             discord.ui.Label(
                 text=tr(lang, "考試周日期（選填；考試期間不順延循環日）", "Exam Dates (Optional; pauses cycle)")[:45],
+                description=overflow_hint("exams"),
                 component=self.exams_input,
             )
         )
         self.add_item(
             discord.ui.Label(
                 text=tr(lang, "壓縮時間表日期（選填；套用壓縮鐘點）", "Compressed Timetable Dates (Optional)")[:45],
+                description=overflow_hint("compressed"),
                 component=self.compressed_input,
             )
         )
@@ -1916,6 +1945,34 @@ class EditOfflineEventsModal(discord.ui.Modal):
             )
             return
 
+        holidays_list.extend(self._hidden["holidays"])
+        exams_list.extend(self._hidden["exams"])
+        compressed_list.extend(self._hidden["compressed"])
+        with self.db.transaction():
+            user = self.db.get_user(self.user_id)
+            latest = self.db.get_school(user["school_key"]) if user and user.get("school_key") else None
+            stale = not latest or self._source != (editor_context(user), latest.get("offline_config") or {})
+            if not stale and latest is not None:
+                self._save_ranges(latest, holidays_list, exams_list, compressed_list)
+        if stale:
+            await reject_stale_edit(interaction, lang)
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await edit_or_send_modal_response(
+            interaction,
+            content=tr(
+                lang,
+                f"✅ **校曆特別日程已更新！**（學校假期 `{len(holidays_list)}` 段 · 考試 `{len(exams_list)}` 段 · 壓縮時間表 `{len(compressed_list)}` 段）",
+                f"✅ **Special dates updated!** (`{len(holidays_list)}` holidays · `{len(exams_list)}` exams · `{len(compressed_list)}` compressed)",
+            ),
+            embed=embed,
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+        )
+
+    def _save_ranges(
+        self, school: dict[str, Any], holidays_list: list[dict[str, str]],
+        exams_list: list[dict[str, str]], compressed_list: list[dict[str, str]],
+    ) -> None:
         off_cfg = dict(school.get("offline_config") or {})
         off_cfg["holidays"] = holidays_list
         off_cfg["exams"] = exams_list
@@ -1936,6 +1993,8 @@ class EditOfflineEventsModal(discord.ui.Modal):
         # Copy-on-write isolation: never mutate a shared HK directory school, snapshot, demo, or another user's school in place!
         if self.db.is_school_shared_or_directory(school["school_key"], exclude_user_id=self.user_id):
             off_cfg.pop("directory_source", None)
+            off_cfg.pop("directory_site", None)
+            off_cfg.setdefault("_calendar_origin", school["school_key"])
             orig_skey = school["school_key"]
             target_key = f"fork-{make_school_key(f'{self.user_id}:{orig_skey}')}"
             if self.db.is_school_shared_or_directory(target_key, exclude_user_id=self.user_id):
@@ -1991,17 +2050,6 @@ class EditOfflineEventsModal(discord.ui.Modal):
                     synced_at_local="",
                     last_error="",
                 )
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await edit_or_send_modal_response(
-            interaction,
-            content=tr(
-                lang,
-                f"✅ **校曆特別日程已更新！**（學校假期 `{len(holidays_list)}` 段 · 考試 `{len(exams_list)}` 段 · 壓縮時間表 `{len(compressed_list)}` 段）",
-                f"✅ **Special dates updated!** (`{len(holidays_list)}` holidays · `{len(exams_list)}` exams · `{len(compressed_list)}` compressed)",
-            ),
-            embed=embed,
-            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
-        )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="EditOfflineEventsModal")
@@ -2690,7 +2738,9 @@ class CalendarMenuView(_OwnerScopedSubMenu):
         await interaction.response.defer()
         res = await asyncio.to_thread(sync_school_calendar, self.db, self.bound_school["school_key"], force=True, lang=lang)
         banner = _format_bound_school_banner(self.bound_school, lang)
-        if res.get("live_ok"):
+        if res.get("live_ok") and res.get("last_error"):
+            status_line = f"⚠️ {res['last_error']}"
+        elif res.get("live_ok"):
             if self.bound_school.get("calendar_mode") != "ics" and int(res.get("cycle_days_count") or 0) == 0:
                 status_line = tr(
                     lang,
@@ -3100,27 +3150,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
             )
             return
         school_key = user.get("school_key") or ""
-        if user.get("raw_class_template"):
-            tpl = dict(user["raw_class_template"])
-            tpl.pop("selected_electives", None)
-            tpl.pop("electives_summary", None)
-            tpl["day_tips"] = {}
-            if not tpl.get("elective_groups") and user.get("cycle_days"):
-                tpl["grid"] = user["cycle_days"]
-            if user.get("bell_schedule"):
-                tpl["bell_schedule"] = user["bell_schedule"]
-                tpl["bell_from_source"] = True
-        else:
-            tpl = {
-                "class_name": user.get("class_name", ""),
-                "homeroom": user.get("homeroom", ""),
-                "bell_schedule": user.get("bell_schedule") or get_default_bell_schedule("hk_7p"),
-                "bell_from_source": bool(user.get("bell_schedule")),
-                "subjects": user.get("subjects") or {},
-                "elective_groups": {},
-                "grid": user.get("cycle_days") or {},
-                "day_tips": {},
-            }
+        tpl = strip_personal_template_fields(user)
         code = self.db.create_share_code(self.user_id, school_key, {"template": tpl})
         embed = discord.Embed(
             title=tr(lang, f"🔗 同班 10 秒分享碼已產生：{code}", f"🔗 Classmate Share Code Ready: {code}"),

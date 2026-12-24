@@ -16,32 +16,36 @@ from copy import deepcopy
 from datetime import date
 from typing import Any
 
-from db import TimetableDB
+from db import TimetableDB, atomic
 from hk_holidays import (
-    build_auto_day_reminders,
+    matches_auto_tip,
     get_default_bell_schedule,
     merge_subject_metadata,
 )
+from json_import import load_import_json
 from ssrf_guard import SSRFBlockedError, validate_public_https_url
 from timetable_parser import (
-    _normalize_group_key,
-    build_elective_option_entries,
+    match_elective_choices,
     parse_ai_json_timetable,
     resolve_template_with_electives,
 )
 
 CLASS_PACK_SCHEMA_VERSION = "b2c2b_class_pack_v1"
 _MAX_CLASS_PACK_BYTES = 512 * 1024
+_TEMPLATE_FIELDS = (
+    "class_name", "homeroom", "cycle_length", "bell_schedule", "bell_from_source",
+    "subjects", "elective_groups", "grid", "source_track",
+)
 
 
-def _matches_any_auto_tip(tip_text: str, lessons: list[dict[str, Any]]) -> bool:
-    clean = (tip_text or "").strip()
-    if not clean:
-        return False
-    return clean in {
-        build_auto_day_reminders(lessons, lang=cand_l)
-        for cand_l in ("zh-Hant", "zh-Hans", "en")
-    }
+def _public_template(raw: dict[str, Any]) -> dict[str, Any]:
+    # Older backups could contain both the class grid and a resolved personal
+    # profile. Only the editable class fields belong in a public share.
+    result = {key: deepcopy(raw[key]) for key in _TEMPLATE_FIELDS if key in raw}
+    if not result.get("grid") and isinstance(raw.get("cycle_days"), dict):
+        result["grid"] = deepcopy(raw["cycle_days"])
+    result["day_tips"] = {}
+    return result
 
 
 def strip_personal_template_fields(user: dict[str, Any]) -> dict[str, Any]:
@@ -54,15 +58,10 @@ def strip_personal_template_fields(user: dict[str, Any]) -> dict[str, Any]:
         any((raw_tpl.get("grid") or {}).values())
         or any((raw_tpl.get("cycle_days") or {}).values())
     ):
-        tpl = deepcopy(raw_tpl)
-        tpl.pop("selected_electives", None)
-        tpl.pop("electives_summary", None)
-        tpl["day_tips"] = {}
+        tpl = _public_template(raw_tpl)
         # If template has no elective splits, reflect manager's latest visual edits from cycle_days
         if not tpl.get("elective_groups") and any((user.get("cycle_days") or {}).values()):
             tpl["grid"] = deepcopy(user["cycle_days"])
-        elif "grid" not in tpl and isinstance(tpl.get("cycle_days"), dict):
-            tpl["grid"] = deepcopy(tpl.pop("cycle_days"))
         if user.get("class_name"):
             tpl["class_name"] = str(user["class_name"]).strip()
         if user.get("homeroom"):
@@ -92,49 +91,23 @@ def strip_personal_template_fields(user: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _match_member_electives(
-    elective_groups: dict[str, list[dict[str, str]]],
-    existing_user: dict[str, Any] | None,
-) -> dict[str, str]:
-    """Preserve a student's chosen elective options across class template version updates."""
-    if not elective_groups:
-        return {}
-    prior_raw: dict[str, str] = {}
-    prior_norm: dict[str, str] = {}
-    prior_tokens: list[str] = []
-    if existing_user:
-        raw_sel = ((existing_user.get("raw_class_template") or {}).get("selected_electives")) or {}
-        if isinstance(raw_sel, dict):
-            for pk, pv in raw_sel.items():
-                if str(pk).strip() and str(pv).strip():
-                    v_up = str(pv).strip().upper()
-                    prior_raw[str(pk).strip()] = v_up
-                    prior_norm[_normalize_group_key(str(pk))] = v_up
-        prior_tokens = [
-            t.strip().upper()
-            for t in str(existing_user.get("electives_summary") or "").split("/")
-            if t.strip()
-        ]
-    chosen: dict[str, str] = {}
-    for g_idx, (g_name, opts) in enumerate(elective_groups.items()):
-        entries = build_elective_option_entries(opts)
-        if not entries:
-            continue
-        valid_ids = {e["option_id"].upper(): e["option_id"] for e in entries}
-        subj_map: dict[str, str] = {}
-        for e in entries:
-            subj_map.setdefault(e["subject"].upper(), e["option_id"])
-        picked = ""
-        cand = prior_raw.get(g_name) or prior_norm.get(_normalize_group_key(g_name), "")
-        if cand:
-            picked = valid_ids.get(cand) or subj_map.get(cand.split("#", 1)[0], "")
-        if not picked and g_idx < len(prior_tokens):
-            tok = prior_tokens[g_idx]
-            picked = valid_ids.get(tok) or subj_map.get(tok, "")
-        chosen[g_name] = picked or entries[0]["option_id"]
-    return chosen
+def _calendar_changed(db: TimetableDB, previous: str | None, current: str | None) -> bool:
+    """Editing a shared school's holidays forks the row but keeps its identity."""
+    def origin(key: str | None) -> str:
+        if key and key.startswith("fork-"):
+            config = (db.get_school(key) or {}).get("offline_config") or {}
+            return config.get("_calendar_origin") or key
+        return key or ""
+
+    return previous != current and origin(previous) != origin(current)
 
 
+def _bind_member(db: TimetableDB, uid: str, cls: dict[str, Any], **kwargs: Any) -> None:
+    if not db.bind_user_to_managed_class(uid, cls["class_id"], int(cls["version"]), **kwargs):
+        raise RuntimeError("Class or user disappeared during synchronization")
+
+
+@atomic
 def sync_member_to_class(
     db: TimetableDB,
     user_id: str | int,
@@ -142,7 +115,8 @@ def sync_member_to_class(
     *,
     force_apply_calibration: bool = False,
     bump_join_count: bool = False,
-) -> dict[str, Any]:
+    calibration_only: bool = False,
+) -> dict[str, Any] | None:
     """
     Sync a single student profile to the latest managed class version while preserving:
     - personal elective selections
@@ -152,27 +126,18 @@ def sync_member_to_class(
     """
     uid = str(user_id)
     existing = db.get_user(uid)
-    tpl = deepcopy(cls.get("template") or {})
-    elective_groups: dict[str, list[dict[str, str]]] = tpl.get("elective_groups") or {}
-    selected = _match_member_electives(elective_groups, existing)
-    resolved = resolve_template_with_electives(tpl, selected)
-    stored_tpl = {**tpl, "selected_electives": selected} if elective_groups else tpl
-
-    # Preserve student's own custom reminders while allowing auto-tips to refresh
-    merged_tips = dict(resolved["day_tips"])
-    if existing:
-        old_days = existing.get("cycle_days") or {}
-        for dk, old_tip in (existing.get("day_tips") or {}).items():
-            dk_s = str(dk)
-            tip_clean = str(old_tip or "").strip()
-            if not tip_clean:
-                continue
-            if not _matches_any_auto_tip(tip_clean, old_days.get(dk_s) or []):
-                merged_tips[dk_s] = tip_clean
+    # A queued refresh may run after a newer publication, a class switch or deletion.
+    # Only the explicit join/import paths may create a profile or change membership.
+    current = db.get_managed_class(cls["class_id"])
+    if current is None or (
+        not bump_join_count and (not existing or existing.get("managed_class_id") != current["class_id"])
+    ):
+        return None
+    cls = current
 
     target_school = str(cls.get("school_key") or "").strip()
     existing_school = str((existing or {}).get("school_key") or "").strip()
-    school_changed = existing is not None and existing_school != target_school
+    school_changed = existing is not None and _calendar_changed(db, existing_school, target_school)
     class_changed = existing is not None and str(existing.get("managed_class_id") or "").upper() != str(cls["class_id"]).upper()
 
     # Smart calibration inheritance (reset stale personal override on school/class switch; respect explicit personal_cleared)
@@ -210,27 +175,39 @@ def sync_member_to_class(
         next_cal_source = existing_src
         cal_kwargs = {"calibration_source": existing_src}
 
-    updated_user = db.upsert_user(
-        uid,
-        school_key=(target_school if target_school else ""),
-        class_name=resolved["class_name"],
-        homeroom=resolved["homeroom"],
-        electives_summary=resolved["electives_summary"],
-        bell_schedule=resolved["bell_schedule"],
-        subjects=resolved["subjects"],
-        cycle_days=resolved["cycle_days"],
-        raw_class_template=stored_tpl,
-        day_tips=merged_tips,
-        **cal_kwargs,
-    )
-    db.bind_user_to_managed_class(
-        uid,
-        cls["class_id"],
-        int(cls["version"]),
-        bump_join_count=bump_join_count,
-        calibration_source=next_cal_source,
-    )
-    refreshed = db.get_user(uid) or updated_user
+    selected: dict[str, str] = {}
+    if (calibration_only and existing and not school_changed
+            and existing["synced_class_version"] == cls["version"] - 1):
+        if not preserved_personal_cal:
+            db.update_user_calibration(uid, cls_cal, source=next_cal_source)
+    else:
+        tpl = deepcopy(cls.get("template") or {})
+        elective_groups = tpl.get("elective_groups") or {}
+        selected = match_elective_choices(elective_groups, existing)
+        resolved = resolve_template_with_electives(tpl, selected)
+        stored_tpl = {**tpl, "selected_electives": selected} if elective_groups else tpl
+        merged_tips = dict(resolved["day_tips"])
+        if existing:
+            old_days = existing.get("cycle_days") or {}
+            for dk, old_tip in (existing.get("day_tips") or {}).items():
+                tip_clean = str(old_tip or "").strip()
+                if tip_clean and not matches_auto_tip(tip_clean, old_days.get(str(dk)) or []):
+                    merged_tips[str(dk)] = tip_clean
+        db.upsert_user(
+            uid,
+            school_key=target_school,
+            class_name=resolved["class_name"],
+            homeroom=resolved["homeroom"],
+            electives_summary=resolved["electives_summary"],
+            bell_schedule=resolved["bell_schedule"],
+            subjects=resolved["subjects"],
+            cycle_days=resolved["cycle_days"],
+            raw_class_template=stored_tpl,
+            day_tips=merged_tips,
+            **cal_kwargs,
+        )
+    _bind_member(db, uid, cls, bump_join_count=bump_join_count, calibration_source=next_cal_source)
+    refreshed = db.get_user(uid)
     return {
         "user": refreshed,
         "selected_electives": selected,
@@ -239,12 +216,14 @@ def sync_member_to_class(
     }
 
 
+@atomic
 def sync_all_class_members(
     db: TimetableDB,
     class_id: str,
     *,
     force_apply_calibration: bool = False,
     exclude_user_id: str | int | None = None,
+    calibration_only: bool = False,
 ) -> dict[str, int]:
     """Propagate the latest version of *class_id* to every synced member (optionally excluding the manager)."""
     cls = db.get_managed_class(class_id)
@@ -262,13 +241,17 @@ def sync_all_class_members(
             mid,
             cls,
             force_apply_calibration=force_apply_calibration,
+            calibration_only=calibration_only,
         )
+        if res is None:
+            continue
         synced += 1
         if res["preserved_personal_cal"]:
             preserved += 1
     return {"synced": synced, "preserved_personal_cal": preserved}
 
 
+@atomic
 def publish_class_from_manager(
     db: TimetableDB,
     manager_user_id: str | int,
@@ -306,16 +289,14 @@ def publish_class_from_manager(
             class_calibration=manager.get("calibration"),
             last_change_note=clean_note or "初始班別課表已發布",
         )
-        db.bind_user_to_managed_class(
-            uid,
-            cls["class_id"],
-            int(cls["version"]),
+        _bind_member(
+            db, uid, cls,
             bump_join_count=True,
             calibration_source=("class" if manager.get("calibration") else "personal"),
         )
         return {
             "created": True,
-            "class": cls,
+            "class": db.get_managed_class(cls["class_id"]),
             "synced_members": 1,
             "preserved_personal_cal": 0,
         }
@@ -326,7 +307,7 @@ def publish_class_from_manager(
     if str(existing_cls["manager_user_id"]) != uid:
         raise PermissionError("只有班別管理者可以發布班別更新。")
 
-    school_changed = str(existing_cls.get("school_key") or "") != str(school_key or "")
+    school_changed = _calendar_changed(db, existing_cls.get("school_key"), school_key)
     upd_kwargs: dict[str, Any] = {
         "school_key": school_key,
         "school_name": school_name,
@@ -344,10 +325,8 @@ def publish_class_from_manager(
     if updated is None:
         raise PermissionError("只有班別管理者可以發布班別更新。")
     # Ensure manager stays attached as a member so counts remain accurate
-    db.bind_user_to_managed_class(
-        uid,
-        class_id,
-        int(updated["version"]),
+    _bind_member(
+        db, uid, updated,
         bump_join_count=False,
         calibration_source=("class" if updated.get("class_calibration") is not None and school_changed else None),
     )
@@ -360,6 +339,7 @@ def publish_class_from_manager(
     }
 
 
+@atomic
 def publish_class_calibration(
     db: TimetableDB,
     manager_user_id: str | int,
@@ -400,10 +380,11 @@ def publish_class_calibration(
         raise PermissionError("只有班別管理者可以發布全班校準。")
 
     # Update only manager's calibration & version — never overwrite manager's unpushed local timetable/school edits
-    mgr_cal_src = "class" if calibration is not None else "personal"
-    db.update_user_calibration(uid, calibration, source=mgr_cal_src)
-    db.bind_user_to_managed_class(uid, class_id, int(updated["version"]), bump_join_count=False, calibration_source=mgr_cal_src)
-    sync_stats = sync_all_class_members(db, class_id, exclude_user_id=uid)
+    manager = db.get_user(uid)
+    if manager and manager.get("school_key") == updated.get("school_key"):
+        db.update_user_calibration(uid, calibration, source="class" if calibration is not None else "personal")
+    _bind_member(db, uid, updated)
+    sync_stats = sync_all_class_members(db, class_id, exclude_user_id=uid, calibration_only=True)
     return {
         "class": updated,
         "synced_members": sync_stats["synced"] + 1,
@@ -411,6 +392,7 @@ def publish_class_calibration(
     }
 
 
+@atomic
 def join_managed_class(
     db: TimetableDB,
     user_id: str | int,
@@ -426,7 +408,13 @@ def join_managed_class(
         raise ValueError("你目前已管理自己的託管班別，請先在 `/class` 解散現有班別後再加入其他班別。")
     existing = db.get_user(uid)
     already_in = bool(existing and str(existing.get("managed_class_id") or "").upper() == str(cls["class_id"]).upper())
+    if own_classes and already_in:
+        # A manager submitting their own code must not overwrite unpublished edits.
+        return {"class": cls, "user": existing, "needs_elective_picker": False,
+                "template": cls.get("template") or {}, "already_member": True}
     sync_res = sync_member_to_class(db, uid, cls, bump_join_count=True)
+    if sync_res is None:
+        return None
     refreshed_cls = db.get_managed_class(cls["class_id"]) or cls
     return {
         "class": refreshed_cls,
@@ -437,9 +425,11 @@ def join_managed_class(
     }
 
 
-def leave_managed_class_keep_personal(db: TimetableDB, user_id: str | int) -> bool:
+def leave_managed_class_keep_personal(
+    db: TimetableDB, user_id: str | int, *, expected_class_id: str | None = None
+) -> bool:
     """Detach a non-manager student from their managed class while keeping their full personal timetable."""
-    return db.leave_managed_class(user_id)
+    return db.leave_managed_class(user_id, expected_class_id=expected_class_id)
 
 
 def get_class_deployment_metrics(db: TimetableDB, class_id: str) -> dict[str, Any] | None:
@@ -486,8 +476,7 @@ def export_class_pack_json(
     school = db.get_school(cls["school_key"]) if cls.get("school_key") else None
     school_payload: dict[str, Any] = {}
     if school is not None:
-        off_cfg = deepcopy(school.get("offline_config") or {})
-        off_cfg.pop("user_submitted_ics", None)
+        off_cfg = _validate_offline_config(school.get("offline_config") or {})
         s_mode = school.get("calendar_mode") or "offline"
         school_payload = {
             "name": school.get("name") or "",
@@ -500,7 +489,11 @@ def export_class_pack_json(
             "offline_config": off_cfg,
         }
         # Preserve cached snapshot / static school calendar data across export/import
-        if s_mode == "snapshot" or (not school.get("cycle_ics_url") and school.get("cache_cycle_days")):
+        if s_mode == "snapshot" or (
+            not school.get("cycle_ics_url") and (
+                school.get("cache_cycle_days") or (school.get("cache_events") and not school.get("events_ics_url"))
+            )
+        ):
             raw_cd = school.get("cache_cycle_days") or {}
             raw_ev = school.get("cache_events") or []
             school_payload["snapshot_cache"] = {
@@ -508,10 +501,7 @@ def export_class_pack_json(
                 "event_ranges": deepcopy(list(raw_ev)[:1000]),
             }
 
-    tpl = deepcopy(cls.get("template") or {})
-    tpl.pop("selected_electives", None)
-    tpl.pop("electives_summary", None)
-    tpl["day_tips"] = {}
+    tpl = _public_template(cls.get("template") or {})
 
     pack = {
         "schema_version": CLASS_PACK_SCHEMA_VERSION,
@@ -535,7 +525,7 @@ def _parse_iso_date_strict(raw_val: Any, field_name: str) -> str:
     return s
 
 
-def _validate_class_calibration(raw_cal: Any) -> dict[str, Any] | None:
+def _validate_class_calibration(raw_cal: Any, *, default_length: int = 6) -> dict[str, Any] | None:
     if raw_cal is None:
         return None
     if not isinstance(raw_cal, dict):
@@ -561,7 +551,7 @@ def _validate_class_calibration(raw_cal: Any) -> dict[str, Any] | None:
             raise ValueError("`class_calibration.anchor_week` 只接受 'A' 或 'B'。")
         out["anchor_week"] = raw_week.strip().upper()
 
-    raw_clen = raw_cal.get("cycle_length", 6)
+    raw_clen = raw_cal.get("cycle_length", default_length)
     if isinstance(raw_clen, bool) or not isinstance(raw_clen, int) or not (1 <= raw_clen <= 14):
         raise ValueError("`class_calibration.cycle_length` 必須是 1 到 14 的整數。")
     out["cycle_length"] = raw_clen
@@ -572,6 +562,12 @@ def _validate_class_calibration(raw_cal: Any) -> dict[str, Any] | None:
     if len(raw_susp) > 366:
         raise ValueError("`class_calibration.suspended_dates` 不可超過 366 天。")
     out["suspended_dates"] = sorted({_parse_iso_date_strict(d, "suspended_dates[]") for d in raw_susp})
+    if raw_day and raw_day > raw_clen:
+        raise ValueError("`class_calibration.anchor_day` 不可大於循環天數。")
+    if bool(out["anchor_date"]) != bool(raw_day or out.get("anchor_week")):
+        raise ValueError("`class_calibration` 必須同時提供基準日與循環日或單雙周。")
+    if out["anchor_date"] in out["suspended_dates"]:
+        raise ValueError("`class_calibration.anchor_date` 不可同時為停課日。")
 
     raw_note = raw_cal.get("note", "")
     if raw_note is not None and not isinstance(raw_note, str):
@@ -713,6 +709,7 @@ def _sanitize_pack_url(raw_url: Any, *, allow_http_upgrade: bool = False) -> str
     return validate_public_https_url(u, resolve_dns=False)
 
 
+@atomic
 def import_class_pack_json(
     db: TimetableDB,
     manager_user_id: str | int,
@@ -733,7 +730,7 @@ def import_class_pack_json(
         raise ValueError("班別部署包超過 512 KB 上限。")
 
     try:
-        data = json.loads(cleaned)
+        data = load_import_json(cleaned)
     except json.JSONDecodeError as err:
         raise ValueError(f"JSON 格式有誤（第 {err.lineno} 行第 {err.colno} 字）：{err.msg}") from err
 
@@ -745,18 +742,18 @@ def import_class_pack_json(
     raw_tpl = data.get("template")
     if not isinstance(raw_tpl, dict):
         raise ValueError("班別部署包缺少有效的 `template` 欄位。")
-    parsed_tpl = parse_ai_json_timetable(json.dumps(raw_tpl, ensure_ascii=False))
+    parsed_tpl = parse_ai_json_timetable(json.dumps(raw_tpl, ensure_ascii=False), strict_periods=True)
     if not parsed_tpl["ok"]:
         raise ValueError(f"課表範本驗證失敗：{parsed_tpl['error']}")
-    template = parsed_tpl["template"]
-    template["day_tips"] = {}
-
-    cls_cal = _validate_class_calibration(data.get("class_calibration"))
+    template = _public_template(parsed_tpl["template"])
 
     raw_sch = data.get("school")
+    if raw_sch is not None and not isinstance(raw_sch, dict):
+        raise ValueError("`school` 必須是 JSON 物件。")
     school_key: str | None = None
     school_name = ""
-    if isinstance(raw_sch, dict) and (raw_sch.get("name") or raw_sch.get("short_name")):
+    cycle_len = int(template.get("cycle_length") or 6)
+    if raw_sch:
         school_name = str(raw_sch.get("name") or raw_sch.get("short_name") or "").strip()[:80]
         short_name = str(raw_sch.get("short_name") or school_name[:18]).strip()[:30]
         cal_mode = str(raw_sch.get("calendar_mode") or "offline").strip().lower()
@@ -809,6 +806,7 @@ def import_class_pack_json(
                 last_error="",
             )
 
+    cls_cal = _validate_class_calibration(data.get("class_calibration"), default_length=cycle_len)
     cls = db.create_managed_class(
         uid,
         school_key=school_key,
@@ -819,7 +817,8 @@ def import_class_pack_json(
         class_calibration=cls_cal,
         last_change_note="由班別部署包匯入建立",
     )
-    sync_member_to_class(db, uid, cls, force_apply_calibration=True, bump_join_count=True)
+    if sync_member_to_class(db, uid, cls, force_apply_calibration=True, bump_join_count=True) is None:
+        raise RuntimeError("Could not bind the class manager")
     return {
         "class": db.get_managed_class(cls["class_id"]) or cls,
         "school_key": school_key,

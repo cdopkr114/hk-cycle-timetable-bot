@@ -31,6 +31,7 @@ from class_sync_service import (
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, to_zh_hans, tr
 from schedule_engine import (
+    calibration_cycle_length,
     get_local_now,
     normalize_week_parity,
     parse_date_ranges_text,
@@ -307,13 +308,7 @@ class ClassCalibrationModal(discord.ui.Modal):
         school = self.db.get_school(cls["school_key"]) if cls.get("school_key") else None
         cal_mode = (school or {}).get("calendar_mode", "offline")
         tpl_grid = (cls.get("template") or {}).get("grid") or {}
-        tpl_max_day = max((int(k) for k in tpl_grid.keys() if str(k).isdigit()), default=0)
-        tpl_clen = int((cls.get("template") or {}).get("cycle_length") or 0)
-        raw_school_clen = int((school or {}).get("cycle_length") or 0)
-        if cal_mode in ("offline", "weekly", "odd_even") or not (school or {}).get("cycle_ics_url"):
-            cycle_len = max(1, min(14, max(raw_school_clen, tpl_clen, tpl_max_day, 6)))
-        else:
-            cycle_len = max(1, min(14, raw_school_clen or tpl_clen or 6))
+        cycle_len = calibration_cycle_length(school, tpl_grid, cls.get("template"))
 
         calibration: dict[str, Any] | None = None
         try:
@@ -820,13 +815,20 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         if cls is None:
             await interaction.response.send_message(tr(lang, "⚠️ 該班別已解散。", "⚠️ This class has been disbanded."), ephemeral=True)
             return
-        await asyncio.to_thread(sync_member_to_class, self.db, self.user_id, cls)
+        result = await asyncio.to_thread(sync_member_to_class, self.db, self.user_id, cls)
+        if result is None:
+            await interaction.response.send_message(
+                tr(lang, "⚠️ 班別已變更，請重新開啟 `/class`。", "⚠️ Membership changed. Please reopen `/class`."),
+                ephemeral=True,
+            )
+            return
+        version = result["user"]["synced_class_version"]
         role, metrics = resolve_class_console_state(self.db, self.user_id)
         await interaction.response.edit_message(
             content=tr(
                 lang,
-                f"✅ **已同步至最新版本 `v{cls['version']}`**（個人選修與提醒已完整保留）。",
-                f"✅ **Synced to latest version `v{cls['version']}`** (personal electives & reminders preserved).",
+                f"✅ **已同步至最新版本 `v{version}`**（個人選修與提醒已完整保留）。",
+                f"✅ **Synced to latest version `v{version}`** (personal electives & reminders preserved).",
             ),
             embed=build_class_admin_embed(metrics, role=role, lang=lang),
             view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
@@ -834,10 +836,10 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
 
     async def _on_member_leave(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        left = leave_managed_class_keep_personal(self.db, self.user_id)
+        left = leave_managed_class_keep_personal(self.db, self.user_id, expected_class_id=self.class_id)
         if not left:
             await interaction.response.send_message(
-                tr(lang, "⚠️ 班別管理者不可直接退出自己的班別，請改用「解散班別」。", "⚠️ Class managers cannot leave their own class — use Disband instead."),
+                tr(lang, "⚠️ 班別已變更或你是管理者，請重新開啟 `/class`。", "⚠️ Membership changed or you manage this class. Please reopen `/class`."),
                 ephemeral=True,
             )
             return

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 hk_holidays.py
-Built-in Hong Kong statutory public holiday presets (2025-2028), common HK secondary
+Built-in Hong Kong general holiday presets (2025-2028), common HK secondary
 school subject metadata, and default regular/compressed bell schedule presets.
 All data here is generic Hong Kong public information with zero personal/school PII.
 """
@@ -15,6 +15,15 @@ from typing import Any
 from i18n import normalize_lang, to_zh_hans, tr
 
 HK_PUBLIC_HOLIDAYS: list[dict[str, str]] = [
+    # 2025 general holidays: https://www.info.gov.hk/gia/general/202405/03/P2024043000417.htm
+    {"start": "2025-01-01", "end": "2025-01-01", "label": "元旦 (New Year's Day)"},
+    {"start": "2025-01-29", "end": "2025-01-31", "label": "農曆新年 (Lunar New Year)"},
+    {"start": "2025-04-04", "end": "2025-04-04", "label": "清明節 (Ching Ming Festival)"},
+    {"start": "2025-04-18", "end": "2025-04-21", "label": "復活節假期 (Easter Holiday)"},
+    {"start": "2025-05-01", "end": "2025-05-01", "label": "勞動節 (Labour Day)"},
+    {"start": "2025-05-05", "end": "2025-05-05", "label": "佛誕 (Birthday of the Buddha)"},
+    {"start": "2025-05-31", "end": "2025-05-31", "label": "端午節 (Tuen Ng Festival)"},
+    {"start": "2025-07-01", "end": "2025-07-01", "label": "香港特區成立紀念日 (HKSAR Establishment Day)"},
     # 2025-2026 School Year
     {"start": "2025-10-01", "end": "2025-10-01", "label": "國慶日 (National Day)"},
     {"start": "2025-10-07", "end": "2025-10-07", "label": "中秋節翌日 (Day after Mid-Autumn)"},
@@ -45,6 +54,7 @@ HK_PUBLIC_HOLIDAYS: list[dict[str, str]] = [
     {"start": "2027-10-01", "end": "2027-10-01", "label": "國慶日 (National Day)"},
     {"start": "2027-10-08", "end": "2027-10-08", "label": "重陽節 (Chung Yeung Festival)"},
     {"start": "2027-12-25", "end": "2027-12-27", "label": "聖誕節假期 (Christmas Holiday)"},
+    # 2028 is provisional until the HKSAR Government gazettes the list.
     {"start": "2028-01-01", "end": "2028-01-01", "label": "元旦 (New Year's Day)"},
     {"start": "2028-01-26", "end": "2028-01-28", "label": "農曆新年 (Lunar New Year)"},
     {"start": "2028-04-04", "end": "2028-04-04", "label": "清明節 (Ching Ming Festival)"},
@@ -505,6 +515,16 @@ def build_auto_day_reminders(
     return "\n".join(reminders[:max_lines])
 
 
+def matches_auto_tip(tip_text: str, lessons: list[dict[str, Any]]) -> bool:
+    clean = (tip_text or "").strip()
+    if not clean:
+        return False
+    return clean in {
+        build_auto_day_reminders(lessons, lang=cand_l)
+        for cand_l in ("zh-Hant", "zh-Hans", "en")
+    }
+
+
 def resolve_day_tip(
     saved_tip: str | None,
     lessons: list[dict[str, Any]],
@@ -520,11 +540,7 @@ def resolve_day_tip(
     clean_saved = str(saved_tip or "").strip()
     if not clean_saved:
         return build_auto_day_reminders(lessons, lang=lang)
-    auto_variants = {
-        build_auto_day_reminders(lessons, lang=cand_l)
-        for cand_l in ("zh-Hant", "zh-Hans", "en")
-    }
-    if clean_saved in auto_variants:
+    if matches_auto_tip(clean_saved, lessons):
         return build_auto_day_reminders(lessons, lang=lang)
     return to_zh_hans(clean_saved) if normalize_lang(lang) == "zh-Hans" else clean_saved
 

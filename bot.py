@@ -17,7 +17,6 @@ import shutil
 import signal
 import sys
 import time
-import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -31,6 +30,7 @@ from i18n import normalize_lang, to_zh_hans, tr
 from schedule_engine import (
     build_user_schedule_payload,
     get_local_now,
+    get_tz,
     sync_school_calendar,
 )
 from ui_class_admin import ClassAdminDashboardView, resolve_class_console_state
@@ -44,7 +44,7 @@ from ui_setup import (
     build_share_bot_payload,
     resolve_interaction_client_id,
 )
-from ui_setup_common import handle_ui_error, is_bot_dm, resolve_locale_lang
+from ui_setup_common import error_location, handle_ui_error, is_bot_dm, resolve_locale_lang
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
     ("next_school", "下一個上課天（預設）", "🎒", "自動定位最近一個上課日（放學後自動切換下一天）"),
@@ -653,7 +653,7 @@ class TimetableBotClient(discord.Client):
         allowed_channel_ids: set[int] | None = None,
         dev_guild_id: int | None = None,
     ) -> None:
-        super().__init__(intents=discord.Intents.default())
+        super().__init__(intents=discord.Intents.default(), allowed_mentions=discord.AllowedMentions.none())
         self.db = db
         self.cooldowns = cooldowns
         self.allowed_channel_ids = allowed_channel_ids or set()
@@ -666,6 +666,7 @@ class TimetableBotClient(discord.Client):
         self._last_maint_ts = 0.0
         self._bg_task: asyncio.Task[Any] | None = None
         self._dm_task: asyncio.Task[Any] | None = None
+        self._dm_dispatch_lock = asyncio.Lock()
         self._register_commands()
 
     def _is_channel_allowed(self, interaction: discord.Interaction) -> bool:
@@ -682,8 +683,7 @@ class TimetableBotClient(discord.Client):
         err_id = f"ERR-{secrets.token_hex(2).upper()}"
         orig = getattr(error, "original", error)
         cmd_name = getattr(getattr(interaction, "command", None), "name", "unknown")
-        print(f"[{err_id}] AppCommand error in /{cmd_name}: {type(orig).__name__}", file=sys.stderr)
-        traceback.print_exception(type(orig), orig, orig.__traceback__, file=sys.stderr)
+        print(f"[{err_id}] AppCommand error in /{cmd_name} ({type(orig).__name__}) {error_location(orig)}", file=sys.stderr)
 
         try:
             lang = _resolve_interaction_lang(self.db, interaction)
@@ -1192,12 +1192,12 @@ class TimetableBotClient(discord.Client):
                         await asyncio.to_thread(sync_school_calendar, self.db, sch["school_key"], force=False)
                     except Exception as sch_err:
                         print(
-                            f"⚠️ Background sync warning ({sch.get('school_key', '?')}): {type(sch_err).__name__}: {sch_err}",
+                            f"⚠️ Background sync warning ({type(sch_err).__name__}) {error_location(sch_err)}",
                             file=sys.stderr,
                         )
                     await asyncio.sleep(2)
             except Exception as err:
-                print(f"⚠️ Background sync list warning: {type(err).__name__}: {err}", file=sys.stderr)
+                print(f"⚠️ Background sync list warning ({type(err).__name__}) {error_location(err)}", file=sys.stderr)
 
             # Daily maintenance isolated from per-school sync so backups & pruning run reliably
             now_ts = time.time()
@@ -1207,21 +1207,29 @@ class TimetableBotClient(discord.Client):
                     await asyncio.to_thread(rotate_log_file_if_needed)
                     self._last_maint_ts = now_ts
                 except Exception as maint_err:
-                    print(f"⚠️ Daily maintenance warning: {type(maint_err).__name__}: {maint_err}", file=sys.stderr)
+                    print(f"⚠️ Daily maintenance warning ({type(maint_err).__name__}) {error_location(maint_err)}", file=sys.stderr)
             if now_ts - self._last_backup_ts >= 24 * 3600:
                 try:
                     await asyncio.to_thread(self.db.backup_to)
                     self._last_backup_ts = now_ts
                 except Exception as bk_err:
-                    print(f"⚠️ Daily backup warning: {type(bk_err).__name__}: {bk_err}", file=sys.stderr)
+                    print(f"⚠️ Daily backup warning ({type(bk_err).__name__}) {error_location(bk_err)}", file=sys.stderr)
             await asyncio.sleep(6 * 3600)
 
     async def dispatch_due_dm_pushes(self, now_dt: datetime | None = None) -> dict[str, int]:
         """Deliver nightly tomorrow-school-day timetable cards to users whose HKT push time is due."""
+        async with self._dm_dispatch_lock:
+            return await self._dispatch_due_dm_pushes(now_dt)
+
+    async def _dispatch_due_dm_pushes(self, now_dt: datetime | None) -> dict[str, int]:
         current = now_dt or get_local_now()
+        if current.tzinfo is not None:
+            current = current.astimezone(get_tz())
         local_date_iso = current.date().isoformat()
         current_hm = current.strftime("%H:%M")
-        due_users = await asyncio.to_thread(self.db.list_due_dm_push_users, local_date_iso, current_hm)
+        due_users = await asyncio.to_thread(
+            self.db.list_due_dm_push_users, local_date_iso, current_hm, lightweight=True,
+        )
 
         stats = {"sent": 0, "skipped": 0, "forbidden_disabled": 0, "errors": 0}
         for u in due_users:
@@ -1229,9 +1237,15 @@ class TimetableBotClient(discord.Client):
                 break
             uid = str(u["discord_user_id"])
             target_date = str(u.get("_push_target_date") or local_date_iso)
+            def still_due(profile: dict[str, Any] | None, *, slot=u["dm_push_time"], target=target_date) -> bool:
+                return bool(
+                    profile and profile.get("dm_push_enabled") and profile.get("dm_push_time") == slot
+                    and (profile.get("dm_last_pushed_date") or "") < target
+                )
+
             try:
                 fresh = await asyncio.to_thread(self.db.get_user, uid)
-                if not fresh or not fresh.get("dm_push_enabled"):
+                if not fresh or not still_due(fresh):
                     stats["skipped"] += 1
                     continue
                 if not any((fresh.get("cycle_days") or {}).values()):
@@ -1273,12 +1287,18 @@ class TimetableBotClient(discord.Client):
                 discord_user = self.get_user(uid_int)
                 if discord_user is None:
                     discord_user = await self.fetch_user(uid_int)
+                # Both the calendar refresh and Discord lookup may take several
+                # seconds. Respect opt-outs, deletions and edits during that time.
+                latest = await asyncio.to_thread(self.db.get_user, uid)
+                if self.is_closed() or not still_due(latest) or latest != fresh:
+                    stats["skipped"] += 1
+                    continue
                 embed = build_timetable_embed(payload, runtime_cfg)
                 user_lang = normalize_lang((runtime_cfg or {}).get("language") or fresh.get("language"))
                 await discord_user.send(
                     content=tr(
                         user_lang,
-                        "🌙 **每晚課表小提醒：下一個上課天的課表來啦！**",
+                        "🌙 **每晚課表小提醒：明天的課表來啦！**",
                         "🌙 **Nightly Timetable Reminder: Tomorrow's classes are ready!**",
                     ),
                     embed=embed,
@@ -1299,7 +1319,7 @@ class TimetableBotClient(discord.Client):
             try:
                 await self.dispatch_due_dm_pushes()
             except Exception as err:
-                print(f"⚠️ Nightly DM scheduler warning: {type(err).__name__}: {err}", file=sys.stderr)
+                print(f"⚠️ Nightly DM scheduler warning ({type(err).__name__}) {error_location(err)}", file=sys.stderr)
             await asyncio.sleep(60)
 
     async def setup_hook(self) -> None:

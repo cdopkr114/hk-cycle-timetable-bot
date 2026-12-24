@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-contained ops helper for HK Cycle Timetable Bot (systemd --user)
 set -euo pipefail
+umask 077
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_PY="$APP_DIR/.venv/bin/python"
@@ -24,6 +25,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 load_dotenv(Path(".env"))
 raw = (os.getenv("DB_PATH") or "data/timetable.db").strip() or "data/timetable.db"
+if raw == ":memory:" or raw.startswith("file:"):
+    raise SystemExit(0)
 p = Path(raw)
 if not p.is_absolute():
     p = Path.cwd() / p
@@ -33,19 +36,21 @@ PY
   else
     db_abs="$APP_DIR/data/timetable.db"
   fi
+  [[ -n "$db_abs" ]] || return 0
+  local dbf bkf
   for dbf in "$db_abs" "${db_abs}-wal" "${db_abs}-shm"; do
     [[ -f "$dbf" && ! -L "$dbf" ]] && chmod 600 "$dbf" || true
   done
   local data_dir bk_dir
   data_dir="$(dirname "$db_abs")"
-  # Avoid chmod 700 on shared system dirs such as /, /tmp, /var/tmp, or APP_DIR itself
-  if [[ -d "$data_dir" && ! -L "$data_dir" && "$data_dir" != "/" && "$data_dir" != "/tmp" && "$data_dir" != "/var/tmp" && "$data_dir" != "$APP_DIR" && "$data_dir" != "$HOME" ]]; then
-    chmod 700 "$data_dir" || true
-  fi
+  # DB_PATH can point inside a shared folder. Only manage the app's own directory.
+  [[ "$data_dir" == "$APP_DIR/data" && -d "$data_dir" && ! -L "$data_dir" ]] || return 0
+  chmod 700 "$data_dir" || true
   bk_dir="$data_dir/backups"
   if [[ -d "$bk_dir" && ! -L "$bk_dir" ]]; then
     chmod 700 "$bk_dir" || true
-    for bkf in "$bk_dir"/*.db; do
+    for bkf in "$bk_dir"/timetable-*.db; do
+      [[ "${bkf##*/}" =~ ^timetable-[0-9]{8}-[0-9]{6}(-[0-9]{6}(-[0-9]+)?)?\.db$ ]] || continue
       [[ -f "$bkf" && ! -L "$bkf" ]] && chmod 600 "$bkf" || true
     done
   fi
@@ -77,35 +82,55 @@ load_dotenv(Path(".env"))
 tok = (os.getenv("DISCORD_BOT_TOKEN") or "").strip()
 tok_ok = bool(tok) and tok != "your_discord_bot_token_here"
 print(f"[{'OK' if tok_ok else 'MISSING'}] DISCORD_BOT_TOKEN in .env")
-print(f"[INFO] DB_PATH = {os.getenv('DB_PATH', 'data/timetable.db')}")
+raw = (os.getenv("DB_PATH") or "").strip()
+print("[INFO] DB_PATH =", "custom" if raw and raw != "data/timetable.db" else "data/timetable.db")
 if not tok_ok:
     print("Tip: Edit .env and set DISCORD_BOT_TOKEN before starting the bot.")
     sys.exit(2)
 PY
 }
 
+render_unit() {
+  local unit="$1"
+  python3 - "$APP_DIR" "$SYSTEMD_USER_DIR/$unit" <<'PY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+root, target = map(Path, sys.argv[1:])
+template = (root / "deploy" / (target.name + ".example")).read_text(encoding="utf-8")
+if any(ch in str(root) for ch in "\r\n"):
+    raise SystemExit("Install path must not contain a newline")
+path = str(root).replace("%", "%%")
+quoted = path.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$")
+data = "".join(
+    line.replace("/path/to/hk-cycle-timetable-bot", quoted if line.startswith("ExecStart=") else path)
+    for line in template.splitlines(keepends=True)
+)
+with tempfile.NamedTemporaryFile("w", dir=target.parent, encoding="utf-8", delete=False) as tmp:
+    tmp.write(data)
+os.replace(tmp.name, target)
+PY
+}
+
 install_service() {
   mkdir -p "$SYSTEMD_USER_DIR"
-  local safe_dir
-  safe_dir="$(printf '%s' "$APP_DIR" | sed 's/[&|\\]/\\&/g')"
-  sed "s|/path/to/hk-cycle-timetable-bot|$safe_dir|g" \
-    "$APP_DIR/deploy/hk-timetable-bot.service.example" > "$SERVICE_DEST"
+  render_unit "$SERVICE_NAME"
   systemctl --user daemon-reload
   echo "Installed $SERVICE_DEST"
 }
 
 install_timers() {
   mkdir -p "$SYSTEMD_USER_DIR"
-  local safe_dir
-  safe_dir="$(printf '%s' "$APP_DIR" | sed 's/[&|\\]/\\&/g')"
+  local unit
   for unit in \
     hk-timetable-backup.service \
     hk-timetable-backup.timer \
     hk-timetable-rescan.service \
     hk-timetable-rescan.timer
   do
-    sed "s|/path/to/hk-cycle-timetable-bot|$safe_dir|g" \
-      "$APP_DIR/deploy/${unit}.example" > "$SYSTEMD_USER_DIR/$unit"
+    render_unit "$unit"
   done
   systemctl --user daemon-reload
   systemctl --user enable --now hk-timetable-backup.timer hk-timetable-rescan.timer
@@ -127,7 +152,7 @@ case "$ACTION" in
     systemctl --user list-timers 'hk-timetable-*' --all --no-pager || true
     ;;
   refresh-directory)
-    "$VENV_PY" "$APP_DIR/scan_hk_schools.py" --workers 16
+    "$VENV_PY" "$APP_DIR/scan_hk_schools.py" --workers 4
     ;;
   start)
     run_check

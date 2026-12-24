@@ -8,7 +8,6 @@ holidays, exams, and compressed timetable dates).
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
 import urllib.parse
@@ -17,6 +16,7 @@ from typing import Any
 
 from db import infer_academic_year
 from i18n import normalize_lang, to_zh_hans
+from json_import import load_import_json
 from schedule_engine import (
     LETTER_DAY_MAP,
     ROMAN_DAY_MAP,
@@ -220,6 +220,8 @@ def _sanitize_cal_source_url(raw_candidate: Any) -> str:
         s = "https://" + s
     try:
         parsed = urllib.parse.urlsplit(s)
+        if parsed.port == 0:
+            return ""
     except ValueError:
         return ""
     if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
@@ -301,7 +303,7 @@ def validate_calendar_json_with_weekday_crosscheck(
         return {"ok": False, "error": "貼上的校曆 JSON 內容是空的。", "mismatches": [], "warnings": []}
 
     try:
-        data = json.loads(cleaned)
+        data = load_import_json(cleaned)
     except json.JSONDecodeError as err:
         return {
             "ok": False,
@@ -309,6 +311,9 @@ def validate_calendar_json_with_weekday_crosscheck(
             "mismatches": [],
             "warnings": [],
         }
+
+    except ValueError as err:
+        return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
 
     if not isinstance(data, dict):
         return {"ok": False, "error": "校曆 JSON 最外層必須是物件 `{...}`。", "mismatches": [], "warnings": []}
@@ -455,13 +460,6 @@ def validate_calendar_json_with_weekday_crosscheck(
                             }
                         day_num = (5 if wk_tok in ("B", "雙", "双", "EVEN") else 0) + d_obj.weekday() + 1
                 elif isinstance(raw_day_val, int) and not isinstance(raw_day_val, bool):
-                    if 1 <= raw_day_val <= 10 and d_obj.weekday() < 5 and ((raw_day_val - 1) % 5) != d_obj.weekday():
-                        return {
-                            "ok": False,
-                            "error": f"`cycle_days[{d_obj.isoformat()}]` 的星期槽位 `{raw_day_val}` 與萬年曆（{WEEKDAY_ZH[d_obj.weekday()]}）不符。",
-                            "mismatches": [],
-                            "warnings": [],
-                        }
                     day_num = raw_day_val
                 if day_num is None and isinstance(raw_day_val, str) and not re.match(r"^(?:cycle\s*day\s*|day\s*)[a-h]$", raw_day_val.strip(), re.I):
                     day_num = _parse_cycle_day_value(raw_day_val)
@@ -471,6 +469,13 @@ def validate_calendar_json_with_weekday_crosscheck(
                 return {"ok": False, "error": f"`cycle_days[{d_obj.isoformat()}]` 的循環日數值無效。", "mismatches": [], "warnings": []}
             if not (1 <= day_num <= max_slot):
                 return {"ok": False, "error": f"`cycle_days[{d_obj.isoformat()}]` 的值 `{day_num}` 超出範圍（1–{max_slot}）。", "mismatches": [], "warnings": []}
+            if raw_mode in ("weekly", "odd_even") and (day_num - 1) % 5 != d_obj.weekday():
+                return {
+                    "ok": False,
+                    "error": f"`cycle_days[{d_obj.isoformat()}]` 的星期槽位 `{day_num}` 與萬年曆（{WEEKDAY_ZH[d_obj.weekday()]}）不符。",
+                    "mismatches": [],
+                    "warnings": [],
+                }
             iso_k = d_obj.isoformat()
             if iso_k in norm_cycle_days and norm_cycle_days[iso_k] != day_num:
                 return {
@@ -647,7 +652,7 @@ def validate_calendar_json_with_weekday_crosscheck(
         else ("weekly" if raw_mode == "weekly" else "snapshot")
     )
     offline_cfg: dict[str, Any] = {}
-    if anchor_date_iso or holidays or exams or compressed or raw_mode in ("odd_even", "weekly"):
+    if anchor_date_iso or holidays or exams or compressed or raw_mode in ("odd_even", "weekly") or "use_hk_holidays" in data:
         offline_cfg = {
             "calendar_mode": "odd_even" if raw_mode == "odd_even" else ("weekly" if raw_mode == "weekly" else "offline"),
             "cycle_length": cycle_len,
