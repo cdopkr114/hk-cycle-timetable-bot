@@ -1096,6 +1096,17 @@ class TimetableDB:
                         due.append(user_obj)
             return due
 
+    def record_dm_delivery(self, profile: dict[str, Any], target_date: str) -> None:
+        """A successful in-flight send only counts for its original profile and slot."""
+        with self.transaction() as cur:
+            cur.execute(
+                "UPDATE users SET dm_last_pushed_date = ? "
+                "WHERE discord_user_id = ? AND created_at = ? AND dm_push_time = ? "
+                "AND dm_push_enabled = 1 AND COALESCE(dm_last_pushed_date, '') < ?",
+                (target_date, profile["discord_user_id"], profile["created_at"],
+                 profile["dm_push_time"], target_date),
+            )
+
     def mark_dm_pushed(self, discord_user_id: str | int, local_date_iso: str) -> None:
         uid = str(discord_user_id)
         with self.transaction():

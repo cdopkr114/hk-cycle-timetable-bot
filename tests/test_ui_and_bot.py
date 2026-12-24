@@ -2464,7 +2464,7 @@ class TestUIAndBot(unittest.TestCase):
             inter_dms = _MockInter("u_dm5")
             inter_dms.data = {"values": ["22:00"]}
             with patch("ui_setup.get_local_now", return_value=datetime(2026, 12, 7, 21, 5, tzinfo=hkt)):
-                await dm_v._on_select_time(inter_dms)
+                await inter_dmt.response.edits[0]["view"]._on_select_time(inter_dms)
             self.assertEqual(self.db.get_user("u_dm5")["dm_last_pushed_date"], "")
 
             # #4c & #17: dispatch_due_dm_pushes sends tomorrow even with late evening bell & isolates exceptions

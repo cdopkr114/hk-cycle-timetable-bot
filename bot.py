@@ -1319,7 +1319,7 @@ class TimetableBotClient(discord.Client):
                     ),
                     embed=embed,
                 )
-                await asyncio.to_thread(self.db.mark_dm_pushed, uid, target_date)
+                await asyncio.to_thread(self.db.record_dm_delivery, fresh, target_date)
                 stats["sent"] += 1
             except (discord.Forbidden, discord.NotFound):
                 disabled = fresh and await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=True)

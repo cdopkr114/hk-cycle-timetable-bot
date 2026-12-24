@@ -2302,6 +2302,11 @@ class DmPushSettingsView(discord.ui.View):
         enabled = bool(user and user.get("dm_push_enabled"))
         cur_time = (user or {}).get("dm_push_time") or "21:00"
 
+        self._enabled = enabled
+        self._time = cur_time
+        self._revision = timetable_revision(user)
+        self._used = False
+
         toggle_btn = discord.ui.Button(
             label=(
                 tr(lang, "🔕 關閉每晚私訊推送", "🔕 Disable Nightly DM")
@@ -2354,10 +2359,47 @@ class DmPushSettingsView(discord.ui.View):
             return False
         return True
 
+    def _matches(self, user: dict[str, Any] | None) -> bool:
+        return bool(
+            user and not self._used
+            and user["dm_push_enabled"] == self._enabled
+            and user["dm_push_time"] == self._time
+            and timetable_revision(user) == self._revision
+        )
+
+    def _stale_message(self) -> str:
+        return tr(self.lang, "⚠️ 提醒設定或課表已變更，請從 `/setup` 重新打開提醒設定。",
+                  "⚠️ Your reminders or timetable changed. Reopen reminder settings from `/setup`.")
+
+    def _save_settings(self, *, enabled: bool, chosen: str | None = None) -> tuple[dict[str, Any], bool]:
+        """Apply the displayed action and its delivery marker in one transaction."""
+        with self.db.transaction():
+            user = self.db.get_user(self.user_id)
+            if not self._matches(user):
+                raise StaleProfileError
+            updated = self.db.update_user_dm_push(self.user_id, enabled=enabled, push_time=chosen)
+            if updated is None:
+                raise StaleProfileError
+            skip_tonight = False
+            if enabled:
+                now = get_local_now()
+                today = now.date().isoformat()
+                slot = updated["dm_push_time"]
+                skip_tonight = now.strftime("%H:%M") > slot or (
+                    slot == self._time and updated["dm_last_pushed_date"] >= today
+                )
+                if skip_tonight:
+                    self.db.mark_dm_pushed(self.user_id, max(today, updated["dm_last_pushed_date"]))
+                elif chosen is not None and slot != self._time:
+                    self.db.mark_dm_pushed(self.user_id, "")
+        self._used = True
+        return updated, skip_tonight
+
     async def _on_toggle(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         user = self.db.get_user(self.user_id)
-        if user is None or not any((user.get("cycle_days") or {}).values()):
+        next_state = not self._enabled
+        if next_state and (user is None or not any((user.get("cycle_days") or {}).values())):
             await interaction.response.send_message(
                 tr(
                     lang,
@@ -2367,25 +2409,20 @@ class DmPushSettingsView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        next_state = not bool(user.get("dm_push_enabled"))
-        updated = self.db.update_user_dm_push(self.user_id, enabled=next_state)
-        if updated is None:
-            await interaction.response.send_message(
-                tr(lang, "⚠️ 找不到你的課表資料，請先執行 `/setup`！", "⚠️ Profile not found — please run `/setup` first!"),
-                ephemeral=True,
-            )
+        try:
+            updated, skip_tonight = self._save_settings(enabled=next_state)
+        except StaleProfileError:
+            await interaction.response.send_message(self._stale_message(), ephemeral=True)
             return
         extra_note = ""
         if next_state:
-            now_local = get_local_now()
-            if now_local.strftime("%H:%M") > updated["dm_push_time"]:
-                self.db.mark_dm_pushed(self.user_id, now_local.date().isoformat())
+            if skip_tonight:
                 extra_note = tr(
                     lang,
                     f"\n💡 今晚 `{updated['dm_push_time']}` 時段已過，將自明晚起自動推送；如需立即預覽可點「🧪 立即試發一次私訊」。",
                     f"\n💡 Tonight's `{updated['dm_push_time']}` slot has passed — pushes start tomorrow night (tap `🧪 Send Test DM` to preview now).",
                 )
-            if not user.get("school_key") or self.db.get_school(user["school_key"]) is None:
+            if not updated.get("school_key") or self.db.get_school(updated["school_key"]) is None:
                 extra_note += tr(
                     lang,
                     "\n⚠️ 你目前尚未綁定學校校曆，請返回主頁點「📅 校曆設定」，每晚推送才能辨識明天是 Day 幾哦！",
@@ -2419,28 +2456,23 @@ class DmPushSettingsView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        chosen = interaction.data["values"][0]  # type: ignore[index]
-        updated = self.db.update_user_dm_push(self.user_id, enabled=True, push_time=chosen)
-        if updated is None:
-            await interaction.response.send_message(
-                tr(
-                    lang,
-                    "請先匯入課表（或點示例體驗）後再設定時間哦！",
-                    "Please import a timetable before setting a DM time!",
-                ),
-                ephemeral=True,
-            )
+        values = (interaction.data or {}).get("values", [])
+        if not self._enabled or len(values) != 1 or values[0] not in DM_TIME_PRESETS:
+            await interaction.response.send_message(self._stale_message(), ephemeral=True)
             return
-        now_local = get_local_now()
-        if now_local.strftime("%H:%M") > chosen:
-            self.db.mark_dm_pushed(self.user_id, now_local.date().isoformat())
+        chosen = values[0]
+        try:
+            _, skip_tonight = self._save_settings(enabled=True, chosen=chosen)
+        except StaleProfileError:
+            await interaction.response.send_message(self._stale_message(), ephemeral=True)
+            return
+        if skip_tonight:
             note = tr(
                 lang,
                 f"（今晚 `{chosen}` 時段已過，將自明晚起自動推送；如需立即查看可點「🧪 立即試發一次私訊」）",
                 f" (tonight's `{chosen}` slot has passed — starts tomorrow night; tap `🧪 Send Test DM` to preview)",
             )
         else:
-            self.db.mark_dm_pushed(self.user_id, "")
             note = tr(
                 lang,
                 "（今晚就會按新時間推送；建議先點「🧪 立即試發一次私訊」確認 Discord 隱私允許收信）",
@@ -2465,6 +2497,9 @@ class DmPushSettingsView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        if not self._enabled or not self._matches(user):
+            await interaction.response.send_message(self._stale_message(), ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         payload, runtime_cfg = await asyncio.to_thread(
             build_user_schedule_payload,
@@ -2474,6 +2509,9 @@ class DmPushSettingsView(discord.ui.View):
             now_dt=get_local_now(),
             track_metrics=False,
         )
+        if not self._matches(self.db.get_user(self.user_id)):
+            await interaction.followup.send(self._stale_message(), ephemeral=True)
+            return
         if payload.get("kind") == "unconfigured":
             await interaction.followup.send(
                 tr(lang, "請先匯入課表後再測試私訊哦！", "Please import a timetable before sending a test DM!"),
