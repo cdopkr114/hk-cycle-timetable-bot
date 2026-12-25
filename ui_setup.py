@@ -1756,6 +1756,10 @@ class CalibrationModal(_OwnerScopedModal):
                     raise ValueError(
                         tr(lang, "請填寫至少一個停課日期（例如 2026-09-02）。", "Please enter at least one suspended date (YYYY-MM-DD).")
                     )
+                if len(susp_dates) > 366:
+                    raise ValueError(
+                        tr(lang, "停課日期總數不可超過 366 天。", "Total suspended dates cannot exceed 366 days.")
+                    )
             except ValueError as err:
                 err_l = _localize_modal_err(str(err), lang)
                 await interaction.response.send_message(
@@ -1800,6 +1804,10 @@ class CalibrationModal(_OwnerScopedModal):
             a_date = parse_flexible_date(self.anchor_date.value.strip()).isoformat()
             susp_ranges = parse_date_ranges_text(self.suspended_dates.value, strict=True)
             susp_dates = expand_date_ranges(susp_ranges)
+            if len(susp_dates) > 366:
+                raise ValueError(
+                    tr(lang, "停課日期總數不可超過 366 天。", "Total suspended dates cannot exceed 366 days.")
+                )
             if a_date in susp_dates:
                 raise ValueError(
                     tr(
@@ -2119,6 +2127,8 @@ class EditOfflineEventsModal(_OwnerScopedModal):
 
         # Copy-on-write isolation: never mutate a shared HK directory school, snapshot, demo, or another user's school in place!
         if self.db.is_school_shared_or_directory(school["school_key"], exclude_user_id=self.user_id):
+            if off_cfg.get("directory_source") in ("ics_events", "web_calendar", "ics_events_only", "web_calendar_only"):
+                off_cfg["cycle_length_placeholder"] = True
             off_cfg.pop("directory_source", None)
             off_cfg.pop("directory_site", None)
             off_cfg.setdefault("_calendar_origin", school["school_key"])

@@ -341,6 +341,8 @@ class ClassCalibrationModal(_OwnerScopedModal):
                 raw_susp = self.suspended_input.value.strip()
                 if raw_susp:
                     susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
+                    if len(susp_dates) > 366:
+                        raise ValueError("`class_calibration.suspended_dates` 不可超過 366 天。")
                     if susp_dates:
                         calibration = {
                             "anchor_date": "",
@@ -354,6 +356,8 @@ class ClassCalibrationModal(_OwnerScopedModal):
                 raw_susp = self.suspended_input.value.strip()
                 if not raw_val and raw_susp:
                     susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
+                    if len(susp_dates) > 366:
+                        raise ValueError("`class_calibration.suspended_dates` 不可超過 366 天。")
                     if susp_dates:
                         calibration = {
                             "anchor_date": "",
@@ -365,6 +369,8 @@ class ClassCalibrationModal(_OwnerScopedModal):
                 elif raw_val:
                     a_date = parse_flexible_date((self.anchor_date.value or "").strip() or get_local_now().date().isoformat()).isoformat()
                     susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
+                    if len(susp_dates) > 366:
+                        raise ValueError("`class_calibration.suspended_dates` 不可超過 366 天。")
                     if a_date in susp_dates:
                         raise ValueError(
                             tr(

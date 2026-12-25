@@ -213,6 +213,7 @@ class TimetableDB:
                     offline_config_json TEXT NOT NULL DEFAULT '{}',
                     cache_cycle_days_json TEXT NOT NULL DEFAULT '{}',
                     cache_events_json TEXT NOT NULL DEFAULT '[]',
+                    cache_external_events_json TEXT NOT NULL DEFAULT '',
                     synced_at_ts REAL NOT NULL DEFAULT 0,
                     synced_at_local TEXT NOT NULL DEFAULT '',
                     last_error TEXT NOT NULL DEFAULT '',
@@ -284,6 +285,12 @@ class TimetableDB:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS calendar_snapshot_adoptions (
+                    snapshot_id TEXT NOT NULL,
+                    user_hash TEXT NOT NULL,
+                    PRIMARY KEY (snapshot_id, user_hash)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_users_school_key ON users(school_key);
                 CREATE INDEX IF NOT EXISTS idx_share_codes_creator ON share_codes(creator_user_id);
                 CREATE INDEX IF NOT EXISTS idx_cal_snap_year ON calendar_snapshots(academic_year);
@@ -294,7 +301,13 @@ class TimetableDB:
                 CREATE INDEX IF NOT EXISTS idx_managed_classes_school ON managed_classes(school_key);
                 """
             )
-            # Backwards-compatible column migration for pre-v2.1 / pre-B2C2B databases
+            # Backwards-compatible column migration for pre-v2.1 / pre-B2C2B / R4 databases
+            school_cols = {
+                row["name"]
+                for row in cur.execute("PRAGMA table_info(schools)").fetchall()
+            }
+            if "cache_external_events_json" not in school_cols:
+                cur.execute("ALTER TABLE schools ADD COLUMN cache_external_events_json TEXT NOT NULL DEFAULT ''")
             cols = {
                 row["name"]
                 for row in cur.execute("PRAGMA table_info(users)").fetchall()
@@ -369,6 +382,11 @@ class TimetableDB:
             "offline_config": _json_loads(row["offline_config_json"], {}),
             "cache_cycle_days": _json_loads(row["cache_cycle_days_json"], {}),
             "cache_events": _json_loads(row["cache_events_json"], []),
+            "cache_external_events": (
+                _json_loads(row["cache_external_events_json"], [])
+                if ("cache_external_events_json" in row.keys() and row["cache_external_events_json"])
+                else None
+            ),
             "synced_at_ts": float(row["synced_at_ts"] or 0),
             "synced_at_local": row["synced_at_local"],
             "last_error": row["last_error"],
@@ -597,7 +615,12 @@ class TimetableDB:
         if existing and (existing["cycle_ics_url"], existing["events_ics_url"]) != (next_cycle_url, next_events_url):
             # Events can be a merge of both feeds. Do not reuse them for different sources.
             self._update_school_cache_unlocked(
-                school_key, cycle_days={}, event_ranges=[], synced_at_ts=0, synced_at_local=""
+                school_key,
+                cycle_days={},
+                event_ranges=[],
+                synced_at_ts=0,
+                synced_at_local="",
+                external_events=None,
             )
         return self._row_to_school(
             self._conn.execute("SELECT * FROM schools WHERE school_key = ?", (school_key,)).fetchone()
@@ -641,27 +664,35 @@ class TimetableDB:
         synced_at_ts: float,
         synced_at_local: str,
         last_error: str = "",
+        external_events: Any = _UNSET,
+        cycle_length: int | None = None,
     ) -> None:
+        set_parts = [
+            "cache_cycle_days_json = ?",
+            "cache_events_json = ?",
+            "synced_at_ts = ?",
+            "synced_at_local = ?",
+            "last_error = ?",
+            "updated_at = ?",
+        ]
+        params: list[Any] = [
+            _json_dumps(cycle_days),
+            _json_dumps(event_ranges),
+            float(synced_at_ts),
+            synced_at_local,
+            last_error,
+            _utc_now_iso(),
+        ]
+        if external_events is not _UNSET:
+            set_parts.append("cache_external_events_json = ?")
+            params.append("" if external_events is None else _json_dumps(external_events))
+        if cycle_length is not None:
+            set_parts.append("cycle_length = MAX(cycle_length, ?)")
+            params.append(max(2, min(14, int(cycle_length))))
+        params.append(school_key)
         self._conn.execute(
-            """
-            UPDATE schools
-            SET cache_cycle_days_json = ?,
-                cache_events_json = ?,
-                synced_at_ts = ?,
-                synced_at_local = ?,
-                last_error = ?,
-                updated_at = ?
-            WHERE school_key = ?
-            """,
-            (
-                _json_dumps(cycle_days),
-                _json_dumps(event_ranges),
-                float(synced_at_ts),
-                synced_at_local,
-                last_error,
-                _utc_now_iso(),
-                school_key,
-            ),
+            f"UPDATE schools SET {', '.join(set_parts)} WHERE school_key = ?",
+            params,
         )
 
     def update_school_cache(
@@ -673,6 +704,8 @@ class TimetableDB:
         synced_at_ts: float,
         synced_at_local: str,
         last_error: str = "",
+        external_events: Any = _UNSET,
+        cycle_length: int | None = None,
     ) -> None:
         with self.transaction():
             self._update_school_cache_unlocked(
@@ -682,6 +715,8 @@ class TimetableDB:
                 synced_at_ts=synced_at_ts,
                 synced_at_local=synced_at_local,
                 last_error=last_error,
+                external_events=external_events,
+                cycle_length=cycle_length,
             )
 
     def list_active_ics_schools(self) -> list[dict[str, Any]]:
@@ -1295,27 +1330,34 @@ class TimetableDB:
         if not norm_url and not sha_clean:
             return None
 
-        clauses: list[str] = []
-        params: list[Any] = []
-        or_parts: list[str] = []
-        if sha_clean:
-            or_parts.append("source_sha256 = ?")
-            params.append(sha_clean)
-        if norm_url:
-            or_parts.append("source_url = ?")
-            params.append(norm_url)
-        clauses.append("(" + " OR ".join(or_parts) + ")")
-        if year_clean:
-            clauses.append("academic_year = ?")
-            params.append(year_clean)
-
-        sql = (
-            "SELECT * FROM calendar_snapshots WHERE "
-            + " AND ".join(clauses)
-            + " ORDER BY adopt_count DESC, created_at DESC LIMIT 1"
-        )
         with self._lock:
-            row = self._conn.execute(sql, params).fetchone()
+            if sha_clean:
+                sha_clauses = ["source_sha256 = ?"]
+                sha_params: list[Any] = [sha_clean]
+                if year_clean:
+                    sha_clauses.append("academic_year = ?")
+                    sha_params.append(year_clean)
+                sha_sql = (
+                    "SELECT * FROM calendar_snapshots WHERE "
+                    + " AND ".join(sha_clauses)
+                    + " ORDER BY adopt_count DESC, created_at DESC LIMIT 1"
+                )
+                row = self._conn.execute(sha_sql, sha_params).fetchone()
+                if row is not None:
+                    return self._row_to_snapshot(row)
+            if not norm_url:
+                return None
+            url_clauses = ["source_url = ?"]
+            url_params: list[Any] = [norm_url]
+            if year_clean:
+                url_clauses.append("academic_year = ?")
+                url_params.append(year_clean)
+            url_sql = (
+                "SELECT * FROM calendar_snapshots WHERE "
+                + " AND ".join(url_clauses)
+                + " ORDER BY adopt_count DESC, created_at DESC LIMIT 1"
+            )
+            row = self._conn.execute(url_sql, url_params).fetchone()
             return self._row_to_snapshot(row)
 
     def search_calendar_snapshots(
@@ -1397,7 +1439,12 @@ class TimetableDB:
                 self.leave_managed_class(uid)
                 user_rec = self._upsert_user_unlocked(uid, school_key=school_key, clear_calibration=True)
                 is_creator_repeat = bool(uid and uid == snap.get("creator_user_id") and int(snap.get("adopt_count") or 0) >= 1)
-                if prev_school_key != school_key and not is_creator_repeat:
+                adopter_hash = hashlib.sha256(f"{snap['snapshot_id']}:{uid}".encode("utf-8")).hexdigest()
+                ins_cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO calendar_snapshot_adoptions (snapshot_id, user_hash) VALUES (?, ?)",
+                    (snap["snapshot_id"], adopter_hash),
+                )
+                if prev_school_key != school_key and not is_creator_repeat and ins_cur.rowcount > 0:
                     self._conn.execute(
                         "UPDATE calendar_snapshots SET adopt_count = adopt_count + 1 WHERE snapshot_id = ?",
                         (snap["snapshot_id"],),
@@ -1948,12 +1995,16 @@ class TimetableDB:
                     "SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1",
                     (expected_skey,),
                 ).fetchone()
-                if ref is not None or sc_ref is not None or mc_ref is not None or adopt_cnt > 1:
+                if ref is not None or sc_ref is not None or mc_ref is not None:
                     cur.execute(
                         "UPDATE calendar_snapshots SET creator_user_id = '' WHERE snapshot_id = ?",
                         (sid,),
                     )
                 else:
+                    cur.execute(
+                        "DELETE FROM calendar_snapshot_adoptions WHERE snapshot_id = ?",
+                        (sid,),
+                    )
                     cur.execute(
                         "DELETE FROM calendar_snapshots WHERE snapshot_id = ?",
                         (sid,),

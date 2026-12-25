@@ -551,6 +551,8 @@ def sync_school_calendar(
 
         days = school["cache_cycle_days"] if mode == "odd_even" else {}
         events: list[dict[str, Any]] = []
+        next_ext_events: Any = None
+        next_cycle_len: int | None = None
         error = ""
         try:
             if cycle_url:
@@ -558,21 +560,30 @@ def sync_school_calendar(
                 days = _extract_cycle_days_from_events(cycle_events)
                 if not days:
                     raise ValueError("日曆沒有可辨識的循環日，已沿用上次的校曆。")
+                observed_max = max(days.values())
+                if observed_max > int(school.get("cycle_length") or 0):
+                    next_cycle_len = min(14, observed_max)
                 events = _build_event_ranges(cycle_events, exclude_pure_cycle_markers=True)
             if events_url and events_url != cycle_url:
                 try:
                     external = _build_event_ranges(_fetch_calendar_events(events_url), exclude_pure_cycle_markers=True)
+                    next_ext_events = external
                 except (SSRFBlockedError, FetchBlockedError, ValueError, OSError):
                     if not cycle_url:
                         raise
                     error = _PARTIAL_REFRESH
-                    external = school["cache_events"]
+                    # Reuse ONLY the failed external feed's cached events (never resurrect revoked cycle-feed holidays)
+                    cached_ext = school.get("cache_external_events")
+                    external = list(cached_ext) if cached_ext is not None else list(school["cache_events"])
+                    next_ext_events = cached_ext
                 events = _merge_calendar_events(external, events)
             synced_at = now_ts
             label = get_local_now().strftime("%Y-%m-%d %H:%M HKT")
         except (SSRFBlockedError, FetchBlockedError, ValueError, OSError) as err:
             error = str(err)[:160] or "Calendar refresh failed"
             days, events = school["cache_cycle_days"], school["cache_events"]
+            next_ext_events = school.get("cache_external_events")
+            next_cycle_len = None
             synced_at, label = school["synced_at_ts"], school["synced_at_local"]
 
         with db.transaction():
@@ -583,8 +594,11 @@ def sync_school_calendar(
             db.update_school_cache(
                 school_key, cycle_days=days, event_ranges=events,
                 synced_at_ts=synced_at, synced_at_local=label, last_error=error,
+                external_events=next_ext_events,
+                cycle_length=next_cycle_len,
             )
-        return _calendar_result({**school, "cache_cycle_days": days, "cache_events": events,
+        updated_len = max(int(school.get("cycle_length") or 6), next_cycle_len or 0)
+        return _calendar_result({**school, "cycle_length": updated_len, "cache_cycle_days": days, "cache_events": events,
                                  "synced_at_ts": synced_at, "synced_at_local": label, "last_error": error}, lang)
 
 
@@ -811,17 +825,23 @@ def calibration_cycle_length(
     grid: dict[str, Any],
     template: dict[str, Any] | None = None,
 ) -> int:
-    """Official cycle lengths take priority. Directory placeholders use the supplied grid."""
+    """Official cycle lengths take priority. Placeholder directory schools defer to the timetable template."""
     school = school or {}
     cfg = school.get("offline_config") or {}
     if school.get("calendar_mode") == "weekly":
         return 5
     if school.get("calendar_mode") == "odd_even" or cfg.get("anchor_week"):
         return 10
+    is_placeholder = bool(
+        cfg.get("cycle_length_placeholder")
+        or cfg.get("directory_source") in ("ics_events", "web_calendar", "ics_events_only", "web_calendar_only")
+    )
     length = int(school.get("cycle_length") or cfg.get("cycle_length") or 0)
-    if not length or cfg.get("directory_source") in ("ics_events", "web_calendar", "ics_events_only", "web_calendar_only"):
+    if not length or is_placeholder:
         last_day = max((int(k) for k in grid if str(k).isdecimal()), default=0)
-        length = max(length, last_day, int((template or {}).get("cycle_length") or 0)) or 6
+        tpl_len = int((template or {}).get("cycle_length") or 0)
+        inferred = max(tpl_len, last_day)
+        length = inferred if inferred >= 2 else (length or 6)
     return max(2, min(14, length))
 
 
@@ -1217,16 +1237,21 @@ def get_day_info(
                 cycle_day = None
     elif is_cal_suspended or is_cal_active:
         # Typhoon / Black Rain manual calibration overrides .ics on suspended_dates and from anchor_date onward
+        cal_off_cfg: dict[str, Any] = {
+            "cycle_length": school_cfg.get("cycle_length") or len(config.get("cycle_days") or {}) or 6,
+            "use_hk_holidays": offline_cfg.get("use_hk_holidays", True),
+            "school_weekdays": offline_cfg.get("school_weekdays") or [0, 1, 2, 3, 4],
+            "holidays": offline_cfg.get("holidays") or [],
+            "exams": offline_cfg.get("exams") or [],
+            "compressed": offline_cfg.get("compressed") or [],
+        }
+        if offline_cfg.get("term_start"):
+            cal_off_cfg["term_start"] = offline_cfg["term_start"]
+        if offline_cfg.get("term_end"):
+            cal_off_cfg["term_end"] = offline_cfg["term_end"]
         cycle_day, events, tags = compute_offline_cycle_day(
             d,
-            {
-                "cycle_length": school_cfg.get("cycle_length") or len(config.get("cycle_days") or {}) or 6,
-                "use_hk_holidays": offline_cfg.get("use_hk_holidays", True),
-                "school_weekdays": offline_cfg.get("school_weekdays") or [0, 1, 2, 3, 4],
-                "holidays": offline_cfg.get("holidays") or [],
-                "exams": offline_cfg.get("exams") or [],
-                "compressed": offline_cfg.get("compressed") or [],
-            },
+            cal_off_cfg,
             calibration=calibration,
             ics_events=event_ranges,
         )
@@ -1885,13 +1910,21 @@ def build_runtime_user_config(user: dict[str, Any], school: dict[str, Any] | Non
     lang = normalize_lang(user.get("language"))
     bell = user.get("bell_schedule") or get_default_bell_schedule("hk_7p")
     subjects = merge_subject_metadata(user.get("subjects"))
+    off_cfg = dict((school or {}).get("offline_config") or {})
+    eff_cycle_len = (school or {}).get("cycle_length", 6)
+    if school and (
+        off_cfg.get("cycle_length_placeholder")
+        or off_cfg.get("directory_source") in ("ics_events", "web_calendar", "ics_events_only", "web_calendar_only")
+    ):
+        eff_cycle_len = calibration_cycle_length(school, user.get("cycle_days") or {}, user.get("raw_class_template"))
+        off_cfg["cycle_length"] = eff_cycle_len
     return {
         "school": {
             "school_key": (school or {}).get("school_key", ""),
             "name": (school or {}).get("name") or tr(lang, "未設定學校", "School Not Set"),
             "short_name": (school or {}).get("short_name") or (school or {}).get("name") or tr(lang, "學校", "School"),
             "calendar_mode": (school or {}).get("calendar_mode", "offline"),
-            "cycle_length": (school or {}).get("cycle_length", 6),
+            "cycle_length": eff_cycle_len,
         },
         "student": {
             "class_name": user.get("class_name", ""),
@@ -1902,7 +1935,7 @@ def build_runtime_user_config(user: dict[str, Any], school: dict[str, Any] | Non
         "subjects": subjects,
         "cycle_days": user.get("cycle_days") or {},
         "day_tips": user.get("day_tips") or {},
-        "offline_config": (school or {}).get("offline_config") or {},
+        "offline_config": off_cfg,
         "calibration": user.get("calibration"),
         "language": lang,
     }

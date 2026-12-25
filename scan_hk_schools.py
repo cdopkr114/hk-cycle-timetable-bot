@@ -307,9 +307,13 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             and info.get("events_probe_failed")
             and existing.get("cycle_ics_url") == info["cycle_ics_url"]
         ):
-            # Transient events-feed failure during directory rescan: keep existing events URL & cached events
+            # Transient events-feed failure during directory rescan: keep existing events URL & external cached events
             next_events_url = existing["events_ics_url"]
-            old_evs = list(existing.get("cache_events") or [])
+            old_evs = (
+                list(existing["cache_external_events"])
+                if existing.get("cache_external_events") is not None
+                else list(existing.get("cache_events") or [])
+            )
             seen_ev = {(e.get("start"), e.get("end"), e.get("summary")) for e in old_evs}
             next_event_ranges = old_evs + [
                 e for e in next_event_ranges if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev
@@ -343,6 +347,7 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
     if status == "ics_events_only":
         mode = existing.get("calendar_mode") if (existing and existing.get("calendar_mode") in ("offline", "odd_even", "weekly")) else ("weekly" if is_primary else "offline")
         c_len = int(existing.get("cycle_length") or 0) if existing else 0
+        is_placeholder = c_len < 2 and not is_primary
         if c_len < 2:
             c_len = 5 if is_primary else 6
         off_cfg: dict[str, Any] = {
@@ -357,6 +362,8 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             "directory_source": "ics_events",
             "school_level": entry.get("level", ""),
         }
+        if is_placeholder or (mode == "offline" and prev_off.get("cycle_length_placeholder")):
+            off_cfg["cycle_length_placeholder"] = True
         db.upsert_school(
             school_key=s_key,
             name=keep_name,
@@ -384,6 +391,7 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             return None
         mode = existing.get("calendar_mode") if (existing and existing.get("calendar_mode") in ("offline", "odd_even", "weekly")) else ("weekly" if is_primary else "offline")
         c_len = int(existing.get("cycle_length") or 0) if existing else 0
+        is_placeholder = c_len < 2 and not is_primary
         if c_len < 2:
             c_len = 5 if is_primary else 6
         off_cfg = {
@@ -398,6 +406,8 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             "directory_source": "web_calendar",
             "school_level": entry.get("level", ""),
         }
+        if is_placeholder or (mode == "offline" and prev_off.get("cycle_length_placeholder")):
+            off_cfg["cycle_length_placeholder"] = True
         db.upsert_school(
             school_key=s_key,
             name=keep_name,
