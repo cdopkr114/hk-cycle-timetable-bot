@@ -685,14 +685,21 @@ class WebsiteIcsModal(_ProfileChangeModal):
         target_key = info["school_key"]
         existing_sch = self.db.get_school(target_key)
         # Never let a user binding overwrite or re-mode a shared/directory school with changed feed URLs
+        failed_urls = set(info.get("failed_probe_urls") or [])
+        empty_urls = set(info.get("empty_probe_urls") or [])
         if existing_sch is not None:
             ex_cyc = (existing_sch.get("cycle_ics_url") or "").strip()
             ex_ev = (existing_sch.get("events_ics_url") or "").strip()
             ex_mode_chk = existing_sch.get("calendar_mode") or "ics"
             new_cyc = (info.get("cycle_ics_url") or "").strip()
             new_ev = (info.get("events_ics_url") or "").strip()
+            prev_ev_failed_chk = bool(
+                ex_ev
+                and new_cyc == ex_cyc
+                and (ex_ev in failed_urls or (not new_ev and info.get("events_probe_failed")))
+            )
             effective_cyc = new_cyc or ex_cyc
-            effective_ev = new_ev or ex_ev
+            effective_ev = ex_ev if prev_ev_failed_chk else (new_ev or ex_ev)
             cycle_conflict = bool(ex_cyc and new_cyc and ex_cyc != new_cyc)
             is_shared = self.db.is_school_shared_or_directory(target_key, exclude_user_id=self.user_id)
             shared_feed_change = is_shared and (
@@ -719,8 +726,22 @@ class WebsiteIcsModal(_ProfileChangeModal):
             short_name = existing_sch.get("short_name") or custom_name or display_name[:18]
             off_cfg_to_save = dict(existing_sch.get("offline_config") or {})
             cal_page_url = existing_sch.get("calendar_page_url") or info["calendar_page_url"]
-            cyc_url = info["cycle_ics_url"] or existing_sch.get("cycle_ics_url") or ""
-            ev_url = info["events_ics_url"] or existing_sch.get("events_ics_url") or ""
+            ex_cyc_cur = (existing_sch.get("cycle_ics_url") or "").strip()
+            ex_ev_cur = (existing_sch.get("events_ics_url") or "").strip()
+            cyc_url = info["cycle_ics_url"] or ex_cyc_cur
+            prev_ev_failed = bool(
+                ex_ev_cur
+                and cyc_url == ex_cyc_cur
+                and (ex_ev_cur in failed_urls or (not info["events_ics_url"] and info.get("events_probe_failed")))
+            )
+            prev_ev_confirmed_empty = bool(
+                ex_ev_cur and cyc_url == ex_cyc_cur and ex_ev_cur in empty_urls
+            )
+            ev_url = (
+                ex_ev_cur
+                if (prev_ev_failed or prev_ev_confirmed_empty)
+                else (info["events_ics_url"] or ex_ev_cur)
+            )
             saved_cycle_len = max(int(info["cycle_length"] or 0), int(existing_sch.get("cycle_length") or 0)) or 6
             ex_mode = existing_sch.get("calendar_mode") or "ics"
             if ex_mode == "hybrid":
@@ -731,17 +752,24 @@ class WebsiteIcsModal(_ProfileChangeModal):
                 saved_mode = "ics" if cyc_url else ex_mode
             # Prefer isolated external events cache when retaining an existing events_ics_url
             new_evs = list(info["event_ranges"] or [])
-            if existing_sch.get("events_ics_url") and (
-                not info["events_ics_url"] and cyc_url == existing_sch.get("cycle_ics_url")
+            inline_evs = list(
+                info["inline_event_ranges"] if "inline_event_ranges" in info else new_evs
+            )
+            if prev_ev_confirmed_empty:
+                merged_events = inline_evs
+                next_ext_events = []
+            elif prev_ev_failed or (
+                ex_ev_cur and not info["events_ics_url"] and cyc_url == ex_cyc_cur
             ):
                 cached_ext = existing_sch.get("cache_external_events")
                 existing_evs = list(cached_ext) if cached_ext is not None else []
                 seen_ev_keys = {(e.get("start"), e.get("end"), e.get("summary")) for e in existing_evs}
+                base_cycle_evs = inline_evs if prev_ev_failed else new_evs
                 merged_events = existing_evs + [
-                    e for e in new_evs if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev_keys
+                    e for e in base_cycle_evs if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev_keys
                 ]
                 next_ext_events = cached_ext
-                if info.get("events_probe_failed") or cached_ext is None:
+                if prev_ev_failed or info.get("events_probe_failed") or cached_ext is None:
                     last_err = "events_feed_unavailable"
             else:
                 merged_events = new_evs

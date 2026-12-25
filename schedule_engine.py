@@ -293,11 +293,14 @@ def discover_school_ics(
 
     probed: list[tuple[str, list[dict[str, str]], dict[str, int]]] = []
     rrule_warn_by_url: dict[str, bool] = {}
+    failed_probe_urls: list[str] = []
     probe_failed = False
-    for cand_url in candidates[:4]:
+    cand_slice = candidates[:4]
+    for idx_cand, cand_url in enumerate(cand_slice):
         cand_to = _remaining_timeout(6, min_needed=1.0)
         if cand_to is None:
             probe_failed = True
+            failed_probe_urls.extend(cand_slice[idx_cand:])
             break
         try:
             feed = safe_fetch_text(cand_url, timeout=cand_to, max_bytes=MAX_ICS_BYTES, is_excluded=is_excluded)
@@ -306,6 +309,7 @@ def discover_school_ics(
             rrule_warn_by_url[cand_url] = bool(rrule_warns)
         except Exception:
             probe_failed = True
+            failed_probe_urls.append(cand_url)
             continue
         c_days = _extract_cycle_days_from_events(evs)
         # Guard against event-only calendars that happen to contain 1-2 stray "Day 1" events
@@ -352,12 +356,13 @@ def discover_school_ics(
     cycle_ics_url, cycle_raw_evs, best_cycle_days = max(cycle_entries, key=lambda x: len(x[2]))
     events_ics_url = ""
     inline_ev_ranges = _build_event_ranges(cycle_raw_evs, exclude_pure_cycle_markers=True)
-    # Include successfully fetched empty secondary feeds so a cleared events feed overwrites stale events
     other_entries = [item for item in probed if item[0] != cycle_ics_url]
+    empty_probe_urls = [item[0] for item in other_entries if not item[1]]
     external_ev_ranges: list[dict[str, Any]] = []
-    if other_entries:
-        non_empty_other = [item for item in other_entries if item[1]]
-        pool_base = non_empty_other or other_entries
+    non_empty_other = [item for item in other_entries if item[1]]
+    # Only promote an empty secondary feed when no sibling candidate failed to probe
+    pool_base = non_empty_other or (other_entries if not probe_failed else [])
+    if pool_base:
         # Prefer school-specific event feeds over Google's generic public holiday feed when both exist
         school_specific = [
             item for item in pool_base
@@ -389,6 +394,9 @@ def discover_school_ics(
         "cycle_ics_url": cycle_ics_url,
         "events_ics_url": events_ics_url,
         "events_probe_failed": bool(probe_failed and not events_ics_url),
+        "failed_probe_urls": failed_probe_urls,
+        "empty_probe_urls": empty_probe_urls,
+        "inline_event_ranges": inline_ev_ranges,
         "cycle_length": max(2, cycle_len),
         "cycle_days_count": len(best_cycle_days),
         "events_count": len(best_event_ranges),

@@ -978,6 +978,116 @@ class CrossReviewRegressionTests(unittest.TestCase):
         self.assertEqual(len(warns), 1)
         self.assertEqual([e["start"] for e in evs], ["2027-01-04"])
 
+    def test_b7_failed_existing_events_feed_not_replaced_by_unrelated_empty_or_sibling_feed(self) -> None:
+        html_page = (
+            "<html><title>Multi Feed School</title>"
+            "<a href='https://multi.edu.hk/cycle.ics'>a</a>"
+            "<a href='https://multi.edu.hk/events.ics'>b</a>"
+            "<a href='https://multi.edu.hk/empty.ics'>c</a></html>"
+        )
+        cycle_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20270104\r\nSUMMARY:Day 1\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20270105\r\nSUMMARY:Day 2\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR"
+        )
+        empty_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR"
+        other_nonempty_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20270210\r\nSUMMARY:Unrelated Sibling\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR"
+        )
+        cyc_url = "https://multi.edu.hk/cycle.ics"
+        ev_url = "https://multi.edu.hk/events.ics"
+        s_key = make_school_key(cyc_url)
+        orig_ev = {"start": "2027-01-20", "end": "2027-01-20", "summary": "Original Sports Day", "tags": ["holiday"]}
+
+        # Initial directory school has cycle.ics + events.ics with isolated external cache
+        dir_entry = {"name": "Multi Feed School", "short_name": "MFS", "url": "https://multi.edu.hk", "host": "multi.edu.hk", "level": "SECONDARY"}
+        _save_discovered_school(
+            self.db,
+            "ics_cycle_ok",
+            dir_entry,
+            {
+                "school_key": s_key,
+                "name_hint": "Multi Feed School",
+                "calendar_page_url": "https://multi.edu.hk/cal",
+                "cycle_ics_url": cyc_url,
+                "events_ics_url": ev_url,
+                "cycle_length": 6,
+                "cycle_days": {"2027-01-04": 1, "2027-01-05": 2},
+                "event_ranges": [orig_ev],
+                "external_events": [orig_ev],
+            },
+        )
+
+        # Case 1: B fails while unrelated C succeeds with [] -> B is NOT replaced by C, cache preserved
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch(
+                 "schedule_engine.safe_fetch_text",
+                 side_effect=[
+                     SafeFetchResult("https://multi.edu.hk/cal", 200, "text/html", html_page),
+                     SafeFetchResult(cyc_url, 200, "text/calendar", cycle_ics),
+                     OSError("events.ics timeout"),
+                     SafeFetchResult("https://multi.edu.hk/empty.ics", 200, "text/calendar", empty_ics),
+                 ],
+             ):
+            info_empty_c = discover_school_ics("https://multi.edu.hk/cal")
+        self.assertEqual(info_empty_c["events_ics_url"], "")
+        self.assertTrue(info_empty_c["events_probe_failed"])
+        self.assertIn(ev_url, info_empty_c["failed_probe_urls"])
+
+        async def _rebind(info_payload: dict) -> None:
+            modal = WebsiteIcsModal(self.db, self.cooldowns, "9201")
+            modal._bind_school(info_payload, "Multi Feed School")
+
+        asyncio.run(_rebind(info_empty_c))
+        sch1 = self.db.get_school(s_key)
+        assert sch1 is not None
+        self.assertEqual(sch1["events_ics_url"], ev_url)
+        self.assertEqual(sch1["cache_external_events"], [orig_ev])
+        self.assertEqual(sch1["last_error"], "events_feed_unavailable")
+
+        # Case 2: B fails while sibling C returns non-empty events -> B & its cache STILL preserved, not polluted by C
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch(
+                 "schedule_engine.safe_fetch_text",
+                 side_effect=[
+                     SafeFetchResult("https://multi.edu.hk/cal", 200, "text/html", html_page),
+                     SafeFetchResult(cyc_url, 200, "text/calendar", cycle_ics),
+                     OSError("events.ics timeout"),
+                     SafeFetchResult("https://multi.edu.hk/empty.ics", 200, "text/calendar", other_nonempty_ics),
+                 ],
+             ):
+            info_nonempty_c = discover_school_ics("https://multi.edu.hk/cal")
+        _save_discovered_school(self.db, "ics_cycle_ok", dir_entry, info_nonempty_c)
+        sch2 = self.db.get_school(s_key)
+        assert sch2 is not None
+        self.assertEqual(sch2["events_ics_url"], ev_url)
+        self.assertEqual(sch2["cache_external_events"], [orig_ev])
+        self.assertEqual([e["summary"] for e in sch2["cache_events"]], ["Original Sports Day"])
+        self.assertEqual(sch2["last_error"], "events_feed_unavailable")
+
+        # Case 3: B succeeds with [] while unrelated C fails -> B's stale external events ARE cleared
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch(
+                 "schedule_engine.safe_fetch_text",
+                 side_effect=[
+                     SafeFetchResult("https://multi.edu.hk/cal", 200, "text/html", html_page),
+                     SafeFetchResult(cyc_url, 200, "text/calendar", cycle_ics),
+                     SafeFetchResult(ev_url, 200, "text/calendar", empty_ics),
+                     OSError("unrelated c timeout"),
+                 ],
+             ):
+            info_b_empty = discover_school_ics("https://multi.edu.hk/cal")
+        _save_discovered_school(self.db, "ics_cycle_ok", dir_entry, info_b_empty)
+        sch3 = self.db.get_school(s_key)
+        assert sch3 is not None
+        self.assertEqual(sch3["events_ics_url"], ev_url)
+        self.assertEqual(sch3["cache_external_events"], [])
+        self.assertEqual(sch3["cache_events"], [])
+        self.assertEqual(sch3["last_error"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

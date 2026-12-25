@@ -302,22 +302,31 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             merged_off["school_level"] = entry.get("level", "")
         next_events_url = info["events_ics_url"]
         next_event_ranges = list(info["event_ranges"] or [])
+        inline_event_ranges = list(
+            info["inline_event_ranges"] if "inline_event_ranges" in info else next_event_ranges
+        )
         next_ext_events: Any = info.get("external_events")
         last_err = "partial_rrule_unsupported" if info.get("has_incomplete_rrule") else ""
-        if (
-            existing
-            and existing.get("events_ics_url")
-            and not next_events_url
-            and info.get("events_probe_failed")
-            and existing.get("cycle_ics_url") == info["cycle_ics_url"]
-        ):
+        ex_ev = (existing.get("events_ics_url") or "").strip() if existing else ""
+        failed_urls = set(info.get("failed_probe_urls") or [])
+        empty_urls = set(info.get("empty_probe_urls") or [])
+        same_cycle = bool(existing and existing.get("cycle_ics_url") == info["cycle_ics_url"])
+        prev_ev_failed = bool(
+            ex_ev and same_cycle and (ex_ev in failed_urls or (not next_events_url and info.get("events_probe_failed")))
+        )
+        prev_ev_confirmed_empty = bool(ex_ev and same_cycle and ex_ev in empty_urls)
+        if prev_ev_confirmed_empty:
+            next_events_url = ex_ev
+            next_event_ranges = inline_event_ranges
+            next_ext_events = []
+        elif prev_ev_failed:
             # Transient events-feed failure during directory rescan: keep existing events URL & ONLY isolated external cache
-            next_events_url = existing["events_ics_url"]
-            cached_ext = existing.get("cache_external_events")
+            next_events_url = ex_ev
+            cached_ext = existing.get("cache_external_events") if existing else None
             old_evs = list(cached_ext) if cached_ext is not None else []
             seen_ev = {(e.get("start"), e.get("end"), e.get("summary")) for e in old_evs}
             next_event_ranges = old_evs + [
-                e for e in next_event_ranges if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev
+                e for e in inline_event_ranges if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev
             ]
             next_ext_events = cached_ext
             last_err = "events_feed_unavailable"
