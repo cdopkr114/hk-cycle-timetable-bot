@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 VENV_PY="$APP_DIR/.venv/bin/python"
 ENV_FILE="$APP_DIR/.env"
 LOG_FILE="$APP_DIR/bot.log"

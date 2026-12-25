@@ -447,12 +447,17 @@ def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | 
         kw in title_low for kw in ("login", "sign in", "eclass", "intranet", "登入", "內聯網")
     )
     has_cal_link = any(kw in low for kw in ("calendar", "校曆", "校历", "行事曆", "行事历"))
+    has_external_script = bool(re.search(r"<script[^>]+src\s*=", text, re.I))
+    has_form = bool(re.search(r"<form\b", text, re.I))
+    has_non_login_title = bool(title_low.strip()) and not title_is_login
 
     if title_is_login:
         return "login_wall"
     if has_pw_input and len(text) < 30000:
         return "login_wall"
     if len(text) < 4000 and not has_cal_link:
+        if has_non_login_title and has_external_script and not has_form:
+            return None
         return "login_wall"
     return None
 
@@ -588,6 +593,10 @@ def _read_bounded_with_deadline(stream: Any, max_bytes: int, deadline: float, *,
             break
         chunk = read1_fn(to_read) if callable(read1_fn) else stream.read(to_read)
         if not chunk:
+            if raise_on_limit:
+                rem_len = getattr(stream, "length", None)
+                if isinstance(rem_len, int) and rem_len > 0:
+                    raise FetchBlockedError("network_error", "目標網站回應中斷，資料不完整。")
             break
         total += len(chunk)
         if total > max_bytes:

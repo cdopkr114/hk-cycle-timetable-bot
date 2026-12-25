@@ -424,14 +424,25 @@ def _parse_ics_date_value(
     return d_val, is_all_day, is_mid
 
 
-def _parse_ics_duration_days(raw_dur: str, is_all_day: bool, *, start_time_sec: int | None = None) -> int | None:
-    """Parse RFC 5545 DURATION (including +P.. and cross-midnight timed spans) into inclusive days."""
+def _parse_ics_duration_parts(raw_dur: str) -> tuple[int, int] | None:
+    """Parse RFC 5545 DURATION into (calendar_days, timed_seconds) preserving wall-clock days across DST."""
     s = (raw_dur or "").strip().upper()
     m = re.fullmatch(r"\+?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", s)
     if not m or any(g and len(g) > 9 for g in m.groups()):
         return None
+    if not any(m.groups()):
+        return None
     weeks, days, hours, mins, secs = (int(g or 0) for g in m.groups())
-    total_sec = (weeks * 7 + days) * 86400 + hours * 3600 + mins * 60 + secs
+    return weeks * 7 + days, hours * 3600 + mins * 60 + secs
+
+
+def _parse_ics_duration_days(raw_dur: str, is_all_day: bool, *, start_time_sec: int | None = None) -> int | None:
+    """Parse RFC 5545 DURATION (including +P.. and cross-midnight timed spans) into inclusive days."""
+    parts = _parse_ics_duration_parts(raw_dur)
+    if parts is None:
+        return None
+    cal_days, time_sec = parts
+    total_sec = cal_days * 86400 + time_sec
     if total_sec <= 0:
         return 1
     if not is_all_day and start_time_sec is not None:
@@ -439,6 +450,97 @@ def _parse_ics_duration_days(raw_dur: str, is_all_day: bool, *, start_time_sec: 
     if is_all_day or total_sec % 86400 == 0:
         return max(1, total_sec // 86400)
     return max(1, (total_sec + 86399) // 86400)
+
+
+def _is_existent_local_time(d: date, start_dt: datetime) -> bool:
+    """Return False if wall-clock (d, start_dt.time) falls inside a DST spring-forward gap (RFC 5545 §3.3.10)."""
+    if start_dt.tzinfo is None:
+        return True
+    try:
+        cand = datetime(d.year, d.month, d.day, start_dt.hour, start_dt.minute, start_dt.second, tzinfo=start_dt.tzinfo)
+        rt = cand.astimezone(timezone.utc).astimezone(start_dt.tzinfo)
+        return rt.replace(tzinfo=None) == cand.replace(tzinfo=None)
+    except OverflowError:
+        return False
+
+
+def _local_inclusive_range_from_datetimes(start_dt: datetime, end_dt: datetime) -> tuple[date, date]:
+    """Convert aware start/end datetimes to an inclusive HKT local (start_date, end_date) pair."""
+    tz = get_tz()
+    s_loc = start_dt.astimezone(tz)
+    e_loc = end_dt.astimezone(tz)
+    s_d = s_loc.date()
+    if e_loc <= s_loc:
+        return s_d, s_d
+    e_d = e_loc.date()
+    if e_loc.hour == 0 and e_loc.minute == 0 and e_loc.second == 0 and e_d > s_d:
+        e_d = e_d - timedelta(days=1)
+    return s_d, max(s_d, e_d)
+
+
+def _apply_duration_to_source(
+    start_d: date,
+    start_dt: datetime | None,
+    is_all_day: bool,
+    dur_parts: tuple[int, int],
+) -> tuple[date, date]:
+    """Apply RFC 5545 DURATION (calendar days in source TZ, then elapsed seconds) to yield local (start, end) dates."""
+    cal_days, time_sec = dur_parts
+    if is_all_day or start_dt is None:
+        total_days = max(1, cal_days + ((time_sec + 86399) // 86400))
+        return start_d, _shift_date(start_d, total_days - 1)
+    end_wall_d = _shift_date(start_dt.date(), cal_days)
+    end_src = datetime(
+        end_wall_d.year, end_wall_d.month, end_wall_d.day,
+        start_dt.hour, start_dt.minute, start_dt.second,
+        tzinfo=start_dt.tzinfo,
+    )
+    end_utc = end_src.astimezone(timezone.utc) + timedelta(seconds=time_sec)
+    return _local_inclusive_range_from_datetimes(start_dt, end_utc)
+
+
+def _year_weekno_dates(y: int, weeknos: list[int], wkst_wd: int) -> list[date]:
+    """Expand RFC 5545 BYWEEKNO values for year *y* using week-start *wkst_wd*."""
+    if not (1 <= y <= 9999):
+        return []
+    jan4 = date(y, 1, 4)
+    wk1_start = jan4 - timedelta(days=(jan4.weekday() - wkst_wd) % 7)
+    if y < 9999:
+        next_jan4 = date(y + 1, 1, 4)
+        next_wk1_start = next_jan4 - timedelta(days=(next_jan4.weekday() - wkst_wd) % 7)
+        num_weeks = (next_wk1_start - wk1_start).days // 7
+    else:
+        num_weeks = 52
+    out: set[date] = set()
+    for wn in weeknos:
+        resolved = wn if wn > 0 else (num_weeks + 1 + wn)
+        if not (1 <= resolved <= num_weeks):
+            continue
+        w_start = wk1_start + timedelta(days=(resolved - 1) * 7)
+        for off in range(7):
+            cand = w_start + timedelta(days=off)
+            if cand.year == y:
+                out.add(cand)
+    return sorted(out)
+
+
+def _year_yearday_dates(y: int, yeardays: list[int]) -> list[date]:
+    """Expand RFC 5545 BYYEARDAY values (1..366 / -366..-1) for year *y*."""
+    if not (1 <= y <= 9999):
+        return []
+    total_days = 366 if calendar.isleap(y) else 365
+    d0 = date(y, 1, 1)
+    out: set[date] = set()
+    for yd in yeardays:
+        resolved = yd if yd > 0 else (total_days + 1 + yd)
+        if 1 <= resolved <= total_days:
+            out.add(d0 + timedelta(days=resolved - 1))
+    return sorted(out)
+
+
+_SUPPORTED_RRULE_KEYS: frozenset[str] = frozenset(
+    {"FREQ", "INTERVAL", "COUNT", "UNTIL", "BYDAY", "BYMONTH", "BYMONTHDAY", "BYWEEKNO", "BYYEARDAY", "BYSETPOS", "WKST"}
+)
 
 
 def _month_rule_candidates(
@@ -517,9 +619,14 @@ def _expand_rrule_dates(
         if "=" in item:
             rk, rv = item.split("=", 1)
             parts[rk.strip().upper()] = rv.strip().upper()
+    unsupported_keys = sorted(k for k in parts if k and k not in _SUPPORTED_RRULE_KEYS)
+    if unsupported_keys:
+        raise ValueError(f"Unsupported RRULE parameter(s): {', '.join(unsupported_keys)}")
     freq = parts.get("FREQ", "")
     if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
         return [start_d]
+    if "BYWEEKNO" in parts and freq != "YEARLY":
+        raise ValueError("RRULE BYWEEKNO is only valid with FREQ=YEARLY")
     try:
         interval = max(1, int(parts.get("INTERVAL", "1")))
     except ValueError:
@@ -569,6 +676,8 @@ def _expand_rrule_dates(
 
     bymonth = _numbers("BYMONTH", 12, signed=False)
     bymonthday = _numbers("BYMONTHDAY", 31)
+    byweekno = _numbers("BYWEEKNO", 53)
+    byyearday = _numbers("BYYEARDAY", 366)
     positions = _numbers("BYSETPOS", 366)
 
     def _filtered(cand: date) -> bool:
@@ -576,7 +685,14 @@ def _expand_rrule_dates(
             return False
         if bymonthday and cand.day not in bymonthday:
             last = calendar.monthrange(cand.year, cand.month)[1]
-            return cand.day - last - 1 in bymonthday
+            if cand.day - last - 1 not in bymonthday:
+                return False
+        if byyearday:
+            total_y = 366 if calendar.isleap(cand.year) else 365
+            yd_pos = cand.timetuple().tm_yday
+            yd_neg = yd_pos - total_y - 1
+            if yd_pos not in byyearday and yd_neg not in byyearday:
+                return False
         return True
 
     def _positioned(candidates: list[date]) -> list[date]:
@@ -596,6 +712,9 @@ def _expand_rrule_dates(
             return True
         if cand > until_d or cand > win_end:
             return False
+        if start_dt is not None and not _is_existent_local_time(cand, start_dt):
+            # RFC 5545 §3.3.10: skip nonexistent DST gap times without consuming COUNT
+            return True
         if until_dt is not None and start_time_of_day is not None and cand == until_d:
             cand_dt = datetime(
                 cand.year, cand.month, cand.day,
@@ -674,12 +793,25 @@ def _expand_rrule_dates(
         months_list = bymonth or (list(range(1, 13)) if bymonthday else [start_d.month])
         while y <= min(until_d.year, 9999) and steps < 400 and not stop:
             steps += 1
-            if byday_rules and not bymonth:
+            if byweekno:
+                cands = _year_weekno_dates(y, byweekno, wkst_wd)
+                if byday_rules:
+                    allowed = set(_year_byday_candidates(y, byday_rules))
+                    cands = [c for c in cands if c in allowed]
+                cands = [c for c in cands if _filtered(c)]
+            elif byyearday:
+                cands = _year_yearday_dates(y, byyearday)
+                if byday_rules:
+                    allowed = set(_year_byday_candidates(y, byday_rules))
+                    cands = [c for c in cands if c in allowed]
+                cands = [c for c in cands if _filtered(c)]
+            elif byday_rules and not bymonth:
                 cands = [c for c in _year_byday_candidates(y, byday_rules) if _filtered(c)]
             else:
                 cands = []
                 for mo in months_list:
                     cands.extend(_month_rule_candidates(y, mo, start_d.day, byday_rules, bymonthday))
+                cands = [c for c in cands if _filtered(c)]
             for cand in _positioned(cands):
                 if not _emit(cand):
                     stop = True
@@ -697,6 +829,19 @@ def _shift_date(day: date, delta: int) -> date:
     return date.fromordinal(min(date.max.toordinal(), max(1, day.toordinal() + delta)))
 
 
+def _ics_instance_key(d: date, is_all_day: bool, dt: datetime | None) -> tuple[str, Any]:
+    """Identify an iCalendar recurrence instance precisely (date for all-day, UTC timestamp for timed)."""
+    if is_all_day or dt is None:
+        return ("D", d.isoformat())
+    return ("T", int(dt.astimezone(timezone.utc).timestamp()))
+
+
+def _ics_instance_sort_ts(d: date, is_all_day: bool, dt: datetime | None) -> int:
+    if not is_all_day and dt is not None:
+        return int(dt.astimezone(timezone.utc).timestamp())
+    return int(datetime(d.year, d.month, d.day, tzinfo=get_tz()).astimezone(timezone.utc).timestamp())
+
+
 def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict[str, str]]:
     """Parse RFC 5545 iCalendar (.ics) text into inclusive date ranges [{start, end, summary}]."""
     today = datetime.now(get_tz()).date()
@@ -711,7 +856,7 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
     vtz_map = _parse_vtimezones(unfolded)
 
     # Line-anchored state machine ignoring any nested sub-components (VALARM, PARTICIPANT, VLOCATION...)
-    revisions: dict[tuple[str | int, str | None], dict[str, Any]] = {}
+    revisions: dict[tuple[str | int, tuple[str, Any] | None], dict[str, Any]] = {}
     seen_events = 0
     in_vevent = False
     nested_depth = 0
@@ -735,9 +880,10 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
                     "dtend": None,
                     "duration": "",
                     "rrule": "",
-                    "rdates": set(),
+                    "rdates": [],
                     "exdates": set(),
                     "recurrence_id": None,
+                    "recurrence_meta": None,
                     "this_and_future": False,
                 }
             continue
@@ -787,111 +933,245 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
         elif k_upper == "RRULE" or k_upper.startswith("RRULE;"):
             cur_ev["rrule"] = v.strip()
         elif k_upper == "RDATE" or k_upper.startswith("RDATE;"):
+            is_period = bool(re.search(r"(?:^|;)VALUE=PERIOD(?:;|$)", k_upper))
             for part in v.split(","):
-                rd_token = part.split("/", 1)[0].strip()
-                rd_d, _, _ = _parse_ics_date_value(k, rd_token, vtz_map)
-                if rd_d is not None:
-                    cur_ev["rdates"].add(rd_d)
+                part_s = part.strip()
+                if not part_s:
+                    continue
+                if "/" in part_s:
+                    left_s, right_s = part_s.split("/", 1)
+                    rd_d, rd_all_day, _, rd_src_dt = _parse_ics_datetime_value(k, left_s.strip(), vtz_map, source_time=True)
+                    if rd_d is None:
+                        continue
+                    right_clean = right_s.strip()
+                    if right_clean.upper().startswith(("P", "+P")):
+                        p_spec: Any = ("dur", _parse_ics_duration_parts(right_clean))
+                    else:
+                        end_d_p, end_all_day_p, _, end_src_dt_p = _parse_ics_datetime_value(
+                            k, right_clean, vtz_map, source_time=True
+                        )
+                        p_spec = ("end", end_d_p, end_all_day_p, end_src_dt_p) if end_d_p is not None else None
+                    cur_ev["rdates"].append((rd_d, rd_all_day and not is_period, rd_src_dt, p_spec))
+                else:
+                    rd_d, rd_all_day, _, rd_src_dt = _parse_ics_datetime_value(k, part_s, vtz_map, source_time=True)
+                    if rd_d is not None:
+                        cur_ev["rdates"].append((rd_d, rd_all_day, rd_src_dt, None))
         elif k_upper == "EXDATE" or k_upper.startswith("EXDATE;"):
             for part in v.split(","):
-                ex_d, _, _ = _parse_ics_date_value(k, part, vtz_map)
+                ex_d, ex_all_day, _, ex_dt = _parse_ics_datetime_value(k, part, vtz_map)
                 if ex_d is not None:
-                    cur_ev["exdates"].add(ex_d.isoformat())
+                    cur_ev["exdates"].add(_ics_instance_key(ex_d, ex_all_day, ex_dt))
         elif k_upper == "RECURRENCE-ID" or k_upper.startswith("RECURRENCE-ID;"):
-            rec_d, _, _ = _parse_ics_date_value(k, v, vtz_map)
+            rec_d, rec_all_day, _, rec_src_dt = _parse_ics_datetime_value(k, v, vtz_map, source_time=True)
             if rec_d is not None:
-                cur_ev["recurrence_id"] = rec_d.isoformat()
+                rec_local_d = rec_src_dt.astimezone(get_tz()).date() if (rec_src_dt and not rec_all_day) else rec_d
+                cur_ev["recurrence_id"] = _ics_instance_key(rec_local_d, rec_all_day, rec_src_dt)
+                cur_ev["recurrence_meta"] = (rec_d, rec_all_day, rec_src_dt, rec_local_d)
                 if "RANGE=THISANDFUTURE" in k_upper:
                     cur_ev["this_and_future"] = True
 
-    # Collect UID + RECURRENCE-ID overrides/cancellations (and THISANDFUTURE cutoffs) before expanding RRULE masters
-    overridden_instances: set[tuple[str, str]] = set()
-    thisandfuture_cutoffs: dict[str, str] = {}
+    def _compute_ev_span(ev_obj: dict[str, Any]) -> tuple[date | None, bool, datetime | None, int, timedelta | None, tuple[int, int] | None]:
+        """Compute (start_src_d, is_all_day, start_src_dt, all_day_span_days, timed_elapsed, dur_parts)."""
+        if not ev_obj.get("dtstart"):
+            return None, True, None, 1, None, None
+        s_src_d, s_all_day, _, s_src_dt = _parse_ics_datetime_value(*ev_obj["dtstart"], vtz_map, source_time=True)
+        if s_src_d is None:
+            return None, True, None, 1, None, None
+        span_days = 1
+        elapsed: timedelta | None = None
+        dur_parts: tuple[int, int] | None = None
+        if ev_obj["dtend"]:
+            e_src_d, e_all_day, _, e_src_dt = _parse_ics_datetime_value(*ev_obj["dtend"], vtz_map, source_time=True)
+            if e_src_dt is not None and s_src_dt is not None and not s_all_day:
+                diff = e_src_dt.astimezone(timezone.utc) - s_src_dt.astimezone(timezone.utc)
+                elapsed = diff if diff > timedelta(0) else timedelta(0)
+            if e_src_d is not None:
+                if s_all_day and e_all_day and e_src_d > s_src_d:
+                    end_d_inc = e_src_d - timedelta(days=1)
+                elif not s_all_day and e_src_dt is not None and s_src_dt is not None:
+                    _, end_d_inc = _local_inclusive_range_from_datetimes(s_src_dt, e_src_dt)
+                    s_loc_d = s_src_dt.astimezone(get_tz()).date()
+                    span_days = max(1, (end_d_inc - s_loc_d).days + 1)
+                    return s_src_d, s_all_day, s_src_dt, span_days, elapsed, dur_parts
+                else:
+                    end_d_inc = max(s_src_d, e_src_d)
+                span_days = max(1, (end_d_inc - s_src_d).days + 1)
+        elif ev_obj["duration"]:
+            dur_parts = _parse_ics_duration_parts(ev_obj["duration"])
+            if dur_parts is not None:
+                if s_all_day:
+                    span_days = max(1, dur_parts[0] + ((dur_parts[1] + 86399) // 86400))
+                elif s_src_dt is not None:
+                    s_loc, e_loc = _apply_duration_to_source(s_src_d, s_src_dt, False, dur_parts)
+                    span_days = max(1, (e_loc - s_loc).days + 1)
+        return s_src_d, s_all_day, s_src_dt, span_days, elapsed, dur_parts
+
+    def _range_for_occurrence(
+        occ_src_d: date,
+        occ_all_day: bool,
+        occ_src_dt: datetime | None,
+        span_days: int,
+        elapsed: timedelta | None,
+        dur_parts: tuple[int, int] | None,
+        period_spec: Any = None,
+    ) -> tuple[date, date]:
+        if period_spec is not None:
+            if period_spec[0] == "dur" and period_spec[1] is not None:
+                return _apply_duration_to_source(occ_src_d, occ_src_dt, occ_all_day, period_spec[1])
+            if period_spec[0] == "end":
+                _, p_end_d, p_end_all_day, p_end_dt = period_spec
+                if not occ_all_day and occ_src_dt is not None and p_end_dt is not None:
+                    return _local_inclusive_range_from_datetimes(occ_src_dt, p_end_dt)
+                end_inc = p_end_d - timedelta(days=1) if (p_end_all_day and p_end_d > occ_src_d) else max(occ_src_d, p_end_d)
+                return occ_src_d, end_inc
+        if not occ_all_day and occ_src_dt is not None:
+            if dur_parts is not None:
+                return _apply_duration_to_source(occ_src_d, occ_src_dt, False, dur_parts)
+            if elapsed is not None:
+                end_utc = occ_src_dt.astimezone(timezone.utc) + elapsed
+                return _local_inclusive_range_from_datetimes(occ_src_dt, end_utc)
+            s_loc_d = occ_src_dt.astimezone(get_tz()).date()
+            return s_loc_d, _shift_date(s_loc_d, span_days - 1)
+        return occ_src_d, _shift_date(occ_src_d, span_days - 1)
+
+    # Collect UID + RECURRENCE-ID overrides/cancellations and RANGE=THISANDFUTURE rules before expanding masters
+    overridden_instances: set[tuple[str, tuple[str, Any]]] = set()
+    thisandfuture_rules: dict[str, list[dict[str, Any]]] = {}
     for ev in revisions.values():
-        if ev["uid"] and ev["recurrence_id"]:
+        if ev["uid"] and ev["recurrence_id"] and ev["recurrence_meta"]:
             overridden_instances.add((ev["uid"], ev["recurrence_id"]))
             if ev.get("this_and_future"):
-                prev_cut = thisandfuture_cutoffs.get(ev["uid"])
-                if prev_cut is None or ev["recurrence_id"] < prev_cut:
-                    thisandfuture_cutoffs[ev["uid"]] = ev["recurrence_id"]
+                rec_d, rec_all_day, rec_src_dt, rec_local_d = ev["recurrence_meta"]
+                taf_sort = _ics_instance_sort_ts(rec_local_d, rec_all_day, rec_src_dt)
+                is_cancel = ev["status"] == "CANCELLED"
+                shift_days = 0
+                shift_td: timedelta | None = None
+                has_explicit_span = bool(ev.get("dtend") or ev.get("duration"))
+                taf_span = (1, None, None)
+                if not is_cancel and ev.get("dtstart"):
+                    t_d, t_all_day, t_dt, t_span_days, t_elapsed, t_dur = _compute_ev_span(ev)
+                    if t_d is not None:
+                        if not rec_all_day and not t_all_day and rec_src_dt is not None and t_dt is not None:
+                            shift_td = t_dt.astimezone(timezone.utc) - rec_src_dt.astimezone(timezone.utc)
+                        else:
+                            shift_days = (t_d - rec_d).days
+                        taf_span = (t_span_days, t_elapsed, t_dur)
+                thisandfuture_rules.setdefault(ev["uid"], []).append(
+                    {
+                        "sort_ts": taf_sort,
+                        "rec_key": ev["recurrence_id"],
+                        "cancelled": is_cancel,
+                        "summary": ev["summary"],
+                        "shift_days": shift_days,
+                        "shift_td": shift_td,
+                        "has_explicit_span": has_explicit_span,
+                        "span": taf_span,
+                    }
+                )
+    for uid_k in thisandfuture_rules:
+        thisandfuture_rules[uid_k].sort(key=lambda r: r["sort_ts"])
 
     results: list[dict[str, str]] = []
     expanded_text = 0
     for ev in revisions.values():
         if ev["status"] == "CANCELLED" or not ev["summary"] or not ev["dtstart"]:
             continue
-        start_d, start_all_day, _, start_dt = _parse_ics_datetime_value(*ev["dtstart"], vtz_map)
-        if not start_d:
+        source_d, start_all_day, source_dt, span_days, elapsed, dur_parts = _compute_ev_span(ev)
+        if source_d is None:
             continue
 
-        start_time_sec = (
-            start_dt.hour * 3600 + start_dt.minute * 60 + start_dt.second
-            if (start_dt is not None and not start_all_day)
-            else None
-        )
-        span_days = 1
-        elapsed: timedelta | None = None
-        if ev["dtend"]:
-            end_d, end_all_day, end_is_midnight, end_dt = _parse_ics_datetime_value(*ev["dtend"], vtz_map)
-            if end_dt and start_dt and end_dt > start_dt:
-                elapsed = end_dt - start_dt
-            if end_d:
-                if ((start_all_day and end_all_day) or end_is_midnight) and end_d > start_d:
-                    end_d = end_d - timedelta(days=1)
-                elif end_d < start_d:
-                    end_d = start_d
-                span_days = (end_d - start_d).days + 1
-        elif ev["duration"]:
-            dur_days = _parse_ics_duration_days(ev["duration"], start_all_day, start_time_sec=start_time_sec)
-            if dur_days is not None:
-                span_days = dur_days
+        # Collect candidate instances as (inst_key, occ_src_d, occ_all_day, occ_src_dt, period_spec)
+        instances: dict[tuple[str, Any], tuple[date, bool, datetime | None, Any]] = {}
 
-        first_possible = _shift_date(win_start, 1 - span_days)
-        spans = {rd: span_days for rd in ev["rdates"] if first_possible <= rd <= win_end}
+        first_possible = _shift_date(win_start, 1 - max(span_days, 1))
+        for rd_d, rd_all_day, rd_src_dt, rd_pspec in ev["rdates"]:
+            rd_loc_d = rd_src_dt.astimezone(get_tz()).date() if (rd_src_dt and not rd_all_day) else rd_d
+            r_key = _ics_instance_key(rd_loc_d, rd_all_day, rd_src_dt)
+            instances[r_key] = (rd_d, rd_all_day, rd_src_dt, rd_pspec)
+
         if ev["rrule"] and not ev["recurrence_id"]:
-            # BYDAY and local clock times refer to DTSTART's timezone, including
-            # DST. Convert each occurrence only after expanding the source dates.
-            source_d, _, _, source_dt = _parse_ics_datetime_value(*ev["dtstart"], vtz_map, source_time=True)
-            if source_d is None:
-                continue
+            # BYDAY and local clock times refer to DTSTART's timezone, including DST.
             candidates = _expand_rrule_dates(
-                source_d, ev["rrule"], _shift_date(first_possible, -2), _shift_date(win_end, 2),
+                source_d, ev["rrule"], _shift_date(first_possible, -30), _shift_date(win_end, 30),
                 max_instances=_MAX_FEED_EVENTS + 1, start_dt=source_dt, vtz_map=vtz_map,
             )
-            for candidate in candidates:
-                days = span_days
-                if source_dt:
+            for cand_d in candidates:
+                if source_dt is not None and not start_all_day:
                     try:
-                        local = datetime.combine(candidate, source_dt.timetz()).astimezone(get_tz())
+                        cand_dt = datetime(
+                            cand_d.year, cand_d.month, cand_d.day,
+                            source_dt.hour, source_dt.minute, source_dt.second,
+                            tzinfo=source_dt.tzinfo,
+                        )
+                        cand_loc_d = cand_dt.astimezone(get_tz()).date()
                     except OverflowError:
                         continue
-                    candidate = local.date()
-                    seconds = local.hour * 3600 + local.minute * 60 + local.second
-                    if elapsed:
-                        days = 1 + (seconds + int(elapsed.total_seconds()) - 1) // 86400
-                    elif ev["duration"]:
-                        days = _parse_ics_duration_days(ev["duration"], False, start_time_sec=seconds) or 1
-                if candidate <= win_end:
-                    spans[candidate] = max(spans.get(candidate, 0), days)
+                    c_key = _ics_instance_key(cand_loc_d, False, cand_dt)
+                    instances.setdefault(c_key, (cand_d, False, cand_dt, None))
+                else:
+                    c_key = _ics_instance_key(cand_d, True, None)
+                    instances.setdefault(c_key, (cand_d, True, None, None))
         else:
-            spans[start_d] = span_days
+            s_loc_d = source_dt.astimezone(get_tz()).date() if (source_dt and not start_all_day) else source_d
+            s_key = _ics_instance_key(s_loc_d, start_all_day, source_dt)
+            instances[s_key] = (source_d, start_all_day, source_dt, None)
 
-        cutoff_iso = thisandfuture_cutoffs.get(ev["uid"]) if (ev["uid"] and not ev["recurrence_id"]) else None
-        for occ_d, days in spans.items():
-            occ_iso = occ_d.isoformat()
-            if occ_iso in ev["exdates"]:
+        taf_list = thisandfuture_rules.get(ev["uid"], []) if (ev["uid"] and not ev["recurrence_id"]) else []
+        for inst_key, (occ_src_d, occ_all_day, occ_src_dt, p_spec) in instances.items():
+            occ_loc_d = occ_src_dt.astimezone(get_tz()).date() if (occ_src_dt and not occ_all_day) else occ_src_d
+            date_only_key = ("D", occ_loc_d.isoformat())
+            if inst_key in ev["exdates"] or (not occ_all_day and date_only_key in ev["exdates"]):
                 continue
-            if ev["uid"] and not ev["recurrence_id"] and (ev["uid"], occ_iso) in overridden_instances:
+            if ev["uid"] and not ev["recurrence_id"]:
+                if (ev["uid"], inst_key) in overridden_instances or (
+                    not occ_all_day and (ev["uid"], date_only_key) in overridden_instances
+                ):
+                    continue
+
+            eff_summary = ev["summary"]
+            eff_src_d = occ_src_d
+            eff_src_dt = occ_src_dt
+            eff_span_days = span_days
+            eff_elapsed = elapsed
+            eff_dur_parts = dur_parts
+
+            if taf_list:
+                occ_ts = _ics_instance_sort_ts(occ_loc_d, occ_all_day, occ_src_dt)
+                active_taf = None
+                for rule in taf_list:
+                    if occ_ts >= rule["sort_ts"]:
+                        active_taf = rule
+                    else:
+                        break
+                if active_taf is not None:
+                    if active_taf["cancelled"]:
+                        continue
+                    if active_taf["summary"]:
+                        eff_summary = active_taf["summary"]
+                    if active_taf["shift_td"] is not None and eff_src_dt is not None and not occ_all_day:
+                        shifted_utc = eff_src_dt.astimezone(timezone.utc) + active_taf["shift_td"]
+                        eff_src_dt = shifted_utc.astimezone(eff_src_dt.tzinfo)
+                        eff_src_d = eff_src_dt.date()
+                    elif active_taf["shift_days"]:
+                        eff_src_d = _shift_date(eff_src_d, active_taf["shift_days"])
+                        if eff_src_dt is not None and not occ_all_day:
+                            eff_src_dt = datetime(
+                                eff_src_d.year, eff_src_d.month, eff_src_d.day,
+                                eff_src_dt.hour, eff_src_dt.minute, eff_src_dt.second,
+                                tzinfo=eff_src_dt.tzinfo,
+                            )
+                    if active_taf["has_explicit_span"]:
+                        eff_span_days, eff_elapsed, eff_dur_parts = active_taf["span"]
+
+            occ_start_d, occ_end_d = _range_for_occurrence(
+                eff_src_d, occ_all_day, eff_src_dt, eff_span_days, eff_elapsed, eff_dur_parts, p_spec
+            )
+            if occ_end_d < win_start or occ_start_d > win_end:
                 continue
-            if cutoff_iso is not None and occ_iso >= cutoff_iso:
-                continue
-            occ_end = _shift_date(occ_d, days - 1)
-            if occ_end < win_start:
-                continue
-            expanded_text += len(ev["summary"])
+            expanded_text += len(eff_summary)
             if len(results) >= _MAX_FEED_EVENTS or expanded_text > _MAX_EXPANDED_TEXT:
                 raise ValueError("Calendar exceeds expansion limits")
-            results.append({"start": occ_iso, "end": occ_end.isoformat(), "summary": ev["summary"]})
+            results.append({"start": occ_start_d.isoformat(), "end": occ_end_d.isoformat(), "summary": eff_summary})
 
     results.sort(key=lambda x: (x["start"], x["end"], x["summary"]))
     return results

@@ -924,7 +924,17 @@ class TestCalendarAndCalibration(unittest.TestCase):
             "END:VCALENDAR\r\n"
         )
         parsed_ev = parse_ics_events(ics_txt, min_date_iso="2026-09-01")
-        self.assertEqual([(e["start"], e["summary"]) for e in parsed_ev], [("2026-09-01", "Master"), ("2026-09-02", "Master"), ("2026-09-03", "Updated")])
+        self.assertEqual(
+            [(e["start"], e["summary"]) for e in parsed_ev],
+            [
+                ("2026-09-01", "Master"),
+                ("2026-09-02", "Master"),
+                ("2026-09-03", "Updated"),
+                ("2026-09-04", "Updated"),
+                ("2026-09-05", "Updated"),
+                ("2026-09-10", "Updated"),
+            ],
+        )
 
         # 7. parse_date_ranges_text strict mode catches '2026-12-21, 12-25'
         with self.assertRaises(ValueError):

@@ -270,8 +270,8 @@ _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
     (("導修", "导修", "功課", "功课"), "HW", "✏️"),
     (("早讀", "早读"), "MR", "📚"),
     (("成長", "成长"), "MGA", "🌱"),
-    (("體育", "体育"), "PE", "👕"),
     (("游泳", "游水"), "SWIM", "🏊"),
+    (("體育", "体育"), "PE", "👕"),
     (("視覺藝術", "视觉艺术", "視藝", "视艺", "美術", "美术"), "VA", "🎨"),
     (("音樂", "音乐"), "MUS", "🎵"),
     (("科技與生活", "科技与生活"), "T&L", "🧵"),
@@ -301,6 +301,8 @@ _ZH_SUBJECT_FALLBACKS: list[tuple[tuple[str, ...], str, str]] = [
     (("英國文學", "英国文学"), "ELIT", "🪶"),
     (("英語口語", "英语口语", "英文口語", "英文口语"), "ENGO", "🗣️"),
     (("普通話", "普通话"), "PTH", "🗣️"),
+    (("數學延伸(M1)", "数学延伸(M1)", "數學延伸（M1）", "数学延伸（M1）", "延伸部分單元一", "延伸部分单元一", "微積分與統計", "微积分与统计"), "M1", "📊"),
+    (("數學延伸(M2)", "数学延伸(M2)", "數學延伸（M2）", "数学延伸（M2）", "延伸部分單元二", "延伸部分单元二", "代數與微積分", "代数与微积分"), "M2", "📈"),
     (("數學", "数学"), "MATH", "📐"),
     (("中文", "中國語文", "中国语文"), "CHIN", "📖"),
     (("英文", "英國語文", "英国语文", "英語", "英语"), "ENG", "🔤"),
@@ -326,6 +328,17 @@ HIGHLIGHT_CHAIN_CODES: frozenset[str] = frozenset(
 )
 
 
+_ZH_EXACT_SUBJECT_MAP: dict[str, str] = {
+    "英語口語": "ENGO",
+    "英语口语": "ENGO",
+}
+for _subj_code, _subj_meta in DEFAULT_SUBJECTS.items():
+    _nm = str(_subj_meta.get("name") or "").strip()
+    if _nm:
+        _ZH_EXACT_SUBJECT_MAP.setdefault(_nm.upper(), _subj_code)
+        _ZH_EXACT_SUBJECT_MAP.setdefault(to_zh_hans(_nm).upper(), _subj_code)
+
+
 def normalize_subject_code_base(raw_subject: str) -> str:
     """Normalize codes like 'CHEM(1)', 'P.E.', 'ENG-2' to their base uppercase lookup token."""
     raw = str(raw_subject or "").strip()
@@ -334,6 +347,8 @@ def normalize_subject_code_base(raw_subject: str) -> str:
     up = raw.upper()
     if up in DEFAULT_SUBJECTS:
         return up
+    if up in _ZH_EXACT_SUBJECT_MAP:
+        return _ZH_EXACT_SUBJECT_MAP[up]
     no_dots = up.replace(".", "")
     if no_dots in DEFAULT_SUBJECTS:
         return no_dots
@@ -347,7 +362,7 @@ def normalize_subject_code_base(raw_subject: str) -> str:
     if base_no_digits and base_no_digits in DEFAULT_SUBJECTS:
         return base_no_digits
     for keywords, code, _ in _ZH_SUBJECT_FALLBACKS:
-        if any(kw in raw for kw in keywords):
+        if any(kw in raw or kw.upper() in up for kw in keywords):
             return code
     return up
 

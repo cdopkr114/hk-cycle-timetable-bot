@@ -1188,7 +1188,9 @@ def get_day_info(
                     d, snap_off_merged, calibration=calibration, ics_events=event_ranges
                 )
                 cycle_day = cycle_days.get(iso)
-                if "holiday" in tags or "exam" in tags or not _is_sch_d(d):
+                in_term = _is_sch_d.start <= d.toordinal() < _is_sch_d.end
+                # Preserve explicit Saturday make-up cycle days in snapshots while still honoring holidays/exams/term bounds
+                if "holiday" in tags or "exam" in tags or not in_term:
                     cycle_day = None
                 if offline_cfg.get("anchor_week"):
                     effective_label_mode = "odd_even"

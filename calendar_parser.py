@@ -206,8 +206,15 @@ def _parse_bool_flag(raw: Any, default: bool = True) -> bool:
     return default
 
 
-def _sanitize_cal_source_url(raw_candidate: Any) -> str:
-    s = str(raw_candidate or "").strip()[:300]
+_MAX_CAL_SOURCE_URL_LEN = 400
+
+
+def _sanitize_cal_source_url(raw_candidate: Any, *, strict_length: bool = False) -> str:
+    s = str(raw_candidate or "").strip()
+    if len(s) > _MAX_CAL_SOURCE_URL_LEN:
+        if strict_length:
+            raise ValueError(f"`source_url` 超過 {_MAX_CAL_SOURCE_URL_LEN} 字元上限，請縮短連結或去除多餘查詢參數。")
+        return ""
     if (
         not s
         or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "()[]\\" for ch in s)
@@ -348,11 +355,12 @@ def validate_calendar_json_with_weekday_crosscheck(
     if raw_mode not in {"cycle", "offline", "snapshot", "odd_even", "weekly"}:
         return {
             "ok": False,
-            "error": f"不支援的 `calendar_mode`: `{raw_mode}`（應為 `cycle`、`odd_even`、`weekly` 或 `snapshot`）。",
+            "error": f"不支援的 `calendar_mode`: `{raw_mode[:40]}`（應為 `cycle`、`odd_even`、`weekly` 或 `snapshot`）。",
             "mismatches": [],
             "warnings": [],
         }
 
+    explicit_cycle_len = False
     if raw_mode == "odd_even":
         cycle_len = 10
     elif raw_mode == "weekly":
@@ -368,6 +376,7 @@ def validate_calendar_json_with_weekday_crosscheck(
                 cycle_len = int(raw_cl)
             except (TypeError, ValueError):
                 return {"ok": False, "error": "`cycle_length` 必須為 2 到 14 的整數。", "mismatches": [], "warnings": []}
+            explicit_cycle_len = True
         if not (2 <= cycle_len <= 14):
             return {"ok": False, "error": "`cycle_length` 超出合理範圍（需介於 2 到 14）。", "mismatches": [], "warnings": []}
 
@@ -408,7 +417,7 @@ def validate_calendar_json_with_weekday_crosscheck(
             return {"ok": False, "error": "`cycle_days` 必須是日期對應物件 `{...}`。", "mismatches": [], "warnings": []}
         if len(raw_cycle_days) > 450:
             return {"ok": False, "error": "`cycle_days` 條目超過 450 天上限，請確認內容。", "mismatches": [], "warnings": []}
-        max_slot = 5 if raw_mode == "weekly" else (10 if raw_mode == "odd_even" else 14)
+        max_slot = 5 if raw_mode == "weekly" else (10 if raw_mode == "odd_even" else (cycle_len if explicit_cycle_len else 14))
         for raw_d, val in raw_cycle_days.items():
             try:
                 d_obj = parse_flexible_date(str(raw_d))
@@ -482,7 +491,7 @@ def validate_calendar_json_with_weekday_crosscheck(
                     "warnings": [],
                 }
             norm_cycle_days[iso_k] = day_num
-        if raw_mode not in ("odd_even", "weekly") and norm_cycle_days:
+        if raw_mode not in ("odd_even", "weekly") and norm_cycle_days and not explicit_cycle_len:
             cycle_len = max(cycle_len, max(norm_cycle_days.values()))
 
     # Optional anchor_date + anchor_day / anchor_week
@@ -523,7 +532,7 @@ def validate_calendar_json_with_weekday_crosscheck(
                 anchor_day_int = parsed_ad
             elif anchor_date_iso in norm_cycle_days:
                 anchor_day_int = norm_cycle_days[anchor_date_iso]
-            elif not norm_cycle_days:
+            else:
                 return {
                     "ok": False,
                     "error": "`anchor_date` 已填寫，但缺少對應的 `anchor_day`（例如 `1` 或 `Day 1`）。",
@@ -564,7 +573,7 @@ def validate_calendar_json_with_weekday_crosscheck(
         if parsed_wd is None:
             return {
                 "ok": False,
-                "error": f"{src_label} 的星期標記 `{raw_wd}` 無法識別（請用 Mon..Sun 或 週一..週日）。",
+                "error": f"{src_label} 的星期標記 `{raw_wd[:40]}` 無法識別（請用 Mon..Sun 或 週一..週日）。",
                 "mismatches": [],
                 "warnings": [],
             }
@@ -572,7 +581,7 @@ def validate_calendar_json_with_weekday_crosscheck(
         actual_wd = chk_d.weekday()
         if parsed_wd != actual_wd:
             mismatches.append(
-                f"`{chk_d.isoformat()}` 宣稱是 `{raw_wd}`，實際萬年曆是 `{WEEKDAY_ZH[actual_wd]}`（{src_label}）"
+                f"`{chk_d.isoformat()}` 宣稱是 `{raw_wd[:40]}`，實際萬年曆是 `{WEEKDAY_ZH[actual_wd]}`（{src_label}）"
             )
 
     if mismatches:
@@ -663,7 +672,13 @@ def validate_calendar_json_with_weekday_crosscheck(
             "compressed": compressed,
         }
 
-    source_url = _sanitize_cal_source_url(data.get("source_url")) or _sanitize_cal_source_url(default_source_url)
+    try:
+        source_url = (
+            _sanitize_cal_source_url(data.get("source_url"), strict_length=True)
+            or _sanitize_cal_source_url(default_source_url, strict_length=True)
+        )
+    except ValueError as err:
+        return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
     draft = {
         "school_name": school_name,
         "academic_year": academic_year,
