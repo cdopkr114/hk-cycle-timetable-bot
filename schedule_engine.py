@@ -714,6 +714,28 @@ def expand_date_ranges(ranges: list[dict[str, str]], max_days_per_range: int = 1
     return sorted(dates)
 
 
+def format_date_spans(iso_dates: list[str]) -> str:
+    """Group only truly consecutive ISO dates into start..end ranges and join disjoint spans with ', '."""
+    parsed: list[date] = []
+    for raw in sorted(set(iso_dates or [])):
+        try:
+            parsed.append(date.fromisoformat(str(raw).strip()))
+        except ValueError:
+            continue
+    if not parsed:
+        return ""
+    spans: list[str] = []
+    start = end = parsed[0]
+    for cur in parsed[1:]:
+        if (cur - end).days == 1:
+            end = cur
+        else:
+            spans.append(f"{start.isoformat()}..{end.isoformat()}" if start != end else start.isoformat())
+            start = end = cur
+    spans.append(f"{start.isoformat()}..{end.isoformat()}" if start != end else start.isoformat())
+    return ", ".join(spans)
+
+
 def _build_date_lookup(ranges: list[dict[str, str]], *, max_days_per_range: int = 180) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for r in ranges:

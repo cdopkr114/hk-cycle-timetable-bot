@@ -284,17 +284,18 @@ def localize_event_text(text: str | None, lang: str | None = "zh-Hant") -> str:
         return to_zh_hans(s)
     if "颱風／黑雨／特別停課校準日" in s or "台风／黑雨／特别停课校准日" in s:
         return "🌀 Typhoon / Black Rain Suspension"
-    m_paren = re.search(r"[(（]([A-Za-z '&.,/–-]{3,})[)）]", s)
+    m_paren = re.search(r"[(（]([A-Za-z '&.,/–-]{3,})[)）]\s*$", s)
     if m_paren and re.search(r"[\u4e00-\u9fff]", s[:m_paren.start()]):
         inner = m_paren.group(1).strip()
-        venue_only = {
-            "hall", "gym", "gymnasium", "auditorium", "library", "playground",
-            "covered playground", "chapel", "canteen", "campus", "lab", "laboratory", "room",
-        }
+        venue_word_re = re.compile(
+            r"\b(?:hall|gym|gymnasium|auditorium|library|playground|chapel|canteen|"
+            r"lab|laboratory|room|theatre|theater|court|field|ground|campus|block|wing|floor)\b",
+            re.I,
+        )
         if (
             re.search(r"[a-z]{3,}", inner)
             and not re.search(r"\d", inner)
-            and inner.lower() not in venue_only
+            and not venue_word_re.search(inner)
             and not re.fullmatch(r"Day\s*\d*", inner, re.I)
         ):
             return inner

@@ -19,7 +19,7 @@ import discord
 
 from hk_holidays import is_pe_subject, lookup_subject_meta
 from i18n import LANGUAGE_LABELS, normalize_lang, to_zh_hans, tr
-from schedule_engine import compact_lesson_chain
+from schedule_engine import compact_lesson_chain, format_date_spans
 
 
 def _clamp(text: str, limit: int) -> str:
@@ -650,9 +650,6 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
             if afternoon:
                 a_base = _localize_bell_label(reg.get("afternoon_label", ""), "🌤️ 下午課表", "🌤️ Afternoon Lessons", lang)
                 _add_chunked_field(embed, name=f"{a_base}{fallback_suffix}", lines=afternoon)
-        if info.get("tip"):
-            tip_s = to_zh_hans(str(info["tip"])) if lang == "zh-Hans" else str(info["tip"])
-            _add_clamped_field(embed, name=tr(lang, "💡 課表小提醒", "💡 Reminders"), value=tip_s, inline=False)
     else:
         if info["is_holiday"]:
             rest_msg = tr(lang, "🛏️ 今天是假期，無需按課表上課。", "🛏️ It's a holiday — no classes today!")
@@ -699,6 +696,10 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
                     "No regular lessons listed. Tap `🔎 Lookup` or `🌀 Calibrate` below.",
                 )
         _add_clamped_field(embed, name=tr(lang, "🗓️ 今日安排", "🗓️ Today's Schedule"), value=rest_msg, inline=False)
+
+    if info.get("tip"):
+        tip_s = to_zh_hans(str(info["tip"])) if lang == "zh-Hans" else str(info["tip"])
+        _add_clamped_field(embed, name=tr(lang, "💡 課表小提醒", "💡 Reminders"), value=tip_s, inline=False)
 
     embed.set_footer(
         text=_clamp(
@@ -824,12 +825,18 @@ def build_setup_dashboard_embed(
         cal = user["calibration"]
         if not cal.get("anchor_day") and not cal.get("anchor_week"):
             susp = list(cal.get("suspended_dates") or [])
-            span_s = f"{susp[0]}..{susp[-1]}" if len(susp) > 1 else (susp[0] if susp else "—")
+            span_s = format_date_spans(susp) or "—"
+            mode_s = (school or {}).get("calendar_mode", "offline")
+            shift_note = (
+                tr(lang, " · 星期不順延", " · fixed weekdays")
+                if mode_s in ("weekly", "odd_even")
+                else tr(lang, " · 停課日不計循環", " · excluded from cycle")
+            )
             lines.append(
                 tr(
                     lang,
-                    f"🌀 **颱風/特別停課標記**：`{span_s}`（共 {len(susp)} 天 · 星期不順延）",
-                    f"🌀 **Suspended date(s)**: `{span_s}` ({len(susp)}d · fixed weekdays)",
+                    f"🌀 **颱風/特別停課標記**：`{span_s}`（共 {len(susp)} 天{shift_note}）",
+                    f"🌀 **Suspended date(s)**: `{span_s}` ({len(susp)}d{shift_note})",
                 )
             )
         else:
@@ -916,7 +923,7 @@ def build_class_admin_embed(
                 f"`Day {cal_obj['anchor_day']}` from `{cal_obj.get('anchor_date')}`",
             )
         susp = list(cal_obj.get("suspended_dates") or [])
-        span = f"{susp[0]}..{susp[-1]}" if len(susp) > 1 else (susp[0] if susp else "—")
+        span = format_date_spans(susp) or "—"
         return tr(norm, f"停課標記 `{span}`", f"Suspended `{span}`")
 
     if role == "manager" and metrics is not None:

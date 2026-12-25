@@ -9,6 +9,7 @@ School calendar library & immutable snapshot UI views/modals (extracted from ui_
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any
 
 import discord
@@ -131,12 +132,33 @@ class CalendarSearchModal(_OwnerScopedModal):
         lang = _user_lang(self.db, self.user_id)
         q = self.query_input.value.strip()
         yr = (self.year_input.value or "").strip()
+        is_exact_snap_id = bool(re.fullmatch(r"CAL-[A-Z0-9]{6}", q, re.I))
         dir_matches = self.db.search_directory_schools(q, limit=18)
-        snaps = self.db.search_calendar_snapshots(q, academic_year=yr, limit=12)
-        if not snaps and yr:
-            snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=12)
+        snaps = self.db.search_calendar_snapshots(q, academic_year=("" if is_exact_snap_id else yr), limit=12)
+        other_year_snaps: list[dict[str, Any]] = []
+        if not snaps and yr and not is_exact_snap_id:
+            other_year_snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=12)
         total_found = len(dir_matches) + len(snaps)
         if total_found == 0:
+            if other_year_snaps:
+                await edit_or_send_modal_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        f"🔍 暫未找到符合「`{q}`」於學年 `{yr}` 的校曆快照（但其他學年共有 `{len(other_year_snaps)}` 份）。\n"
+                        "👇 可點下方按鈕查看其他學年快照，或上傳本學年新校曆 JSON：",
+                        f"🔍 No calendar snapshots matched `{q}` for `{yr}` (`{len(other_year_snaps)}` found in other academic years).\n"
+                        "👇 Tap below to browse all academic years, or upload this year's calendar JSON:",
+                    ),
+                    embed=None,
+                    view=CalendarLibraryView(
+                        self.db,
+                        self.cooldowns,
+                        self.user_id,
+                        all_years_query=(q, other_year_snaps),
+                    ),
+                )
+                return
             await edit_or_send_modal_response(
                 interaction,
                 content=tr(
@@ -150,12 +172,23 @@ class CalendarSearchModal(_OwnerScopedModal):
                 view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
             )
             return
+        year_note = (
+            tr(
+                lang,
+                f"\n💡 提示：`{yr}` 學年暫無快照，但其他學年尚有 `{len(other_year_snaps)}` 份（留空學年即可搜尋全部）。",
+                f"\n💡 Note: No snapshots for `{yr}` (`{len(other_year_snaps)}` in other years — leave year blank to view all).",
+            )
+            if other_year_snaps
+            else ""
+        )
         await edit_or_send_modal_response(
             interaction,
-            content=tr(
-                lang,
-                f"🏫 找到 `{total_found}` 份相關學校校曆（校曆目錄 `{len(dir_matches)}` 間 · 校曆快照 `{len(snaps)}` 份），請從下方下拉選單點選一秒綁定：",
-                f"🏫 Found `{total_found}` matching calendar(s) (`{len(dir_matches)}` directory schools · `{len(snaps)}` snapshot(s)) — pick one below to bind instantly:",
+            content=clamp_content(
+                tr(
+                    lang,
+                    f"🏫 找到 `{total_found}` 份相關學校校曆（校曆目錄 `{len(dir_matches)}` 間 · 校曆快照 `{len(snaps)}` 份），請從下方下拉選單點選一秒綁定：{year_note}",
+                    f"🏫 Found `{total_found}` matching calendar(s) (`{len(dir_matches)}` directory schools · `{len(snaps)}` snapshot(s)) — pick one below to bind instantly:{year_note}",
+                )
             ),
             embed=None,
             view=CalendarSnapshotPickerView(
@@ -224,7 +257,7 @@ class PasteCalendarJsonModal(_OwnerScopedModal):
                     "1️⃣ Ask the AI to output **minified single-line JSON** and paste again; or\n"
                     "2️⃣ Save it as a `.json` file and upload via **`📄 Upload JSON`** (no char limit)!",
                 )
-            await interaction.response.send_message(err_msg, ephemeral=True)
+            await interaction.response.send_message(clamp_content(err_msg), ephemeral=True)
             return
 
         draft = res["draft"]
@@ -334,7 +367,7 @@ class UploadCalendarJsonModal(_OwnerScopedModal):
             default_source_url=self.source_url_input.value,
         )
         if not res["ok"]:
-            err_msg = to_zh_hans(res["error"]) if lang == "zh-Hans" else res["error"]
+            err_msg = clamp_content(to_zh_hans(res["error"]) if lang == "zh-Hans" else res["error"])
             try:
                 await interaction.edit_original_response(
                     content=err_msg,
@@ -393,8 +426,8 @@ class CalendarSnapshotPickerView(discord.ui.View):
         self.lang = lang
         self.back_lib_btn.label = tr(lang, "⬅️ 返回校曆庫", "⬅️ Cal Library")
         self.home_btn.label = tr(lang, "🏠 返回設定主頁", "🏠 Home")
-        options: list[discord.SelectOption] = []
-        for sch in (ics_schools or [])[:18]:
+        dir_options: list[discord.SelectOption] = []
+        for sch in (ics_schools or [])[:25]:
             s_name = sch.get("name") or sch.get("short_name") or sch["school_key"]
             c_len = int(sch.get("cycle_length") or 6)
             days_cnt = len(sch.get("cache_cycle_days") or {})
@@ -435,16 +468,16 @@ class CalendarSnapshotPickerView(discord.ui.View):
                         "官網動態校曆 · 離線循環（綁定後點校準設 Day X）",
                         "Web Calendar · Cycle (tap Calibrate for Day X)",
                     )
-            options.append(
+            dir_options.append(
                 discord.SelectOption(
                     label=f"{badge} {s_name}"[:100],
                     value=f"ics:{sch['school_key']}",
                     description=desc[:100],
                 )
             )
-        remaining = max(0, 25 - len(options))
-        for s in snapshots[:remaining]:
-            options.append(
+        snap_options: list[discord.SelectOption] = []
+        for s in snapshots[:25]:
+            snap_options.append(
                 discord.SelectOption(
                     label=f"🏫 {s['school_name']} ({s['academic_year']})"[:100],
                     value=s["snapshot_id"],
@@ -456,18 +489,48 @@ class CalendarSnapshotPickerView(discord.ui.View):
                 )
             )
         self._options: dict[str, str] = {}
-        for index, option in enumerate(options):
-            original = option.value
-            if len(original) > 100:
-                option.value = f"entry:{index}"
-            self._options[option.value] = original
-        sel = discord.ui.Select(
-            placeholder=tr(lang, "選擇貴校已收錄的校曆一秒綁定...", "Choose a school calendar to bind instantly..."),
-            options=options,
-            row=0,
-        )
-        sel.callback = self._on_select  # type: ignore[method-assign]
-        self.add_item(sel)
+
+        def _register_options(opts: list[discord.SelectOption], prefix: str) -> None:
+            for index, option in enumerate(opts):
+                original = option.value
+                if len(original) > 100:
+                    option.value = f"{prefix}:{index}"
+                self._options[option.value] = original
+
+        if dir_options and snap_options and len(dir_options) + len(snap_options) > 25:
+            _register_options(dir_options, "dir")
+            _register_options(snap_options, "snap")
+            # Move row-1 buttons to row 2 before adding the second full-width Select on row 1
+            self.remove_item(self.back_lib_btn)
+            self.remove_item(self.home_btn)
+            dir_sel = discord.ui.Select(
+                placeholder=tr(lang, "🌐 選擇官網校曆目錄一秒綁定...", "🌐 Choose a school directory entry..."),
+                options=dir_options,
+                row=0,
+            )
+            dir_sel.callback = self._on_select  # type: ignore[method-assign]
+            self.add_item(dir_sel)
+            snap_sel = discord.ui.Select(
+                placeholder=tr(lang, "🏫 選擇校曆快照一秒套用...", "🏫 Choose a community snapshot..."),
+                options=snap_options,
+                row=1,
+            )
+            snap_sel.callback = self._on_select  # type: ignore[method-assign]
+            self.add_item(snap_sel)
+            self.back_lib_btn.row = 2
+            self.home_btn.row = 2
+            self.add_item(self.back_lib_btn)
+            self.add_item(self.home_btn)
+        else:
+            combined = dir_options + snap_options
+            _register_options(combined, "entry")
+            sel = discord.ui.Select(
+                placeholder=tr(lang, "選擇貴校已收錄的校曆一秒綁定...", "Choose a school calendar to bind instantly..."),
+                options=combined,
+                row=0,
+            )
+            sel.callback = self._on_select  # type: ignore[method-assign]
+            self.add_item(sel)
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         from ui_setup import SetupDashboardView
@@ -746,12 +809,24 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
         user_id: str,
         *,
         show_prompt_btn: bool = True,
+        all_years_query: tuple[str, list[dict[str, Any]]] | None = None,
     ) -> None:
         super().__init__(db, cooldowns, user_id)
         lang = _user_lang(db, self.user_id)
         self.lang = lang
+        self._all_years_query = all_years_query
         snap_count = db.count_calendar_snapshots()
         dir_counts = db.count_directory_schools()
+
+        if all_years_query is not None:
+            _, other_snaps = all_years_query
+            all_yr_btn = discord.ui.Button(
+                label=tr(lang, f"🔎 查看全部學年 ({len(other_snaps)})", f"🔎 Search All Years ({len(other_snaps)})")[:80],
+                style=discord.ButtonStyle.primary,
+                row=0,
+            )
+            all_yr_btn.callback = self._on_search_all_years  # type: ignore[method-assign]
+            self.add_item(all_yr_btn)
 
         if snap_count + dir_counts["total"] > 0:
             search_btn = discord.ui.Button(label=tr(lang, "🔎 搜尋校曆庫", "🔎 Search"), style=discord.ButtonStyle.primary, row=0)
@@ -774,6 +849,30 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
         back_btn = discord.ui.Button(label=tr(lang, "⬅️ 返回主頁", "⬅️ Back"), style=discord.ButtonStyle.secondary, row=1)
         back_btn.callback = self._on_back  # type: ignore[method-assign]
         self.add_item(back_btn)
+
+    async def _on_search_all_years(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        if not self._all_years_query:
+            await self._on_search(interaction)
+            return
+        q, _ = self._all_years_query
+        snaps = self.db.search_calendar_snapshots(q, academic_year="", limit=12)
+        if not snaps:
+            await interaction.response.edit_message(
+                content=tr(lang, f"🔍 找不到符合「`{q}`」的校曆快照。", f"🔍 No snapshots found for `{q}`."),
+                embed=None,
+                view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+            )
+            return
+        await interaction.response.edit_message(
+            content=tr(
+                lang,
+                f"🏫 在全部學年找到 `{len(snaps)}` 份符合「`{q}`」的校曆快照，請核對學年後點選套用：",
+                f"🏫 Found `{len(snaps)}` snapshot(s) for `{q}` across all years — check the year before adopting:",
+            ),
+            embed=None,
+            view=CalendarSnapshotPickerView(self.db, self.cooldowns, self.user_id, snaps),
+        )
 
     async def _on_search(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(CalendarSearchModal(self.db, self.cooldowns, self.user_id))

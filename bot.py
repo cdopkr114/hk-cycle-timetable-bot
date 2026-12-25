@@ -1115,7 +1115,7 @@ class TimetableBotClient(discord.Client):
             embeds = getattr(msg_obj, "embeds", None) or []
             emb_title = str(getattr(embeds[0], "title", "") or "") if embeds else ""
             msg_content = str(getattr(msg_obj, "content", "") or "") if msg_obj is not None else ""
-            if any(k in emb_title for k in ("班別同步", "班别同步", "Class Sync", "Managed Class")):
+            if any(k in emb_title for k in ("班別同步", "班别同步", "Class Sync", "Managed Class", "Synced Class")):
                 role, metrics = resolve_class_console_state(self.db, uid)
                 revive_msg = tr(
                     lang,

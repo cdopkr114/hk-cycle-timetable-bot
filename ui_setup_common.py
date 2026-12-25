@@ -36,10 +36,11 @@ def error_location(error: BaseException) -> str:
 
 
 def editor_context(user: dict[str, Any] | None) -> tuple[Any, ...]:
-    """Identify the school and class version from which a form was opened."""
+    """Identify the school, class version, and import generation from which a form was opened."""
+    raw_tpl = (user or {}).get("raw_class_template") or {}
     return tuple((user or {}).get(key) for key in (
         "school_key", "managed_class_id", "synced_class_version", "class_name", "created_at",
-    ))
+    )) + (raw_tpl.get("import_nonce"),)
 
 
 async def reject_stale_edit(interaction: discord.Interaction, lang: str) -> None:
@@ -171,13 +172,15 @@ async def edit_or_send_modal_response(
         await interaction.response.send_message(**kwargs)
 
 
-def _sanitize_share_url(raw_url: str) -> str:
-    """Return a Discord-safe https:// URL or '' if invalid."""
+def _sanitize_share_url(raw_url: str, *, max_length: int = 512) -> str:
+    """Return a Discord-safe https:// URL within Discord's 512-char button URL ceiling, or '' if invalid."""
     s = (raw_url or "").strip()
-    if not s or any(ch.isspace() or ord(ch) < 32 for ch in s):
+    if not s or len(s) > max_length or any(ch.isspace() or ord(ch) < 32 for ch in s):
         return ""
     if "://" not in s and "." in s:
         s = "https://" + s
+        if len(s) > max_length:
+            return ""
     try:
         parsed = urllib.parse.urlsplit(s)
     except ValueError:
@@ -244,17 +247,18 @@ def build_share_bot_payload(
     norm = normalize_lang(lang)
     links = build_bot_share_links(client_id)
     share_url = links["universal_url"] or links["user_install_url"]
-
-    url_line = f"\n👉 {share_url}" if share_url else ""
-    copy_text = tr(
+    base_copy = tr(
         norm,
         "📅 推薦一個超好用的香港中小學課表 Discord 機器人（免電腦、20 秒手機上手）！\n"
-        "支援小學固定週、中學循環周 Day 1–N、單雙周、壓縮時間表、颱風校準、每晚私訊提醒、同班 10 秒分享碼，並支援繁／簡／英三語及全港 170+ 校官方校曆庫！"
-        f"{url_line}",
+        "支援小學固定週、中學循環周 Day 1–N、單雙周、壓縮時間表、颱風校準、每晚私訊提醒、同班 10 秒分享碼，並支援繁／簡／英三語及全港 170+ 校官方校曆庫！",
         "📅 Check out this free HK Primary & Secondary School Timetable Discord Bot (20s mobile setup)!\n"
-        "Supports Primary Fixed Mon–Fri, Cycle Days 1–N, Odd/Even weeks, compressed timetables, typhoon calibration, nightly DM reminders, 10s class share codes & trilingual UI:"
-        f"{url_line}",
+        "Supports Primary Fixed Mon–Fri, Cycle Days 1–N, Odd/Even weeks, compressed timetables, typhoon calibration, nightly DM reminders, 10s class share codes & trilingual UI:",
     )
+    url_line = f"\n👉 {share_url}" if share_url else ""
+    if len(base_copy) + len(url_line) > 2000:
+        fallback_url = links["user_install_url"]
+        url_line = f"\n👉 {fallback_url}" if (fallback_url and len(base_copy) + len(fallback_url) + 4 <= 2000) else ""
+    copy_text = f"{base_copy}{url_line}"
 
     desc_lines = [
         tr(

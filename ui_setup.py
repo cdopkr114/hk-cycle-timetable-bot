@@ -49,6 +49,7 @@ from schedule_engine import (
     build_user_schedule_payload,
     discover_school_ics,
     expand_date_ranges,
+    format_date_spans,
     format_cycle_slot_label,
     get_local_now,
     make_school_key,
@@ -263,11 +264,11 @@ def apply_template_to_user(
             }:
                 default_sel[group] = value
         resolved = resolve_template_with_electives(template, default_sel)
-        stored_template = {**template, "selected_electives": default_sel}
+        stored_template = {**template, "selected_electives": default_sel, "import_nonce": secrets.token_hex(6)}
         needs_picker = bool(default_sel)
     else:
         resolved = resolve_template_with_electives(template, {})
-        stored_template = template
+        stored_template = {**template, "import_nonce": secrets.token_hex(6)}
         needs_picker = False
 
     merged_tips = dict(resolved["day_tips"])
@@ -374,6 +375,8 @@ class ElectivePickerView(discord.ui.View):
         user_id: str,
         template: dict[str, Any],
         cooldowns: CooldownManager | None = None,
+        *,
+        source_user: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(timeout=1800)
         self.db = db
@@ -384,7 +387,7 @@ class ElectivePickerView(discord.ui.View):
         self.selected: dict[str, str] = {}
         self.confirm_btn.label = tr(self.lang, "✅ 確認選修並生成個人課表", "✅ Confirm Electives & Save")
         self.back_btn.label = tr(self.lang, "⬅️ 返回設定主頁", "⬅️ Back to Home")
-        user_rec = db.get_user(self.user_id)
+        user_rec = source_user if source_user is not None else db.get_user(self.user_id)
         self._source = self._profile_state(user_rec)
         groups = template.get("elective_groups") or {}
         self.selected = match_elective_choices(groups, user_rec or {"raw_class_template": template})
@@ -1216,7 +1219,13 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                         "👇 Pick **your own electives** (preserved automatically across future updates):",
                     ),
                     embed=None,
-                    view=ElectivePickerView(self.db, self.user_id, joined["template"], self.cooldowns),
+                    view=ElectivePickerView(
+                        self.db,
+                        self.user_id,
+                        joined["template"],
+                        self.cooldowns,
+                        source_user=joined["user"],
+                    ),
                 )
             else:
                 embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -1775,7 +1784,7 @@ class CalibrationModal(_OwnerScopedModal):
                 "note": "weekly_suspension",
             }
             self.db.update_user_calibration(self.user_id, cal_payload_wk)
-            span_s = f"{susp_dates[0]}..{susp_dates[-1]}" if len(susp_dates) > 1 else susp_dates[0]
+            span_s = format_date_spans(susp_dates)
             if self.from_setup:
                 embed, _ = _dashboard_for_user(self.db, self.user_id)
                 await edit_or_send_modal_response(

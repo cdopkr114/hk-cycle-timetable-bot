@@ -24,6 +24,7 @@ from hk_holidays import (
     merge_subject_metadata,
 )
 from json_import import load_import_json
+from schedule_engine import format_date_spans
 from ssrf_guard import SSRFBlockedError, validate_public_https_url
 from timetable_parser import (
     _normalize_group_key,
@@ -176,6 +177,7 @@ def sync_member_to_class(
     force_apply_calibration: bool = False,
     bump_join_count: bool = False,
     calibration_only: bool = False,
+    default_language: str | None = None,
 ) -> dict[str, Any] | None:
     """
     Sync a single student profile to the latest managed class version while preserving:
@@ -258,6 +260,9 @@ def sync_member_to_class(
                 tip_clean = str(old_tip or "").strip()
                 if tip_clean and not matches_auto_tip(tip_clean, old_days.get(str(dk)) or []):
                     merged_tips[str(dk)] = tip_clean
+        upsert_extra: dict[str, Any] = {}
+        if existing is None and default_language:
+            upsert_extra["language"] = default_language
         db.upsert_user(
             uid,
             school_key=target_school,
@@ -270,6 +275,7 @@ def sync_member_to_class(
             raw_class_template=stored_tpl,
             day_tips=merged_tips,
             **cal_kwargs,
+            **upsert_extra,
         )
     _bind_member(db, uid, cls, bump_join_count=bump_join_count, calibration_source=next_cal_source)
     refreshed = db.get_user(uid)
@@ -447,7 +453,7 @@ def publish_class_calibration(
             note = f"全班統一校準：{validated_cal.get('anchor_date')} 起為 Day {validated_cal.get('anchor_day')}"
         else:
             susp = list(validated_cal.get("suspended_dates") or [])
-            span = _format_date_spans(susp)
+            span = format_date_spans(susp)
             note = f"全班特別停課標記：{span}" if span else "全班停課標記已更新"
 
     updated = db.update_managed_class(
@@ -479,6 +485,8 @@ def join_managed_class(
     db: TimetableDB,
     user_id: str | int,
     raw_join_code: str,
+    *,
+    default_language: str | None = None,
 ) -> dict[str, Any] | None:
     """Join a B2C2B managed class using its CLS-XXXXXX join code."""
     uid = str(user_id)
@@ -494,7 +502,13 @@ def join_managed_class(
         # A manager submitting their own code must not overwrite unpublished edits.
         return {"class": cls, "user": existing, "needs_elective_picker": False,
                 "template": cls.get("template") or {}, "already_member": True}
-    sync_res = sync_member_to_class(db, uid, cls, bump_join_count=True)
+    sync_res = sync_member_to_class(
+        db,
+        uid,
+        cls,
+        bump_join_count=True,
+        default_language=default_language,
+    )
     if sync_res is None:
         return None
     refreshed_cls = db.get_managed_class(cls["class_id"]) or cls
@@ -593,28 +607,6 @@ def export_class_pack_json(
         "class_calibration": deepcopy(cls.get("class_calibration")),
     }
     return _serialize_class_pack_bounded(pack)
-
-
-def _format_date_spans(iso_dates: list[str]) -> str:
-    """Group only truly consecutive ISO dates into start..end ranges and join disjoint spans with ', '."""
-    parsed: list[date] = []
-    for raw in sorted(set(iso_dates or [])):
-        try:
-            parsed.append(date.fromisoformat(str(raw).strip()))
-        except ValueError:
-            continue
-    if not parsed:
-        return ""
-    spans: list[str] = []
-    start = end = parsed[0]
-    for cur in parsed[1:]:
-        if (cur - end).days == 1:
-            end = cur
-        else:
-            spans.append(f"{start.isoformat()}..{end.isoformat()}" if start != end else start.isoformat())
-            start = end = cur
-    spans.append(f"{start.isoformat()}..{end.isoformat()}" if start != end else start.isoformat())
-    return ", ".join(spans)
 
 
 def _parse_iso_date_strict(raw_val: Any, field_name: str) -> str:
@@ -848,6 +840,8 @@ def import_class_pack_json(
     db: TimetableDB,
     manager_user_id: str | int,
     raw_json_text: str,
+    *,
+    default_language: str | None = None,
 ) -> dict[str, Any]:
     """
     Validate and import a portable b2c2b_class_pack_v1 JSON bundle, creating a dedicated
@@ -1022,7 +1016,14 @@ def import_class_pack_json(
         class_calibration=cls_cal,
         last_change_note="由班別部署包匯入建立",
     )
-    if sync_member_to_class(db, uid, cls, force_apply_calibration=True, bump_join_count=True) is None:
+    if sync_member_to_class(
+        db,
+        uid,
+        cls,
+        force_apply_calibration=True,
+        bump_join_count=True,
+        default_language=default_language,
+    ) is None:
         raise RuntimeError("Could not bind the class manager")
     return {
         "class": db.get_managed_class(cls["class_id"]) or cls,

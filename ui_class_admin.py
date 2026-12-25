@@ -459,11 +459,19 @@ class ClassCalibrationModal(_OwnerScopedModal):
 class JoinClassCodeModal(_ProfileChangeModal):
     """Redeem a CLS-XXXXXX join code directly from the /class console."""
 
-    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
-        lang = _user_lang(db, user_id)
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        user_id: str,
+        *,
+        lang_override: str | None = None,
+    ) -> None:
+        lang = _user_lang(db, user_id, fallback_lang=lang_override)
         super().__init__(db=db, user_id=user_id, title=tr(lang, "🔑 輸入班別同步代碼 (CLS-XXXXXX)", "🔑 Join Managed Class")[:45])
         self.cooldowns = cooldowns
         self.lang = lang
+        self._lang_override = lang_override
         self.code_input = discord.ui.TextInput(
             placeholder="CLS-7F3K9A",
             required=True,
@@ -477,15 +485,20 @@ class JoinClassCodeModal(_ProfileChangeModal):
         )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        from ui_setup import ElectivePickerView, SetupDashboardView
+        from ui_setup import ElectivePickerView
 
-        lang = _user_lang(self.db, self.user_id)
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self._lang_override)
         cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_join", 5.0, lang)
         if cd_msg:
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
         try:
-            res = await asyncio.to_thread(self._apply_if_current, join_managed_class, self.code_input.value)
+            res = await asyncio.to_thread(
+                self._apply_if_current,
+                join_managed_class,
+                self.code_input.value,
+                default_language=lang,
+            )
         except ValueError as err:
             await interaction.response.send_message(
                 f"⚠️ {_localize_sync_error(str(err), lang)}",
@@ -508,7 +521,13 @@ class JoinClassCodeModal(_ProfileChangeModal):
                     f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!**\n👇 Pick your own electives (preserved automatically across future updates):",
                 ),
                 embed=None,
-                view=ElectivePickerView(self.db, self.user_id, res["template"], self.cooldowns),
+                view=ElectivePickerView(
+                    self.db,
+                    self.user_id,
+                    res["template"],
+                    self.cooldowns,
+                    source_user=res["user"],
+                ),
             )
             return
         role, metrics = resolve_class_console_state(self.db, self.user_id)
@@ -520,7 +539,7 @@ class JoinClassCodeModal(_ProfileChangeModal):
                 f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!** Run `/timetable` anytime for synced schedules.",
             ),
             embed=build_class_admin_embed(metrics, role=role, lang=lang),
-            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id, lang_override=lang),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -530,11 +549,19 @@ class JoinClassCodeModal(_ProfileChangeModal):
 class ImportClassPackModal(_ProfileChangeModal):
     """Upload a zero-PII b2c2b_class_pack_v1 .json file to deploy a managed class immediately."""
 
-    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
-        lang = _user_lang(db, user_id)
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        user_id: str,
+        *,
+        lang_override: str | None = None,
+    ) -> None:
+        lang = _user_lang(db, user_id, fallback_lang=lang_override)
         super().__init__(db=db, user_id=user_id, title=tr(lang, "📦 匯入班別部署包 (.json)", "📦 Import Class Pack (.json)")[:45])
         self.cooldowns = cooldowns
         self.lang = lang
+        self._lang_override = lang_override
         self.file_upload = discord.ui.FileUpload(min_values=1, max_values=1, required=True)
         self.add_item(
             discord.ui.Label(
@@ -544,7 +571,7 @@ class ImportClassPackModal(_ProfileChangeModal):
         )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        lang = _user_lang(self.db, self.user_id)
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self._lang_override)
         files = self.file_upload.values
         if not files:
             await interaction.response.send_message(
@@ -585,7 +612,12 @@ class ImportClassPackModal(_ProfileChangeModal):
         if raw_txt is None:
             return
         try:
-            res = await asyncio.to_thread(self._apply_if_current, import_class_pack_json, raw_txt)
+            res = await asyncio.to_thread(
+                self._apply_if_current,
+                import_class_pack_json,
+                raw_txt,
+                default_language=lang,
+            )
         except ValueError as err:
             err_msg = clamp_content(f"⚠️ {_localize_sync_error(str(err), lang)}")
             try:
@@ -601,7 +633,7 @@ class ImportClassPackModal(_ProfileChangeModal):
             f"🎉 **Deployed managed class `{cls['join_code']}` from class pack!**",
         )
         ok_embed = build_class_admin_embed(metrics, role=role, lang=lang)
-        ok_view = ClassAdminDashboardView(self.db, self.cooldowns, self.user_id)
+        ok_view = ClassAdminDashboardView(self.db, self.cooldowns, self.user_id, lang_override=lang)
         try:
             await interaction.edit_original_response(content=ok_msg, embed=ok_embed, view=ok_view)
         except discord.HTTPException:
@@ -876,10 +908,14 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         )
 
     async def _on_join_class(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(JoinClassCodeModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(
+            JoinClassCodeModal(self.db, self.cooldowns, self.user_id, lang_override=self.lang)
+        )
 
     async def _on_import_pack(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(ImportClassPackModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(
+            ImportClassPackModal(self.db, self.cooldowns, self.user_id, lang_override=self.lang)
+        )
 
     async def _on_home(self, interaction: discord.Interaction) -> None:
         await self._go_home(interaction)

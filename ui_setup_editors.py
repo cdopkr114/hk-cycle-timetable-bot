@@ -7,6 +7,7 @@ custom bell schedule editor, and personal JSON backup exporter (extracted from u
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from typing import Any
@@ -15,6 +16,7 @@ import discord
 
 from db import CooldownManager, TimetableDB
 from hk_holidays import (
+    DEFAULT_SUBJECTS,
     build_auto_day_reminders,
     lookup_subject_meta,
     merge_subject_metadata,
@@ -59,15 +61,14 @@ def _sync_raw_template_lesson(
     day_rows = [dict(it) for it in grid_copy.get(day_key, [])]
     idx = next((i for i, it in enumerate(day_rows) if int(it.get("period", -1)) == period_num), None)
     is_elec_slot = idx is not None and _normalize_group_key(str(day_rows[idx].get("subject") or "")) in elec_keys
-    if is_elec_slot and not is_manager and new_entry is not None:
-        # Preserve student's elective placeholder when only tweaking room/teacher on their chosen elective
+    if is_elec_slot and new_entry is not None:
+        # Preserve the elective placeholder whenever the user (including a class manager!)
+        # only tweaks room/teacher on their chosen elective without replacing the subject itself.
         sel_map = raw_tpl.get("selected_electives") or {}
         slot_gk = _normalize_group_key(str(day_rows[idx].get("subject") or ""))
         matched_sel = next((str(v) for k, v in sel_map.items() if _normalize_group_key(k) == slot_gk), "")
         sel_subj = matched_sel.split("#", 1)[0].strip().upper()
         if sel_subj and str(new_entry.get("subject") or "").strip().upper() == sel_subj:
-            # Keep personal changes separate from the shared placeholder and from
-            # other students' options, even if they take the same subject.
             edits = dict(raw_tpl.get("personal_lesson_edits") or {})
             edits[f"{day_key}:{period_num}"] = {
                 "option": matched_sel,
@@ -108,10 +109,30 @@ def _editor_day_list_and_mode(db: TimetableDB, user: dict[str, Any] | None) -> t
     cal_mode = (school or {}).get("calendar_mode", "offline")
     cycle_days = (user or {}).get("cycle_days") or {}
     day_nums = {int(k) for k in cycle_days.keys() if str(k).isdigit() and 1 <= int(k) <= 14}
-    default_len = 5 if cal_mode == "weekly" else (10 if cal_mode == "odd_even" else max(day_nums, default=6))
+    raw_tpl = (user or {}).get("raw_class_template") or {}
+    tpl_len = int(raw_tpl.get("cycle_length") or 0) if isinstance(raw_tpl, dict) else 0
+    default_len = (
+        5 if cal_mode == "weekly"
+        else (10 if cal_mode == "odd_even" else (max(max(day_nums, default=0), tpl_len) or 6))
+    )
     c_len = int((school or {}).get("cycle_length") or default_len)
+    if school is not None and (
+        ((school.get("offline_config") or {}).get("cycle_length_placeholder"))
+        or ((school.get("offline_config") or {}).get("directory_source") in ("ics_events", "web_calendar", "ics_events_only", "web_calendar_only"))
+    ):
+        c_len = max(c_len, tpl_len)
+    elif school is None:
+        c_len = default_len
     day_nums.update(range(1, min(max(c_len, 1), 14) + 1))
     return sorted(day_nums), cal_mode
+
+
+def _raw_template_slot(user: dict[str, Any] | None, day_num: int, period_num: int) -> dict[str, Any]:
+    raw_tpl = (user or {}).get("raw_class_template")
+    if not isinstance(raw_tpl, dict) or not isinstance(raw_tpl.get("grid"), dict):
+        return {}
+    rows = raw_tpl["grid"].get(str(day_num)) or []
+    return next((dict(it) for it in rows if int(it.get("period", -1)) == int(period_num)), {})
 
 
 def _build_day_editor_embed(
@@ -224,22 +245,28 @@ class EditLessonDetailModal(_OwnerScopedModal):
 
         day_list = ((user or {}).get("cycle_days") or {}).get(str(self.day_num)) or []
         cur = next((it for it in day_list if int(it.get("period", -1)) == self.period_num), {})
-        self._source = (editor_context(user), cur)
+        self._source = (editor_context(user), cur, _raw_template_slot(user, self.day_num, self.period_num))
+        self._orig_subject = str(cur.get("subject") or "")
+        self._orig_teacher = str(cur.get("teacher") or "")
+        self._orig_room = str(cur.get("room") or "")
+        self._prefill_subject = self._orig_subject[:32]
+        self._prefill_teacher = self._orig_teacher[:24]
+        self._prefill_room = self._orig_room[:24]
 
         self.subject_input = discord.ui.TextInput(
-            default=str(cur.get("subject") or "")[:32],
+            default=self._prefill_subject,
             placeholder=tr(lang, "例如：CHEM、ENG 或 中文（留空＝刪除此節）", "e.g. CHEM, ENG, or MATH (leave blank to delete)"),
             required=False,
             max_length=32,
         )
         self.teacher_input = discord.ui.TextInput(
-            default=str(cur.get("teacher") or "")[:24],
+            default=self._prefill_teacher,
             placeholder=tr(lang, "例如：T05（選填，留空則不顯示老師）", "e.g. T05 (optional)"),
             required=False,
             max_length=24,
         )
         self.room_input = discord.ui.TextInput(
-            default=str(cur.get("room") or "")[:24],
+            default=self._prefill_room,
             placeholder=tr(lang, "例如：C.LAB 或 R301（選填，留空則不顯示課室）", "e.g. C.LAB or R301 (optional)"),
             required=False,
             max_length=24,
@@ -256,100 +283,119 @@ class EditLessonDetailModal(_OwnerScopedModal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        user = self.db.get_user(self.user_id)
-        if user is None:
+        subj_val = self.subject_input.value
+        teacher_val = self.teacher_input.value
+        room_val = self.room_input.value
+        subj_raw = self._orig_subject if subj_val == self._prefill_subject else subj_val.strip()
+        teacher_clean = self._orig_teacher if teacher_val == self._prefill_teacher else teacher_val.strip()
+        room_clean = self._orig_room if room_val == self._prefill_room else room_val.strip()
+
+        status = "ok"
+        msg = ""
+        with self.db.transaction():
+            user = self.db.get_user(self.user_id)
+            if user is None:
+                status = "missing"
+            else:
+                day_key = str(self.day_num)
+                cycle_days = {str(k): list(v) for k, v in (user.get("cycle_days") or {}).items()}
+                old_day_list = [dict(it) for it in cycle_days.get(day_key, [])]
+                day_list = [dict(it) for it in old_day_list]
+                existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == self.period_num), None)
+                cur_state = (
+                    editor_context(user),
+                    day_list[existing_idx] if existing_idx is not None else {},
+                    _raw_template_slot(user, self.day_num, self.period_num),
+                )
+                if self._source != cur_state:
+                    status = "stale"
+                else:
+                    day_tips = dict(user.get("day_tips") or {})
+                    cur_tip = str(day_tips.get(day_key) or "").strip()
+                    was_auto_tip = matches_auto_tip(cur_tip, old_day_list)
+
+                    if not subj_raw:
+                        if existing_idx is not None:
+                            day_list.pop(existing_idx)
+                            if day_list:
+                                cycle_days[day_key] = day_list
+                            else:
+                                cycle_days.pop(day_key, None)
+                            upd_kwargs: dict[str, Any] = {"cycle_days": cycle_days}
+                            if was_auto_tip:
+                                day_tips.pop(day_key, None)
+                                upd_kwargs["day_tips"] = day_tips
+                            is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
+                            synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, None, is_manager=is_mgr)
+                            if synced_tpl is not None:
+                                upd_kwargs["raw_class_template"] = synced_tpl
+                            self.db.upsert_user(self.user_id, **upd_kwargs)
+                            msg = tr(
+                                lang,
+                                f"🗑️ **已刪除 `{self.slot_label} P{self.period_num}`**（設為空堂）。",
+                                f"🗑️ **Deleted `{self.slot_label} P{self.period_num}`** (now a free period).",
+                            )
+                        else:
+                            msg = tr(
+                                lang,
+                                f"ℹ️ `{self.slot_label} P{self.period_num}` 本來就沒有排課哦。",
+                                f"ℹ️ `{self.slot_label} P{self.period_num}` was already empty.",
+                            )
+                    else:
+                        existing_item = day_list[existing_idx] if existing_idx is not None else {}
+                        bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
+                        time_str = str(bell_reg.get(str(self.period_num)) or existing_item.get("time") or "")
+                        new_subj = _normalize_subject_code(subj_raw)
+                        new_room = room_clean
+                        old_note = str(existing_item.get("note") or "")
+                        if (old_note.startswith("特例課室 ") or old_note.startswith("特例课室 ")) and (
+                            new_subj != str(existing_item.get("subject") or "")
+                            or new_room != str(existing_item.get("room") or "")
+                        ):
+                            old_note = ""
+                        new_entry = {
+                            "period": self.period_num,
+                            "time": time_str,
+                            "subject": new_subj,
+                            "teacher": teacher_clean,
+                            "room": new_room,
+                            "note": old_note,
+                        }
+                        if existing_idx is not None:
+                            day_list[existing_idx] = new_entry
+                        else:
+                            day_list.append(new_entry)
+                        day_list.sort(key=lambda x: int(x["period"]))
+                        cycle_days[day_key] = day_list
+                        upd_kwargs = {"cycle_days": cycle_days}
+                        if was_auto_tip:
+                            day_tips.pop(day_key, None)
+                            upd_kwargs["day_tips"] = day_tips
+                        is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
+                        synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, new_entry, is_manager=is_mgr)
+                        if synced_tpl is not None:
+                            upd_kwargs["raw_class_template"] = synced_tpl
+                        self.db.upsert_user(self.user_id, **upd_kwargs)
+                        detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
+                        if lang == "en":
+                            detail_s = f" ({' · '.join(detail_parts)})" if detail_parts else ""
+                        else:
+                            detail_s = f"（{' · '.join(detail_parts)}）" if detail_parts else ""
+                        msg = tr(
+                            lang,
+                            f"✅ **已更新 `{self.slot_label} P{self.period_num}`**：**{new_entry['subject']}**{detail_s}",
+                            f"✅ **Updated `{self.slot_label} P{self.period_num}`**: **{new_entry['subject']}**{detail_s}",
+                        )
+
+        if status == "missing":
             await interaction.response.send_message(
                 tr(lang, "請先匯入課表後再微調哦！", "Please import your timetable first!"),
                 ephemeral=True,
             )
             return
-
-        day_key = str(self.day_num)
-        cycle_days = {str(k): list(v) for k, v in (user.get("cycle_days") or {}).items()}
-        old_day_list = [dict(it) for it in cycle_days.get(day_key, [])]
-        day_list = [dict(it) for it in old_day_list]
-        existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == self.period_num), None)
-        if self._source != (editor_context(user), day_list[existing_idx] if existing_idx is not None else {}):
+        if status == "stale":
             await reject_stale_edit(interaction, lang)
             return
-
-        day_tips = dict(user.get("day_tips") or {})
-        cur_tip = str(day_tips.get(day_key) or "").strip()
-        was_auto_tip = matches_auto_tip(cur_tip, old_day_list)
-
-        subj_raw = self.subject_input.value.strip()
-        if not subj_raw:
-            if existing_idx is not None:
-                day_list.pop(existing_idx)
-                if day_list:
-                    cycle_days[day_key] = day_list
-                else:
-                    cycle_days.pop(day_key, None)
-                upd_kwargs: dict[str, Any] = {"cycle_days": cycle_days}
-                if was_auto_tip:
-                    day_tips.pop(day_key, None)
-                    upd_kwargs["day_tips"] = day_tips
-                is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
-                synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, None, is_manager=is_mgr)
-                if synced_tpl is not None:
-                    upd_kwargs["raw_class_template"] = synced_tpl
-                self.db.upsert_user(self.user_id, **upd_kwargs)
-                msg = tr(
-                    lang,
-                    f"🗑️ **已刪除 `{self.slot_label} P{self.period_num}`**（設為空堂）。",
-                    f"🗑️ **Deleted `{self.slot_label} P{self.period_num}`** (now a free period).",
-                )
-            else:
-                msg = tr(
-                    lang,
-                    f"ℹ️ `{self.slot_label} P{self.period_num}` 本來就沒有排課哦。",
-                    f"ℹ️ `{self.slot_label} P{self.period_num}` was already empty.",
-                )
-        else:
-            existing_item = day_list[existing_idx] if existing_idx is not None else {}
-            bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
-            time_str = str(bell_reg.get(str(self.period_num)) or existing_item.get("time") or "")
-            new_subj = _normalize_subject_code(subj_raw)
-            new_room = self.room_input.value.strip()
-            old_note = str(existing_item.get("note") or "")
-            if (old_note.startswith("特例課室 ") or old_note.startswith("特例课室 ")) and (
-                new_subj != str(existing_item.get("subject") or "")
-                or new_room != str(existing_item.get("room") or "")
-            ):
-                old_note = ""
-            new_entry = {
-                "period": self.period_num,
-                "time": time_str,
-                "subject": new_subj,
-                "teacher": self.teacher_input.value.strip(),
-                "room": new_room,
-                "note": old_note,
-            }
-            if existing_idx is not None:
-                day_list[existing_idx] = new_entry
-            else:
-                day_list.append(new_entry)
-            day_list.sort(key=lambda x: int(x["period"]))
-            cycle_days[day_key] = day_list
-            upd_kwargs = {"cycle_days": cycle_days}
-            if was_auto_tip:
-                day_tips.pop(day_key, None)
-                upd_kwargs["day_tips"] = day_tips
-            is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
-            synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, new_entry, is_manager=is_mgr)
-            if synced_tpl is not None:
-                upd_kwargs["raw_class_template"] = synced_tpl
-            self.db.upsert_user(self.user_id, **upd_kwargs)
-            detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
-            if lang == "en":
-                detail_s = f" ({' · '.join(detail_parts)})" if detail_parts else ""
-            else:
-                detail_s = f"（{' · '.join(detail_parts)}）" if detail_parts else ""
-            msg = tr(
-                lang,
-                f"✅ **已更新 `{self.slot_label} P{self.period_num}`**：**{new_entry['subject']}**{detail_s}",
-                f"✅ **Updated `{self.slot_label} P{self.period_num}`**: **{new_entry['subject']}**{detail_s}",
-            )
 
         embed, _, _ = _build_day_editor_embed(self.db, self.user_id, self.day_num)
         await edit_or_send_modal_response(
@@ -422,14 +468,6 @@ class AddLessonModal(_OwnerScopedModal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        user = self.db.get_user(self.user_id)
-        if user is None:
-            await interaction.response.send_message(
-                tr(lang, "請先匯入課表後再新增節次哦！", "Please import your timetable first!"),
-                ephemeral=True,
-            )
-            return
-
         raw_p = re.sub(r"^(?:period\s*|[pP第]\s*)|\s*[節节]$", "", self.period_input.value.strip(), flags=re.I)
         if not raw_p.isdecimal() or not (1 <= int(raw_p) <= 16):
             await interaction.response.send_message(
@@ -446,46 +484,65 @@ class AddLessonModal(_OwnerScopedModal):
             )
             return
 
-        day_key = str(self.day_num)
-        cycle_days = {str(k): list(v) for k, v in (user.get("cycle_days") or {}).items()}
-        old_day_list = [dict(it) for it in cycle_days.get(day_key, [])]
-        day_list = [dict(it) for it in old_day_list]
-        day_tips = dict(user.get("day_tips") or {})
-        cur_tip = str(day_tips.get(day_key) or "").strip()
-        was_auto_tip = matches_auto_tip(cur_tip, old_day_list)
-        existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == p_num), None)
-        if editor_context(user) != self._source:
+        status = "ok"
+        new_entry: dict[str, Any] = {}
+        with self.db.transaction():
+            user = self.db.get_user(self.user_id)
+            if user is None:
+                status = "missing"
+            elif editor_context(user) != self._source:
+                status = "stale"
+            else:
+                day_key = str(self.day_num)
+                cycle_days = {str(k): list(v) for k, v in (user.get("cycle_days") or {}).items()}
+                old_day_list = [dict(it) for it in cycle_days.get(day_key, [])]
+                day_list = [dict(it) for it in old_day_list]
+                day_tips = dict(user.get("day_tips") or {})
+                cur_tip = str(day_tips.get(day_key) or "").strip()
+                was_auto_tip = matches_auto_tip(cur_tip, old_day_list)
+                existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == p_num), None)
+                if existing_idx is not None:
+                    status = "occupied"
+                else:
+                    bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
+                    time_str = str(bell_reg.get(str(p_num)) or "")
+                    new_entry = {
+                        "period": p_num,
+                        "time": time_str,
+                        "subject": subj,
+                        "teacher": self.teacher_input.value.strip(),
+                        "room": self.room_input.value.strip(),
+                        "note": "",
+                    }
+                    day_list.append(new_entry)
+                    day_list.sort(key=lambda x: int(x["period"]))
+                    cycle_days[day_key] = day_list
+                    upd_kwargs: dict[str, Any] = {"cycle_days": cycle_days}
+                    if was_auto_tip:
+                        day_tips.pop(day_key, None)
+                        upd_kwargs["day_tips"] = day_tips
+                    is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
+                    synced_tpl = _sync_raw_template_lesson(user, day_key, p_num, new_entry, is_manager=is_mgr)
+                    if synced_tpl is not None:
+                        upd_kwargs["raw_class_template"] = synced_tpl
+                    self.db.upsert_user(self.user_id, **upd_kwargs)
+
+        if status == "missing":
+            await interaction.response.send_message(
+                tr(lang, "請先匯入課表後再新增節次哦！", "Please import your timetable first!"),
+                ephemeral=True,
+            )
+            return
+        if status == "stale":
             await reject_stale_edit(interaction, lang)
             return
-        if existing_idx is not None:
+        if status == "occupied":
             await interaction.response.send_message(
                 tr(lang, f"第 {p_num} 節已有課堂，請直接點選該節修改。",
                    f"Period {p_num} already has a lesson. Select it to edit."),
                 ephemeral=True,
             )
             return
-        bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
-        time_str = str(bell_reg.get(str(p_num)) or "")
-        new_entry = {
-            "period": p_num,
-            "time": time_str,
-            "subject": subj,
-            "teacher": self.teacher_input.value.strip(),
-            "room": self.room_input.value.strip(),
-            "note": "",
-        }
-        day_list.append(new_entry)
-        day_list.sort(key=lambda x: int(x["period"]))
-        cycle_days[day_key] = day_list
-        upd_kwargs: dict[str, Any] = {"cycle_days": cycle_days}
-        if was_auto_tip:
-            day_tips.pop(day_key, None)
-            upd_kwargs["day_tips"] = day_tips
-        is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
-        synced_tpl = _sync_raw_template_lesson(user, day_key, p_num, new_entry, is_manager=is_mgr)
-        if synced_tpl is not None:
-            upd_kwargs["raw_class_template"] = synced_tpl
-        self.db.upsert_user(self.user_id, **upd_kwargs)
 
         detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
         if lang == "en":
@@ -538,9 +595,11 @@ class EditDayTipModal(_OwnerScopedModal):
         day_lessons = list(((user or {}).get("cycle_days") or {}).get(str(self.day_num)) or [])
         if cur_tip and matches_auto_tip(cur_tip, day_lessons):
             cur_tip = ""
+        self._orig_tip = cur_tip
+        self._prefill_tip = cur_tip[:200]
         self.tip_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
-            default=cur_tip[:200],
+            default=self._prefill_tip,
             placeholder=tr(
                 lang,
                 "例如：記得帶體育服、實驗袍或計算機（留空送出即清除）",
@@ -559,33 +618,43 @@ class EditDayTipModal(_OwnerScopedModal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        user = self.db.get_user(self.user_id)
-        if user is None:
+        raw_val = self.tip_input.value
+        val_txt = self._orig_tip if raw_val == self._prefill_tip else raw_val.strip()
+        status = "ok"
+        msg = ""
+        with self.db.transaction():
+            user = self.db.get_user(self.user_id)
+            if user is None:
+                status = "missing"
+            else:
+                tips = dict(user.get("day_tips") or {})
+                if self._source != (editor_context(user), str(tips.get(str(self.day_num)) or "")):
+                    status = "stale"
+                else:
+                    if val_txt:
+                        tips[str(self.day_num)] = val_txt
+                        msg = tr(
+                            lang,
+                            f"✅ **已更新 `{self.slot_label}` 課表小提醒**：`{val_txt[:200]}`",
+                            f"✅ **Updated `{self.slot_label}` reminder**: `{val_txt[:200]}`",
+                        )
+                    else:
+                        tips.pop(str(self.day_num), None)
+                        msg = tr(
+                            lang,
+                            f"🗑️ **已清除 `{self.slot_label}` 的課表小提醒**。",
+                            f"🗑️ **Cleared custom reminder for `{self.slot_label}`**.",
+                        )
+                    self.db.upsert_user(self.user_id, day_tips=tips)
+        if status == "missing":
             await interaction.response.send_message(
                 tr(lang, "請先匯入課表後再設定提醒哦！", "Please import your timetable first!"),
                 ephemeral=True,
             )
             return
-        tips = dict(user.get("day_tips") or {})
-        if self._source != (editor_context(user), str(tips.get(str(self.day_num)) or "")):
+        if status == "stale":
             await reject_stale_edit(interaction, lang)
             return
-        val_txt = self.tip_input.value.strip()
-        if val_txt:
-            tips[str(self.day_num)] = val_txt
-            msg = tr(
-                lang,
-                f"✅ **已更新 `{self.slot_label}` 課表小提醒**：`{val_txt}`",
-                f"✅ **Updated `{self.slot_label}` reminder**: `{val_txt}`",
-            )
-        else:
-            tips.pop(str(self.day_num), None)
-            msg = tr(
-                lang,
-                f"🗑️ **已清除 `{self.slot_label}` 的課表小提醒**。",
-                f"🗑️ **Cleared custom reminder for `{self.slot_label}`**.",
-            )
-        self.db.upsert_user(self.user_id, day_tips=tips)
         embed, _, _ = _build_day_editor_embed(self.db, self.user_id, self.day_num)
         await edit_or_send_modal_response(
             interaction,
@@ -598,8 +667,11 @@ class EditDayTipModal(_OwnerScopedModal):
         await handle_ui_error(self.db, interaction, error, source="EditDayTipModal")
 
 
+_MAX_BACKUP_JSON_BYTES = 512 * 1024
+
+
 def build_user_backup_json(user: dict[str, Any]) -> str:
-    """Serialize a user's timetable, custom bell schedule, and day tips as re-importable JSON."""
+    """Serialize a user's timetable, custom bell schedule, and day tips as re-importable JSON (<= 512 KB)."""
     cycle_days = user.get("cycle_days") or {}
     day_nums = [int(k) for k in cycle_days.keys() if str(k).isdigit()]
     tpl_len = int(((user.get("raw_class_template") or {}).get("cycle_length")) or 0)
@@ -615,7 +687,8 @@ def build_user_backup_json(user: dict[str, Any]) -> str:
         "day_tips": user.get("day_tips") or {},
     }
     template = user.get("raw_class_template") or {}
-    if template.get("elective_groups") and template.get("grid"):
+    has_elective_grid = bool(template.get("elective_groups") and template.get("grid"))
+    if has_elective_grid:
         # Keep the editable class grid as well as the resolved timetable for older readers.
         payload["grid"] = template["grid"]
         payload["elective_groups"] = template["elective_groups"]
@@ -626,7 +699,28 @@ def build_user_backup_json(user: dict[str, Any]) -> str:
             k: v for k, v in payload["day_tips"].items()
             if not matches_auto_tip(v, cycle_days.get(k) or [])
         }
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    pretty = json.dumps(payload, ensure_ascii=False, indent=2)
+    if len(pretty.encode("utf-8")) <= _MAX_BACKUP_JSON_BYTES:
+        return pretty
+    # Strip unchanged default subjects and fall back to compact JSON to preserve 512 KB re-importability
+    compact_payload = dict(payload)
+    custom_subjects = {
+        k: v
+        for k, v in (payload.get("subjects") or {}).items()
+        if not isinstance(v, dict)
+        or DEFAULT_SUBJECTS.get(str(k).upper()) is None
+        or v.get("name") != DEFAULT_SUBJECTS[str(k).upper()].get("name")
+        or v.get("emoji") != DEFAULT_SUBJECTS[str(k).upper()].get("emoji")
+    }
+    compact_payload["subjects"] = custom_subjects
+    compact = json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":"))
+    if len(compact.encode("utf-8")) <= _MAX_BACKUP_JSON_BYTES:
+        return compact
+    if has_elective_grid:
+        # grid + elective_groups + selected_electives + personal_lesson_edits reconstructs cycle_days losslessly
+        compact_payload.pop("cycle_days", None)
+        return json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":"))
+    return compact
 
 
 class CustomBellModal(_OwnerScopedModal):
@@ -676,16 +770,6 @@ class CustomBellModal(_OwnerScopedModal):
         from ui_setup import SetupDashboardView
 
         lang = _user_lang(self.db, self.user_id)
-        user = self.db.get_user(self.user_id)
-        if user is None:
-            await interaction.response.send_message(
-                tr(lang, "請先匯入課表後再設定鐘點哦！", "Please import your timetable before editing bell times!"),
-                ephemeral=True,
-            )
-            return
-        if self._source != (editor_context(user), user.get("bell_schedule") or {}):
-            await reject_stale_edit(interaction, lang)
-            return
         try:
             reg_map = parse_bell_periods_text(self.regular_input.value, lang=lang)
             if not reg_map:
@@ -704,14 +788,43 @@ class CustomBellModal(_OwnerScopedModal):
             )
             return
 
-        bell = build_bell_schedule_from_periods(reg_map, cmp_map or None)
-        raw_tpl = dict(user.get("raw_class_template") or {})
-        if raw_tpl:
-            raw_tpl["bell_schedule"] = bell
-            raw_tpl["bell_from_source"] = True
-            self.db.upsert_user(self.user_id, bell_schedule=bell, raw_class_template=raw_tpl)
-        else:
-            self.db.upsert_user(self.user_id, bell_schedule=bell)
+        status = "ok"
+        bell: dict[str, Any] = {}
+        with self.db.transaction():
+            user = self.db.get_user(self.user_id)
+            if user is None:
+                status = "missing"
+            elif self._source != (editor_context(user), user.get("bell_schedule") or {}):
+                status = "stale"
+            else:
+                old_bell = user.get("bell_schedule") or {}
+                bell = build_bell_schedule_from_periods(reg_map, cmp_map or None)
+                # Preserve unchanged regular/compressed extra metadata (dismissal_hm, sections, labels, summary_note)
+                old_reg = old_bell.get("regular") if isinstance(old_bell.get("regular"), dict) else {}
+                old_reg_p = {str(k): str(v) for k, v in (old_reg.get("periods") or {}).items()}
+                if old_reg_p and old_reg_p == reg_map:
+                    bell["regular"] = copy.deepcopy(old_reg)
+                old_cmp = old_bell.get("compressed") if isinstance(old_bell.get("compressed"), dict) else {}
+                old_cmp_p = {str(k): str(v) for k, v in (old_cmp.get("periods") or {}).items()}
+                if cmp_map and old_cmp_p and old_cmp_p == cmp_map:
+                    bell["compressed"] = copy.deepcopy(old_cmp)
+                raw_tpl = dict(user.get("raw_class_template") or {})
+                if raw_tpl:
+                    raw_tpl["bell_schedule"] = bell
+                    raw_tpl["bell_from_source"] = True
+                    self.db.upsert_user(self.user_id, bell_schedule=bell, raw_class_template=raw_tpl)
+                else:
+                    self.db.upsert_user(self.user_id, bell_schedule=bell)
+
+        if status == "missing":
+            await interaction.response.send_message(
+                tr(lang, "請先匯入課表後再設定鐘點哦！", "Please import your timetable before editing bell times!"),
+                ephemeral=True,
+            )
+            return
+        if status == "stale":
+            await reject_stale_edit(interaction, lang)
+            return
 
         reg_p = bell["regular"]["periods"]
         sorted_reg = sorted(reg_p.items(), key=lambda x: int(x[0]))
