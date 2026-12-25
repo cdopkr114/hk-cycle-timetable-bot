@@ -460,6 +460,61 @@ class TimetableDB:
         finally:
             lock.release()
 
+    def find_directory_school_by_site(self, site_key: str) -> dict[str, Any] | None:
+        """Find an existing non-user-submitted directory school matching *site_key* in offline_config.directory_site."""
+        sk = (site_key or "").strip()
+        if not sk:
+            return None
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM schools WHERE {self._DIR_EXCLUDE_SQL} AND offline_config_json LIKE ?",
+                (f'%"{sk}"%',),
+            ).fetchall()
+            for r in rows:
+                sch = self._row_to_school(r)
+                if sch is None:
+                    continue
+                off_cfg = sch.get("offline_config") or {}
+                if (
+                    isinstance(off_cfg, dict)
+                    and not off_cfg.get("user_submitted_ics")
+                    and off_cfg.get("directory_site") == sk
+                ):
+                    return sch
+            return None
+
+    _PRIVATE_SCHOOL_PREFIXES: tuple[str, ...] = (
+        "offline-", "weekly-", "oddeven-", "fork-", "pack-", "usr-",
+    )
+
+    def _cleanup_orphan_private_school_unlocked(self, cur: sqlite3.Cursor, school_key: str | None) -> int:
+        """Delete a private non-directory school row once no user, share code, or managed class references it."""
+        skey = (school_key or "").strip()
+        if not skey or skey == "demo-example-school" or skey.startswith("snap-"):
+            return 0
+        s_row = cur.execute(
+            "SELECT offline_config_json FROM schools WHERE school_key = ?",
+            (skey,),
+        ).fetchone()
+        if s_row is None:
+            return 0
+        off_cfg = _json_loads(s_row["offline_config_json"], {})
+        if isinstance(off_cfg, dict) and off_cfg.get("directory_source"):
+            return 0
+        is_private = skey.startswith(self._PRIVATE_SCHOOL_PREFIXES) or bool(
+            isinstance(off_cfg, dict) and off_cfg.get("user_submitted_ics")
+        )
+        if not is_private:
+            return 0
+        if cur.execute("SELECT 1 FROM users WHERE school_key = ? LIMIT 1", (skey,)).fetchone() is not None:
+            return 0
+        if cur.execute("SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1", (skey,)).fetchone() is not None:
+            return 0
+        if cur.execute("SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1", (skey,)).fetchone() is not None:
+            return 0
+        cur.execute("DELETE FROM schools WHERE school_key = ?", (skey,))
+        return cur.rowcount
+
     def get_school(self, school_key: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
@@ -666,6 +721,7 @@ class TimetableDB:
         "AND school_key NOT LIKE 'weekly-%' "
         "AND school_key NOT LIKE 'oddeven-%' "
         "AND school_key NOT LIKE 'pack-%' "
+        "AND school_key NOT LIKE 'usr-%' "
         "AND school_key != 'demo-example-school' "
         "AND offline_config_json NOT LIKE '%\"user_submitted_ics\":true%'"
     )
@@ -940,6 +996,13 @@ class TimetableDB:
                 now,
             ),
         )
+        prev_sk = existing["school_key"] if existing is not None else None
+        if prev_sk and prev_sk != resolved_school_key:
+            gc_cur = self._conn.cursor()
+            try:
+                self._cleanup_orphan_private_school_unlocked(gc_cur, prev_sk)
+            finally:
+                gc_cur.close()
         return self._row_to_user(
             self._conn.execute("SELECT * FROM users WHERE discord_user_id = ?", (uid,)).fetchone()
         )  # type: ignore[return-value]
@@ -1416,19 +1479,24 @@ class TimetableDB:
         ref_now = now_dt or datetime.now(timezone.utc)
         if ref_now.tzinfo is None:
             ref_now = ref_now.replace(tzinfo=timezone.utc)
-        with self.transaction():
-            rows = self._conn.execute("SELECT code, expires_at FROM share_codes").fetchall()
+        with self.transaction() as cur:
+            rows = cur.execute("SELECT code, school_key, expires_at FROM share_codes").fetchall()
             expired_codes: list[str] = []
+            cand_schools: set[str] = set()
             for r in rows:
                 exp_dt = _parse_utc_dt(r["expires_at"])
                 if exp_dt is None or exp_dt <= ref_now:
                     expired_codes.append(r["code"])
+                    if r["school_key"]:
+                        cand_schools.add(str(r["school_key"]))
             if not expired_codes:
                 return 0
-            self._conn.executemany(
+            cur.executemany(
                 "DELETE FROM share_codes WHERE code = ?",
                 [(c,) for c in expired_codes],
             )
+            for skey in cand_schools:
+                self._cleanup_orphan_private_school_unlocked(cur, skey)
             return len(expired_codes)
 
     # ---------- B2C2B Managed Classes ----------
@@ -1629,6 +1697,8 @@ class TimetableDB:
                     uid,
                 ),
             )
+            if row["school_key"] and row["school_key"] != next_sk:
+                self._cleanup_orphan_private_school_unlocked(cur, str(row["school_key"]))
             return self._row_to_managed_class(
                 self._conn.execute("SELECT * FROM managed_classes WHERE class_id = ?", (cid,)).fetchone()
             )
@@ -1681,19 +1751,9 @@ class TimetableDB:
             )
             detached = cur.rowcount
             cur.execute("DELETE FROM managed_classes WHERE class_id = ? AND manager_user_id = ?", (cid, uid))
-            # Garbage-collect unreferenced pack-* school rows so disbanded imports never accumulate
-            if mc_school_key.startswith("pack-"):
-                s_row = cur.execute(
-                    "SELECT offline_config_json FROM schools WHERE school_key = ?",
-                    (mc_school_key,),
-                ).fetchone()
-                off_cfg = _json_loads(s_row["offline_config_json"], {}) if s_row else {}
-                if s_row is not None and not (isinstance(off_cfg, dict) and off_cfg.get("directory_source")):
-                    used = cur.execute("SELECT 1 FROM users WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
-                    shared = cur.execute("SELECT 1 FROM share_codes WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
-                    managed = cur.execute("SELECT 1 FROM managed_classes WHERE school_key = ? LIMIT 1", (mc_school_key,)).fetchone()
-                    if used is None and shared is None and managed is None:
-                        cur.execute("DELETE FROM schools WHERE school_key = ?", (mc_school_key,))
+            # Garbage-collect unreferenced private school rows so disbanded classes never accumulate orphans
+            if mc_school_key:
+                self._cleanup_orphan_private_school_unlocked(cur, mc_school_key)
             return {"detached_members": detached}
 
     def bind_user_to_managed_class(
@@ -1851,10 +1911,12 @@ class TimetableDB:
                 deleted_codes = cur.rowcount
 
             # 2. Prune remaining expired / malformed share codes (other users) using Python UTC parsing
-            sc_rows = cur.execute("SELECT code, expires_at FROM share_codes").fetchall()
+            sc_rows = cur.execute("SELECT code, school_key, expires_at FROM share_codes").fetchall()
             for sr in sc_rows:
                 exp_dt = _parse_utc_dt(sr["expires_at"])
                 if exp_dt is None or exp_dt < now_utc:
+                    if sr["school_key"]:
+                        cand_schools.add(str(sr["school_key"]))
                     cur.execute("DELETE FROM share_codes WHERE code = ?", (sr["code"],))
 
             legacy_cols = {r["name"] for r in cur.execute("PRAGMA table_info(ai_usage_log)")}

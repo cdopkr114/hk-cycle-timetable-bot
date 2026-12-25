@@ -120,7 +120,15 @@ def _normalize_edb_url(raw_web: str) -> tuple[str, str, str] | None:
         netloc = f"{netloc}:{port}"
     norm_path = parsed.path.rstrip("/")
     norm_url = urllib.parse.urlunsplit(("https", netloc, parsed.path, parsed.query, ""))
-    return norm_url, host, norm_path.lower()
+    # Preserve case-sensitive paths and non-tracking query parameters in dedup key
+    kept_q = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in ("fbclid", "gclid", "mc_cid", "mc_eid")
+    ]
+    q_key = urllib.parse.urlencode(sorted(kept_q)) if kept_q else ""
+    dedup_path = f"{norm_path}?{q_key}" if q_key else norm_path
+    return norm_url, host, dedup_path
 
 
 def fetch_edb_school_entries(level_filter: str = "all") -> list[dict[str, str]]:
@@ -247,6 +255,10 @@ def _resolve_directory_school_key(db: TimetableDB, entry: dict[str, str], info: 
         cand_key = site_key
 
     existing = db.get_school(cand_key)
+    if existing is None:
+        by_site = db.find_directory_school_by_site(site_key)
+        if by_site is not None:
+            return by_site["school_key"], by_site
     if existing is not None:
         ex_off = existing.get("offline_config") or {}
         ex_host = _normalize_opt_out_host(existing.get("calendar_page_url") or "")
@@ -285,6 +297,24 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
         merged_off["directory_source"] = "ics_cycle"
         if entry.get("level"):
             merged_off["school_level"] = entry.get("level", "")
+        next_events_url = info["events_ics_url"]
+        next_event_ranges = list(info["event_ranges"] or [])
+        last_err = ""
+        if (
+            existing
+            and existing.get("events_ics_url")
+            and not next_events_url
+            and info.get("events_probe_failed")
+            and existing.get("cycle_ics_url") == info["cycle_ics_url"]
+        ):
+            # Transient events-feed failure during directory rescan: keep existing events URL & cached events
+            next_events_url = existing["events_ics_url"]
+            old_evs = list(existing.get("cache_events") or [])
+            seen_ev = {(e.get("start"), e.get("end"), e.get("summary")) for e in old_evs}
+            next_event_ranges = old_evs + [
+                e for e in next_event_ranges if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev
+            ]
+            last_err = "events_feed_unavailable"
         db.upsert_school(
             school_key=s_key,
             name=keep_name,
@@ -292,17 +322,17 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             calendar_mode="ics",
             calendar_page_url=info["calendar_page_url"],
             cycle_ics_url=info["cycle_ics_url"],
-            events_ics_url=info["events_ics_url"],
+            events_ics_url=next_events_url,
             cycle_length=info["cycle_length"],
             offline_config=merged_off,
         )
         db.update_school_cache(
             s_key,
             cycle_days=info["cycle_days"],
-            event_ranges=info["event_ranges"],
+            event_ranges=next_event_ranges,
             synced_at_ts=now_local.timestamp(),
             synced_at_local=now_local.strftime("%Y-%m-%d %H:%M HKT"),
-            last_error="",
+            last_error=last_err,
         )
         return s_key
 

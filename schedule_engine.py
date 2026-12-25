@@ -287,14 +287,17 @@ def discover_school_ics(
         )
 
     probed: list[tuple[str, list[dict[str, str]], dict[str, int]]] = []
+    probe_failed = False
     for cand_url in candidates[:4]:
         cand_to = _remaining_timeout(6, min_needed=1.0)
         if cand_to is None:
+            probe_failed = True
             break
         try:
             feed = safe_fetch_text(cand_url, timeout=cand_to, max_bytes=MAX_ICS_BYTES, is_excluded=is_excluded)
             evs = _parse_complete_calendar(feed.body)
         except Exception:
+            probe_failed = True
             continue
         c_days = _extract_cycle_days_from_events(evs)
         # Guard against event-only calendars that happen to contain 1-2 stray "Day 1" events
@@ -367,6 +370,7 @@ def discover_school_ics(
         "calendar_page_url": final_url,
         "cycle_ics_url": cycle_ics_url,
         "events_ics_url": events_ics_url,
+        "events_probe_failed": bool(probe_failed and not events_ics_url),
         "cycle_length": max(2, cycle_len),
         "cycle_days_count": len(best_cycle_days),
         "events_count": len(best_event_ranges),

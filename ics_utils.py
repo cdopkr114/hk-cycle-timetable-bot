@@ -1385,13 +1385,27 @@ def _find_calendar_pdf_links(
 
 
 def make_school_key(identifier: str) -> str:
-    raw = (identifier or "").strip().lower()
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    raw = (identifier or "").strip()
+    canonical = raw
     try:
         parsed = urllib.parse.urlsplit(raw)
-        host = (parsed.hostname or raw).lower()
+        if parsed.scheme and parsed.hostname:
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname.strip().lower().rstrip(".")
+            netloc = f"[{host}]" if ":" in host else host
+            port = parsed.port
+            if port is not None and not (
+                (scheme in ("https", "webcals") and port == 443)
+                or (scheme in ("http", "webcal") and port == 80)
+            ):
+                netloc = f"{netloc}:{port}"
+            canonical = urllib.parse.urlunsplit((scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+        else:
+            host = raw.lower()
+            canonical = raw
     except ValueError:
-        host = raw
+        host = raw.lower()
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
     host_slug = re.sub(r"[^a-z0-9]+", "-", host).strip("-")[:24] or "school"
     if any(host_slug == p.rstrip("-") or host_slug.startswith(p) for p in _RESERVED_SCHOOL_KEY_PREFIXES):
         host_slug = f"sch-{host_slug}"[:24].rstrip("-")

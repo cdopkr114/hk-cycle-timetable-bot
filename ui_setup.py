@@ -666,7 +666,27 @@ class WebsiteIcsModal(_ProfileChangeModal):
         )
 
     def _bind_school(self, info: dict[str, Any], custom_name: str) -> None:
-        existing_sch = self.db.get_school(info["school_key"])
+        target_key = info["school_key"]
+        existing_sch = self.db.get_school(target_key)
+        # Never let a user binding overwrite a shared/directory school with a different cycle or events feed
+        if existing_sch is not None:
+            ex_cyc = (existing_sch.get("cycle_ics_url") or "").strip()
+            ex_ev = (existing_sch.get("events_ics_url") or "").strip()
+            new_cyc = (info.get("cycle_ics_url") or "").strip()
+            new_ev = (info.get("events_ics_url") or "").strip()
+            cycle_conflict = bool(ex_cyc and new_cyc and ex_cyc != new_cyc)
+            events_conflict = bool(new_ev and ex_ev != new_ev)
+            is_shared = self.db.is_school_shared_or_directory(target_key, exclude_user_id=self.user_id)
+            if cycle_conflict or (is_shared and events_conflict):
+                target_key = f"usr-{make_school_key(f'{new_cyc}\n{new_ev}')}"
+                existing_sch = self.db.get_school(target_key)
+                if existing_sch is not None and (
+                    (existing_sch.get("cycle_ics_url") or "").strip() != new_cyc
+                    or (existing_sch.get("events_ics_url") or "").strip() != new_ev
+                ):
+                    target_key = f"usr-{secrets.token_hex(6)}"
+                    existing_sch = None
+
         if existing_sch is not None:
             display_name = existing_sch.get("name") or custom_name or info["name_hint"]
             short_name = existing_sch.get("short_name") or custom_name or display_name[:18]
@@ -674,7 +694,7 @@ class WebsiteIcsModal(_ProfileChangeModal):
             cal_page_url = existing_sch.get("calendar_page_url") or info["calendar_page_url"]
             cyc_url = info["cycle_ics_url"] or existing_sch.get("cycle_ics_url") or ""
             ev_url = info["events_ics_url"] or existing_sch.get("events_ics_url") or ""
-            saved_cycle_len = int(info["cycle_length"] or existing_sch.get("cycle_length") or 6)
+            saved_cycle_len = max(int(info["cycle_length"] or 0), int(existing_sch.get("cycle_length") or 0)) or 6
             ex_mode = existing_sch.get("calendar_mode") or "ics"
             if ex_mode == "hybrid":
                 saved_mode = "hybrid"
@@ -705,7 +725,7 @@ class WebsiteIcsModal(_ProfileChangeModal):
             saved_mode = "ics"
             merged_events = info["event_ranges"]
         school = self.db.upsert_school(
-            school_key=info["school_key"],
+            school_key=target_key,
             name=display_name,
             short_name=short_name,
             calendar_mode=saved_mode,
@@ -716,7 +736,7 @@ class WebsiteIcsModal(_ProfileChangeModal):
             offline_config=off_cfg_to_save,
         )
         self.db.update_school_cache(
-            info["school_key"],
+            target_key,
             cycle_days=info["cycle_days"] or (existing_sch.get("cache_cycle_days") if existing_sch else {}) or {},
             event_ranges=merged_events,
             synced_at_ts=get_local_now().timestamp(),
@@ -857,9 +877,7 @@ class OfflineCalendarModal(_ProfileChangeModal):
         s_name = self.school_name.value.strip()
         try:
             with current_profile(self.db, self.user_id, self._revision):
-                school_key = f"offline-{make_school_key(f'{self.user_id}:{s_name}')}"
-                if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-                    school_key = f"{school_key}-{secrets.token_hex(3)}"
+                school_key = f"offline-{secrets.token_hex(6)}"
 
                 self.db.upsert_school(
                     school_key=school_key,
@@ -992,9 +1010,7 @@ class OddEvenCalendarModal(_ProfileChangeModal):
         s_name = self.school_name.value.strip()
         try:
             with current_profile(self.db, self.user_id, self._revision):
-                school_key = f"oddeven-{make_school_key(f'{self.user_id}:{s_name}')}"
-                if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-                    school_key = f"{school_key}-{secrets.token_hex(3)}"
+                school_key = f"oddeven-{secrets.token_hex(6)}"
 
                 self.db.upsert_school(
                     school_key=school_key,
@@ -1101,9 +1117,7 @@ class WeeklyCalendarModal(_ProfileChangeModal):
         s_name = self.school_name.value.strip()
         try:
             with current_profile(self.db, self.user_id, self._revision):
-                school_key = f"weekly-{make_school_key(f'{self.user_id}:{s_name}')}"
-                if self.db.is_school_shared_or_directory(school_key, exclude_user_id=self.user_id):
-                    school_key = f"{school_key}-{secrets.token_hex(3)}"
+                school_key = f"weekly-{secrets.token_hex(6)}"
 
                 self.db.upsert_school(
                     school_key=school_key,
@@ -2108,10 +2122,7 @@ class EditOfflineEventsModal(_OwnerScopedModal):
             off_cfg.pop("directory_source", None)
             off_cfg.pop("directory_site", None)
             off_cfg.setdefault("_calendar_origin", school["school_key"])
-            orig_skey = school["school_key"]
-            target_key = f"fork-{make_school_key(f'{self.user_id}:{orig_skey}')}"
-            if self.db.is_school_shared_or_directory(target_key, exclude_user_id=self.user_id):
-                target_key = f"{target_key}-{secrets.token_hex(3)}"
+            target_key = f"fork-{secrets.token_hex(6)}"
             self.db.upsert_school(
                 school_key=target_key,
                 name=school["name"],
