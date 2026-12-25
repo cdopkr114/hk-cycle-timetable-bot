@@ -294,12 +294,16 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
         if existing and existing.get("calendar_mode") == "hybrid" and existing.get("cycle_ics_url"):
             return None
         merged_off = dict(prev_off)
+        merged_off.pop("cycle_length_placeholder", None)
+        merged_off.pop("calendar_mode", None)
+        merged_off["cycle_length"] = info["cycle_length"]
         merged_off["directory_source"] = "ics_cycle"
         if entry.get("level"):
             merged_off["school_level"] = entry.get("level", "")
         next_events_url = info["events_ics_url"]
         next_event_ranges = list(info["event_ranges"] or [])
-        last_err = ""
+        next_ext_events: Any = info.get("external_events")
+        last_err = "partial_rrule_unsupported" if info.get("has_incomplete_rrule") else ""
         if (
             existing
             and existing.get("events_ics_url")
@@ -318,6 +322,7 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             next_event_ranges = old_evs + [
                 e for e in next_event_ranges if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev
             ]
+            next_ext_events = existing.get("cache_external_events")
             last_err = "events_feed_unavailable"
         db.upsert_school(
             school_key=s_key,
@@ -330,6 +335,9 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             cycle_length=info["cycle_length"],
             offline_config=merged_off,
         )
+        cache_extra: dict[str, Any] = {}
+        if next_ext_events is not None:
+            cache_extra["external_events"] = next_ext_events
         db.update_school_cache(
             s_key,
             cycle_days=info["cycle_days"],
@@ -337,6 +345,7 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             synced_at_ts=now_local.timestamp(),
             synced_at_local=now_local.strftime("%Y-%m-%d %H:%M HKT"),
             last_error=last_err,
+            **cache_extra,
         )
         return s_key
 
@@ -375,13 +384,15 @@ def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str],
             cycle_length=c_len,
             offline_config=off_cfg,
         )
+        ev_list = list(info.get("event_ranges") or [])
         db.update_school_cache(
             s_key,
             cycle_days=(existing or {}).get("cache_cycle_days", {}) if mode == "odd_even" else {},
-            event_ranges=info.get("event_ranges") or [],
+            event_ranges=ev_list,
+            external_events=ev_list,
             synced_at_ts=now_local.timestamp(),
             synced_at_local=now_local.strftime("%Y-%m-%d %H:%M HKT"),
-            last_error="",
+            last_error="partial_rrule_unsupported" if info.get("has_incomplete_rrule") else "",
         )
         return s_key
 

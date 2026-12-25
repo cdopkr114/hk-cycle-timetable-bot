@@ -181,6 +181,8 @@ def discover_school_ics(
                     "events_count": len(ev_ranges),
                     "cycle_days": {},
                     "event_ranges": ev_ranges,
+                    "external_events": list(ev_ranges),
+                    "has_incomplete_rrule": bool(rrule_warn_by_url.get(ev_url)),
                 }
             raise ValueError(
                 "已成功讀取該 `.ics` 日曆檔，但裡面沒有標註 `Day 1–N` 循環日；"
@@ -202,6 +204,7 @@ def discover_school_ics(
             "events_count": len(inline_events),
             "cycle_days": cycle_days,
             "event_ranges": inline_events,
+            "external_events": [],
         }
 
     candidates = _extract_candidate_ics_urls(final_url, body)
@@ -287,6 +290,7 @@ def discover_school_ics(
         )
 
     probed: list[tuple[str, list[dict[str, str]], dict[str, int]]] = []
+    rrule_warn_by_url: dict[str, bool] = {}
     probe_failed = False
     for cand_url in candidates[:4]:
         cand_to = _remaining_timeout(6, min_needed=1.0)
@@ -295,7 +299,9 @@ def discover_school_ics(
             break
         try:
             feed = safe_fetch_text(cand_url, timeout=cand_to, max_bytes=MAX_ICS_BYTES, is_excluded=is_excluded)
-            evs = _parse_complete_calendar(feed.body)
+            rrule_warns: list[str] = []
+            evs = _parse_complete_calendar(feed.body, incomplete_rules=rrule_warns)
+            rrule_warn_by_url[cand_url] = bool(rrule_warns)
         except Exception:
             probe_failed = True
             continue
@@ -331,6 +337,8 @@ def discover_school_ics(
                     "events_count": len(ev_ranges),
                     "cycle_days": {},
                     "event_ranges": ev_ranges,
+                    "external_events": list(ev_ranges),
+                    "has_incomplete_rrule": bool(rrule_warn_by_url.get(ev_url)),
                 }
             raise ValueError(
                 f"已成功讀取貴校公開日曆（共 `{total_events}` 條活動／假期），但該日曆沒有標註 `Day 1–N` 循環日。"
@@ -343,12 +351,14 @@ def discover_school_ics(
     events_ics_url = ""
     inline_ev_ranges = _build_event_ranges(cycle_raw_evs, exclude_pure_cycle_markers=True)
     other_entries = [item for item in probed if item[0] != cycle_ics_url and item[1]]
+    external_ev_ranges: list[dict[str, Any]] = []
     if other_entries:
         # Prefer school-specific event feeds over Google's generic public holiday feed when both exist
         school_specific = [item for item in other_entries if "holiday%40group.v.calendar.google.com" not in item[0].lower()]
         pick_pool = school_specific or other_entries
         events_ics_url, raw_evs, _ = max(pick_pool, key=lambda x: len(x[1]))
         ext_ranges = _build_event_ranges(raw_evs)
+        external_ev_ranges = list(ext_ranges)
         seen_ev = {(e["start"], e["end"], e["summary"]) for e in ext_ranges}
         best_event_ranges = list(ext_ranges) + [
             e for e in inline_ev_ranges if (e["start"], e["end"], e["summary"]) not in seen_ev
@@ -376,6 +386,10 @@ def discover_school_ics(
         "events_count": len(best_event_ranges),
         "cycle_days": best_cycle_days,
         "event_ranges": best_event_ranges,
+        "external_events": external_ev_ranges,
+        "has_incomplete_rrule": bool(
+            rrule_warn_by_url.get(cycle_ics_url) or (events_ics_url and rrule_warn_by_url.get(events_ics_url))
+        ),
     }
 
 
@@ -462,16 +476,23 @@ def _localize_sync_error(raw_err: str, lang: str) -> str:
     return txt[:160]
 
 
-def _parse_complete_calendar(body: str) -> list[dict[str, str]]:
+def _parse_complete_calendar(
+    body: str, *, incomplete_rules: list[str] | None = None
+) -> list[dict[str, str]]:
     upper = body.upper()
     if ("BEGIN:VCALENDAR" not in upper[:2000] or "END:VCALENDAR" not in upper
             or upper.count("BEGIN:VEVENT") != upper.count("END:VEVENT")):
         raise ValueError("目標連結未回傳完整的 iCalendar (.ics) 資料")
-    return parse_ics_events(body)
+    return parse_ics_events(body, incomplete_rules=incomplete_rules)
 
 
-def _fetch_calendar_events(url: str) -> list[dict[str, str]]:
-    return _parse_complete_calendar(safe_fetch_text(url, max_bytes=MAX_ICS_BYTES).body)
+def _fetch_calendar_events(
+    url: str, *, incomplete_rules: list[str] | None = None
+) -> list[dict[str, str]]:
+    return _parse_complete_calendar(
+        safe_fetch_text(url, max_bytes=MAX_ICS_BYTES).body,
+        incomplete_rules=incomplete_rules,
+    )
 
 
 def _merge_calendar_events(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -487,6 +508,7 @@ def _merge_calendar_events(*groups: list[dict[str, Any]]) -> list[dict[str, Any]
 
 
 _PARTIAL_REFRESH = "events_feed_unavailable"
+_PARTIAL_RRULE = "partial_rrule_unsupported"
 
 
 def _calendar_result(school: dict[str, Any] | None, lang: str) -> dict[str, Any]:
@@ -509,10 +531,13 @@ def _calendar_result(school: dict[str, Any] | None, lang: str) -> dict[str, Any]
             }[mode]
     elif mode in ("ics", "hybrid") and not row.get("cycle_ics_url"):
         error = tr(lang, "尚未設定循環日 .ics 連結", "Cycle-day .ics URL not configured")
-    partial = error == _PARTIAL_REFRESH
-    if partial:
+    partial = error in (_PARTIAL_REFRESH, _PARTIAL_RRULE)
+    if error == _PARTIAL_REFRESH:
         error = tr(lang, "循環日已更新，活動源暫時無法連線，部分活動可能未更新。",
                    "Cycle days updated. The events feed was unavailable and some events may be out of date.")
+    elif error == _PARTIAL_RRULE:
+        error = tr(lang, "校曆已更新，但包含少量未支援的重複規則，部分活動可能未完整展開。",
+                   "Calendar updated, but some events used unsupported recurrence rules and may be incomplete.")
     return {
         "synced_at_ts": row.get("synced_at_ts", 0),
         "synced_at_local": label or tr(lang, "尚未同步成功", "Not synced yet"),
@@ -553,10 +578,11 @@ def sync_school_calendar(
         events: list[dict[str, Any]] = []
         next_ext_events: Any = None
         next_cycle_len: int | None = None
+        rrule_warnings: list[str] = []
         error = ""
         try:
             if cycle_url:
-                cycle_events = _fetch_calendar_events(cycle_url)
+                cycle_events = _fetch_calendar_events(cycle_url, incomplete_rules=rrule_warnings)
                 days = _extract_cycle_days_from_events(cycle_events)
                 if not days:
                     raise ValueError("日曆沒有可辨識的循環日，已沿用上次的校曆。")
@@ -566,7 +592,10 @@ def sync_school_calendar(
                 events = _build_event_ranges(cycle_events, exclude_pure_cycle_markers=True)
             if events_url and events_url != cycle_url:
                 try:
-                    external = _build_event_ranges(_fetch_calendar_events(events_url), exclude_pure_cycle_markers=True)
+                    external = _build_event_ranges(
+                        _fetch_calendar_events(events_url, incomplete_rules=rrule_warnings),
+                        exclude_pure_cycle_markers=True,
+                    )
                     next_ext_events = external
                 except (SSRFBlockedError, FetchBlockedError, ValueError, OSError):
                     if not cycle_url:
@@ -577,6 +606,8 @@ def sync_school_calendar(
                     external = list(cached_ext) if cached_ext is not None else list(school["cache_events"])
                     next_ext_events = cached_ext
                 events = _merge_calendar_events(external, events)
+            if not error and rrule_warnings:
+                error = _PARTIAL_RRULE
             synced_at = now_ts
             label = get_local_now().strftime("%Y-%m-%d %H:%M HKT")
         except (SSRFBlockedError, FetchBlockedError, ValueError, OSError) as err:

@@ -28,6 +28,7 @@ from schedule_engine import format_date_spans
 from ssrf_guard import SSRFBlockedError, validate_public_https_url
 from timetable_parser import (
     _normalize_group_key,
+    build_elective_option_entries,
     match_elective_choices,
     parse_ai_json_timetable,
     resolve_template_with_electives,
@@ -60,30 +61,79 @@ def _migrate_personal_lesson_edits(
     tpl: dict[str, Any],
     selected: dict[str, str],
 ) -> dict[str, dict[str, str]]:
-    """Preserve personal elective room/teacher overrides that still match the synced template slot & chosen option."""
+    """Preserve personal elective room/teacher overrides within the same class/group, remapping reordered option IDs."""
     if not existing:
         return {}
-    old_edits = (existing.get("raw_class_template") or {}).get("personal_lesson_edits")
+    old_tpl = existing.get("raw_class_template") or {}
+    old_edits = old_tpl.get("personal_lesson_edits")
     if not isinstance(old_edits, dict) or not old_edits:
         return {}
     elective_groups = tpl.get("elective_groups") or {}
     if not elective_groups or not selected:
         return {}
     norm_selected = {_normalize_group_key(k): str(v).strip().upper() for k, v in selected.items() if str(v).strip()}
+
+    # Build option entry lists per normalized group so we match the exact identity rules of match_elective_choices
+    old_group_entries: dict[str, list[dict[str, str]]] = {
+        _normalize_group_key(str(gk_raw)): build_elective_option_entries(opts)
+        for gk_raw, opts in (old_tpl.get("elective_groups") or {}).items()
+    }
+    new_group_entries: dict[str, list[dict[str, str]]] = {
+        _normalize_group_key(str(gk_raw)): build_elective_option_entries(opts)
+        for gk_raw, opts in elective_groups.items()
+    }
+
+    def _resolve_mapped_option_id(gk: str, old_opt_upper: str) -> str:
+        old_entries = old_group_entries.get(gk) or []
+        new_entries = new_group_entries.get(gk) or []
+        old_ent = next((e for e in old_entries if e["option_id"].upper() == old_opt_upper), None)
+        if old_ent is None:
+            return old_opt_upper
+        same_subject = [e for e in new_entries if e["subject"] == old_ent["subject"]]
+        for keys in (("teacher", "room"), ("teacher",), ("room",)):
+            if not any(old_ent[k] for k in keys):
+                continue
+            matches = [e for e in same_subject if all(e[k] == old_ent[k] for k in keys)]
+            if len(matches) == 1:
+                return matches[0]["option_id"].upper()
+        if len(same_subject) == 1:
+            return same_subject[0]["option_id"].upper()
+        same_id = next((e for e in same_subject if e["option_id"].upper() == old_opt_upper), None)
+        return same_id["option_id"].upper() if same_id is not None else ""
+
+    old_slot_group: dict[str, str] = {}
+    old_grid = old_tpl.get("grid") or {}
+    old_group_keys = set(old_group_entries.keys())
+    for dk, items in old_grid.items():
+        for item in items or []:
+            gk = _normalize_group_key(str(item.get("subject") or ""))
+            if gk in old_group_keys:
+                old_slot_group[f"{dk}:{int(item.get('period', -1))}"] = gk
+
     grid = tpl.get("grid") or tpl.get("cycle_days") or {}
-    slot_to_option: dict[str, str] = {}
+    slot_to_info: dict[str, tuple[str, str]] = {}
     for dk, items in grid.items():
         for item in items or []:
             gk = _normalize_group_key(str(item.get("subject") or ""))
             if gk in norm_selected:
-                slot_to_option[f"{dk}:{int(item.get('period', -1))}"] = norm_selected[gk]
+                slot_to_info[f"{dk}:{int(item.get('period', -1))}"] = (gk, norm_selected[gk])
+
     kept: dict[str, dict[str, str]] = {}
     for slot_key, edit in old_edits.items():
         if not isinstance(edit, dict):
             continue
-        expected_opt = slot_to_option.get(str(slot_key))
-        if expected_opt and str(edit.get("option") or "").strip().upper() == expected_opt:
-            kept[str(slot_key)] = {
+        sk = str(slot_key)
+        target_info = slot_to_info.get(sk)
+        if not target_info:
+            continue
+        target_gk, expected_opt = target_info
+        prev_gk = old_slot_group.get(sk)
+        if prev_gk is not None and prev_gk != target_gk:
+            continue
+        old_opt = str(edit.get("option") or "").strip().upper()
+        mapped_opt = _resolve_mapped_option_id(target_gk, old_opt)
+        if mapped_opt == expected_opt:
+            kept[sk] = {
                 "option": expected_opt,
                 "teacher": str(edit.get("teacher") or ""),
                 "room": str(edit.get("room") or ""),
@@ -92,11 +142,14 @@ def _migrate_personal_lesson_edits(
 
 
 def _serialize_class_pack_bounded(pack: dict[str, Any]) -> str:
-    """Serialize portable class pack JSON (pretty when small, compact if needed, bounded by 512 KB)."""
+    """Serialize portable class pack JSON (pretty when small, compact if needed, strictly <= 512 KB)."""
     pretty = json.dumps(pack, ensure_ascii=False, indent=2)
     if len(pretty.encode("utf-8")) <= _MAX_CLASS_PACK_BYTES:
         return pretty
-    return json.dumps(pack, ensure_ascii=False, separators=(",", ":"))
+    compact = json.dumps(pack, ensure_ascii=False, separators=(",", ":"))
+    if len(compact.encode("utf-8")) > _MAX_CLASS_PACK_BYTES:
+        raise ValueError("班別部署包超過 512 KB 上限，請先精簡備註或欄位後再匯出。")
+    return compact
 
 
 def _public_template(raw: dict[str, Any]) -> dict[str, Any]:
@@ -246,7 +299,11 @@ def sync_member_to_class(
         tpl = deepcopy(cls.get("template") or {})
         elective_groups = tpl.get("elective_groups") or {}
         selected = match_elective_choices(elective_groups, existing)
-        personal_edits = _migrate_personal_lesson_edits(existing, tpl, selected)
+        personal_edits = (
+            _migrate_personal_lesson_edits(existing, tpl, selected)
+            if (not school_changed and not class_changed)
+            else {}
+        )
         if personal_edits:
             tpl["personal_lesson_edits"] = personal_edits
         resolved = resolve_template_with_electives(tpl, selected)
@@ -677,11 +734,15 @@ def _validate_class_calibration(
         if out["anchor_date"] or raw_day is not None or out.get("anchor_week"):
             raise ValueError("`class_calibration` 在固定星期制模式僅支援停課日期，不可設循環基準日。")
     elif calendar_mode in ("ics", "hybrid", "offline", "snapshot") and not has_anchor_week:
-        if out.get("anchor_week") and raw_day is None:
+        if out.get("anchor_week"):
             raise ValueError("`class_calibration.anchor_week` 僅適用於單雙周校曆模式。")
     elif calendar_mode == "odd_even" or has_anchor_week:
         if raw_day is not None and not (1 <= raw_day <= 10):
             raise ValueError("`class_calibration.anchor_day` 在單雙周模式下必須為 1 到 10。")
+        if raw_day is not None and out.get("anchor_week"):
+            expected_wk = "A" if raw_day <= 5 else "B"
+            if expected_wk != out["anchor_week"]:
+                raise ValueError("`class_calibration.anchor_day` 與 `anchor_week` 單雙周不一致。")
 
     raw_note = raw_cal.get("note", "")
     if raw_note is not None and not isinstance(raw_note, str):

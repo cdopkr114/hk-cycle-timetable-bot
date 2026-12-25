@@ -2011,6 +2011,18 @@ class TimetableDB:
                     )
                     deleted_snapshots += cur.rowcount
 
+            # 3b. Remove any linkable per-user snapshot adoption records (keeping aggregate adopt_count intact)
+            all_snap_ids = [r["snapshot_id"] for r in cur.execute("SELECT snapshot_id FROM calendar_snapshots").fetchall()]
+            if all_snap_ids:
+                user_hashes = [
+                    (sid, hashlib.sha256(f"{sid}:{uid}".encode("utf-8")).hexdigest())
+                    for sid in all_snap_ids
+                ]
+                cur.executemany(
+                    "DELETE FROM calendar_snapshot_adoptions WHERE snapshot_id = ? AND user_hash = ?",
+                    user_hashes,
+                )
+
             # 4. Garbage-collect ONLY candidate non-directory schools formerly tied to this user
             cleaned_schools = 0
             for skey in cand_schools:

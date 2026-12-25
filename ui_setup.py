@@ -15,6 +15,7 @@ Mobile-first ephemeral Discord UI components for /setup and /calibrate:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -33,7 +34,7 @@ from calendar_parser import (
     get_calendar_ai_conversion_prompt,
     validate_calendar_json_with_weekday_crosscheck,
 )
-from class_sync_service import strip_personal_template_fields
+from class_sync_service import _migrate_personal_lesson_edits, strip_personal_template_fields
 from db import CooldownManager, TimetableDB, atomic, infer_academic_year
 from hk_holidays import (
     build_auto_day_reminders,
@@ -240,6 +241,7 @@ def apply_template_to_user(
     template: dict[str, Any],
     *,
     school_key: str | None = None,
+    default_language: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """
     Save an imported template to user profile.
@@ -310,6 +312,7 @@ def apply_template_to_user(
         raw_class_template=stored_template,
         day_tips=merged_tips,
         clear_calibration=school_changed,
+        language=(default_language if (existing is None and default_language) else None),
     )
     return user_rec, needs_picker
 
@@ -477,8 +480,18 @@ class ElectivePickerView(discord.ui.View):
         )
 
     def _save_selection(self, existing: dict[str, Any]) -> dict[str, Any]:
+        # Preserve import_nonce and still-valid personal_lesson_edits from the verified stored template
+        existing_tpl = (existing or {}).get("raw_class_template") or {}
+        base_tpl = dict(self.template)
+        if existing_tpl.get("import_nonce") and "import_nonce" not in base_tpl:
+            base_tpl["import_nonce"] = existing_tpl["import_nonce"]
+        filtered_edits = _migrate_personal_lesson_edits(existing, base_tpl, self.selected)
+        if filtered_edits:
+            base_tpl["personal_lesson_edits"] = filtered_edits
+        else:
+            base_tpl.pop("personal_lesson_edits", None)
         # A reminder cleared since import must not come back from the old grid.
-        resolved = resolve_template_with_electives({**self.template, "day_tips": {}}, self.selected)
+        resolved = resolve_template_with_electives({**base_tpl, "day_tips": {}}, self.selected)
         keep_bell = (existing or {}).get("bell_schedule") or resolved["bell_schedule"]
         merged_tips = dict(resolved["day_tips"])
         if existing:
@@ -489,7 +502,7 @@ class ElectivePickerView(discord.ui.View):
                     continue
                 if not matches_auto_tip(tip_clean, old_days.get(str(dk)) or []):
                     merged_tips[str(dk)] = tip_clean
-        stored_tpl = {**self.template, "selected_electives": dict(self.selected)}
+        stored_tpl = {**base_tpl, "selected_electives": dict(self.selected)}
         self.db.upsert_user(
             self.user_id,
             class_name=resolved["class_name"],
@@ -671,17 +684,26 @@ class WebsiteIcsModal(_ProfileChangeModal):
     def _bind_school(self, info: dict[str, Any], custom_name: str) -> None:
         target_key = info["school_key"]
         existing_sch = self.db.get_school(target_key)
-        # Never let a user binding overwrite a shared/directory school with a different cycle or events feed
+        # Never let a user binding overwrite or re-mode a shared/directory school with changed feed URLs
         if existing_sch is not None:
             ex_cyc = (existing_sch.get("cycle_ics_url") or "").strip()
             ex_ev = (existing_sch.get("events_ics_url") or "").strip()
+            ex_mode_chk = existing_sch.get("calendar_mode") or "ics"
             new_cyc = (info.get("cycle_ics_url") or "").strip()
             new_ev = (info.get("events_ics_url") or "").strip()
+            effective_cyc = new_cyc or ex_cyc
+            effective_ev = new_ev or ex_ev
             cycle_conflict = bool(ex_cyc and new_cyc and ex_cyc != new_cyc)
-            events_conflict = bool(new_ev and ex_ev != new_ev)
             is_shared = self.db.is_school_shared_or_directory(target_key, exclude_user_id=self.user_id)
-            if cycle_conflict or (is_shared and events_conflict):
-                target_key = f"usr-{make_school_key(f'{new_cyc}\n{new_ev}')}"
+            shared_feed_change = is_shared and (
+                (effective_cyc, effective_ev) != (ex_cyc, ex_ev)
+                or (bool(new_cyc) and ex_mode_chk not in ("ics", "hybrid"))
+            )
+            if cycle_conflict or shared_feed_change:
+                pair_digest = hashlib.sha256(
+                    json.dumps([new_cyc, new_ev], ensure_ascii=False).encode("utf-8")
+                ).hexdigest()[:12]
+                target_key = "usr-" + pair_digest
                 existing_sch = self.db.get_school(target_key)
                 if existing_sch is not None and (
                     (existing_sch.get("cycle_ics_url") or "").strip() != new_cyc
@@ -690,6 +712,8 @@ class WebsiteIcsModal(_ProfileChangeModal):
                     target_key = f"usr-{secrets.token_hex(6)}"
                     existing_sch = None
 
+        next_ext_events: Any
+        last_err = "partial_rrule_unsupported" if info.get("has_incomplete_rrule") else ""
         if existing_sch is not None:
             display_name = existing_sch.get("name") or custom_name or info["name_hint"]
             short_name = existing_sch.get("short_name") or custom_name or display_name[:18]
@@ -705,18 +729,31 @@ class WebsiteIcsModal(_ProfileChangeModal):
                 saved_mode = ex_mode
             else:
                 saved_mode = "ics" if cyc_url else ex_mode
-            # Preserve existing events_ics_url cached events instead of wiping 30+ entries with 1 inline event
-            existing_evs = list(existing_sch.get("cache_events") or [])
+            # Prefer isolated external events cache when retaining an existing events_ics_url
             new_evs = list(info["event_ranges"] or [])
-            if existing_evs and existing_sch.get("events_ics_url") and (
+            if existing_sch.get("events_ics_url") and (
                 not info["events_ics_url"] and cyc_url == existing_sch.get("cycle_ics_url")
             ):
+                cached_ext = existing_sch.get("cache_external_events")
+                existing_evs = (
+                    list(cached_ext)
+                    if cached_ext is not None
+                    else list(existing_sch.get("cache_events") or [])
+                )
                 seen_ev_keys = {(e.get("start"), e.get("end"), e.get("summary")) for e in existing_evs}
                 merged_events = existing_evs + [
                     e for e in new_evs if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev_keys
                 ]
+                next_ext_events = cached_ext
+                if info.get("events_probe_failed"):
+                    last_err = "events_feed_unavailable"
             else:
                 merged_events = new_evs
+                next_ext_events = (
+                    list(info["external_events"])
+                    if "external_events" in info
+                    else (None if ev_url else [])
+                )
         else:
             display_name = custom_name or info["name_hint"]
             short_name = custom_name or display_name[:18]
@@ -727,6 +764,11 @@ class WebsiteIcsModal(_ProfileChangeModal):
             saved_cycle_len = info["cycle_length"]
             saved_mode = "ics"
             merged_events = info["event_ranges"]
+            next_ext_events = (
+                list(info["external_events"])
+                if "external_events" in info
+                else (None if ev_url else [])
+            )
         school = self.db.upsert_school(
             school_key=target_key,
             name=display_name,
@@ -744,7 +786,8 @@ class WebsiteIcsModal(_ProfileChangeModal):
             event_ranges=merged_events,
             synced_at_ts=get_local_now().timestamp(),
             synced_at_local=get_local_now().strftime("%Y-%m-%d %H:%M HKT"),
-            last_error="",
+            last_error=last_err,
+            external_events=next_ext_events,
         )
         self.db.leave_managed_class(self.user_id)
         self.db.upsert_user(self.user_id, school_key=school["school_key"], clear_calibration=True)
@@ -1160,8 +1203,15 @@ class WeeklyCalendarModal(_ProfileChangeModal):
 
 
 class ShareCodeRedeemModal(_ProfileChangeModal):
-    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
-        lang = _user_lang(db, user_id)
+    def __init__(
+        self,
+        db: TimetableDB,
+        cooldowns: CooldownManager,
+        user_id: str,
+        *,
+        lang_override: str | None = None,
+    ) -> None:
+        lang = _user_lang(db, user_id, fallback_lang=lang_override)
         super().__init__(db=db, user_id=user_id, title=tr(lang, "🔗 輸入同班 10 秒分享碼", "🔗 Redeem Classmate Share Code")[:45])
         self.cooldowns = cooldowns
         self.lang = lang
@@ -1179,13 +1229,13 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
         )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        lang = _user_lang(self.db, self.user_id)
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
         raw_code = self.code_input.value.strip()
         if raw_code.upper().startswith("CLS-"):
             from class_sync_service import join_managed_class
 
             try:
-                joined = self._apply_if_current(join_managed_class, raw_code)
+                joined = self._apply_if_current(join_managed_class, raw_code, default_language=lang)
             except StaleProfileError:
                 await reject_stale_edit(interaction, lang)
                 return
@@ -1241,13 +1291,15 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                 )
             return
 
-        def redeem(db: TimetableDB, uid: str) -> tuple[dict[str, Any], dict[str, Any], bool] | None:
+        def redeem(db: TimetableDB, uid: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool] | None:
             code = db.redeem_share_code(raw_code)
             if code is None:
                 return None
             tpl = code["payload"].get("template") or {}
-            _, picker = apply_template_to_user(db, uid, tpl, school_key=code["school_key"] or None)
-            return code, tpl, picker
+            user_rec, picker = apply_template_to_user(
+                db, uid, tpl, school_key=code["school_key"] or None, default_language=lang
+            )
+            return code, tpl, user_rec, picker
 
         try:
             redeemed = self._apply_if_current(redeem)
@@ -1265,7 +1317,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
             )
             return
 
-        redeemed, template, needs_picker = redeemed
+        redeemed, template, user_rec, needs_picker = redeemed
 
         if needs_picker:
             await edit_or_send_modal_response(
@@ -1278,7 +1330,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                     "👇 Choose **your own electives** below and tap Confirm:",
                 ),
                 embed=None,
-                view=ElectivePickerView(self.db, self.user_id, template, self.cooldowns),
+                view=ElectivePickerView(self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
             )
         else:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -1343,7 +1395,7 @@ class PasteAiJsonModal(_ProfileChangeModal):
 
         template = parsed["template"]
         try:
-            _, needs_picker = self._apply_if_current(apply_template_to_user, template)
+            user_rec, needs_picker = self._apply_if_current(apply_template_to_user, template)
         except StaleProfileError:
             await reject_stale_edit(interaction, lang)
             return
@@ -1356,7 +1408,7 @@ class PasteAiJsonModal(_ProfileChangeModal):
                     "✅ **Timetable JSON validated!**\n👇 Elective groups detected — pick your personal electives below:",
                 ),
                 embed=None,
-                view=ElectivePickerView(self.db, self.user_id, template, self.cooldowns),
+                view=ElectivePickerView(self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
             )
         else:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -1409,10 +1461,12 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
             )
         )
 
-    async def _save_upload(self, interaction: discord.Interaction, template: dict[str, Any]) -> bool | None:
+    async def _save_upload(
+        self, interaction: discord.Interaction, template: dict[str, Any]
+    ) -> tuple[dict[str, Any], bool] | None:
         try:
-            _, needs_picker = self._apply_if_current(apply_template_to_user, template)
-            return needs_picker
+            user_rec, needs_picker = self._apply_if_current(apply_template_to_user, template)
+            return user_rec, needs_picker
         except StaleProfileError:
             await _finish_deferred_response(
                 interaction,
@@ -1492,9 +1546,10 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 )
                 return
             tpl = parsed["template"]
-            needs_picker = await self._save_upload(interaction, tpl)
-            if needs_picker is None:
+            saved_upload = await self._save_upload(interaction, tpl)
+            if saved_upload is None:
                 return
+            user_rec, needs_picker = saved_upload
             if needs_picker:
                 await _finish_deferred_response(
                     interaction,
@@ -1504,7 +1559,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         "✅ **Timetable JSON imported!**\n👇 Elective groups detected — pick your personal electives below:",
                     ),
                     embed=None,
-                    view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns),
+                    view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
                 )
             else:
                 embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -1567,9 +1622,10 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
             return
 
         tpl = parsed["template"]
-        needs_picker = await self._save_upload(interaction, tpl)
-        if needs_picker is None:
+        saved_upload = await self._save_upload(interaction, tpl)
+        if saved_upload is None:
             return
+        user_rec, needs_picker = saved_upload
         warns = [to_zh_hans(w) if lang == "zh-Hans" else w for w in (parsed.get("warnings") or [])]
         warn_txt = ("\n⚠️ " + "\n⚠️ ".join(warns)) if warns else ""
         if needs_picker:
@@ -1583,7 +1639,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                     "👇 Pick your personal electives below:",
                 ),
                 embed=None,
-                view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns),
+                view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
             )
         else:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -3102,7 +3158,7 @@ class PersonalMenuView(_OwnerScopedSubMenu):
                 "🎯 Select your personal electives below (per-period special room overrides are preserved):",
             ),
             embed=None,
-            view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns),
+            view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns, source_user=user),
         )
 
     async def _on_dm_push(self, interaction: discord.Interaction) -> None:
@@ -3293,7 +3349,9 @@ class MoreMenuView(_OwnerScopedSubMenu):
         self.add_item(back_btn)
 
     async def _on_redeem(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(
+            ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id, lang_override=self.lang)
+        )
 
     async def _on_share_bot(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
@@ -3375,7 +3433,19 @@ class MoreMenuView(_OwnerScopedSubMenu):
                 ephemeral=True,
             )
             return
-        raw_json = build_user_backup_json(user)
+        try:
+            raw_json = build_user_backup_json(user)
+        except ValueError as err:
+            err_s = to_zh_hans(str(err)) if lang == "zh-Hans" else str(err)
+            await interaction.response.send_message(
+                tr(
+                    lang,
+                    f"⚠️ 無法匯出備份：{err_s}",
+                    "⚠️ Cannot export backup: the timetable backup exceeds the `512 KB` import limit. Please shorten overly long notes first.",
+                ),
+                ephemeral=True,
+            )
+            return
         safe_cls = re.sub(r"[^A-Za-z0-9_-]+", "_", str(user.get("class_name") or "my"))[:20] or "my"
         buf = io.BytesIO(raw_json.encode("utf-8"))
         await interaction.response.send_message(
@@ -3593,7 +3663,9 @@ class SetupDashboardView(discord.ui.View):
         )
 
     async def _on_quick_redeem(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(
+            ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id, lang_override=self.lang)
+        )
 
     async def _on_open_more_hub(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)

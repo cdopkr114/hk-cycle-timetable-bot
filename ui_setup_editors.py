@@ -27,6 +27,7 @@ from schedule_engine import format_cycle_slot_label
 from timetable_parser import (
     _normalize_group_key,
     build_bell_schedule_from_periods,
+    build_elective_option_entries,
     format_bell_periods_text,
     parse_bell_periods_text,
 )
@@ -67,7 +68,19 @@ def _sync_raw_template_lesson(
         sel_map = raw_tpl.get("selected_electives") or {}
         slot_gk = _normalize_group_key(str(day_rows[idx].get("subject") or ""))
         matched_sel = next((str(v) for k, v in sel_map.items() if _normalize_group_key(k) == slot_gk), "")
-        sel_subj = matched_sel.split("#", 1)[0].strip().upper()
+        raw_group_opts = next(
+            (opts for k, opts in elec_groups.items() if _normalize_group_key(k) == slot_gk),
+            [],
+        )
+        matched_entry = next(
+            (e for e in build_elective_option_entries(raw_group_opts) if e["option_id"].upper() == matched_sel.upper()),
+            None,
+        )
+        sel_subj = (
+            matched_entry["subject"].strip().upper()
+            if matched_entry is not None
+            else matched_sel.split("#", 1)[0].strip().upper()
+        )
         if sel_subj and str(new_entry.get("subject") or "").strip().upper() == sel_subj:
             edits = dict(raw_tpl.get("personal_lesson_edits") or {})
             edits[f"{day_key}:{period_num}"] = {
@@ -719,7 +732,9 @@ def build_user_backup_json(user: dict[str, Any]) -> str:
     if has_elective_grid:
         # grid + elective_groups + selected_electives + personal_lesson_edits reconstructs cycle_days losslessly
         compact_payload.pop("cycle_days", None)
-        return json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":"))
+        compact = json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":"))
+    if len(compact.encode("utf-8")) > _MAX_BACKUP_JSON_BYTES:
+        raise ValueError("個人課表備份超過 512 KB 上限，請先精簡備註或欄位後再匯出。")
     return compact
 
 

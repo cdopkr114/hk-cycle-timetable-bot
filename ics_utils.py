@@ -500,7 +500,7 @@ def _apply_duration_to_source(
 
 
 def _year_weekno_dates(y: int, weeknos: list[int], wkst_wd: int) -> list[date]:
-    """Expand RFC 5545 BYWEEKNO values for year *y* using week-start *wkst_wd*."""
+    """Expand RFC 5545 BYWEEKNO values for ISO-style week year *y* (including cross-year week days)."""
     if not (1 <= y <= 9999):
         return []
     jan4 = date(y, 1, 4)
@@ -516,11 +516,11 @@ def _year_weekno_dates(y: int, weeknos: list[int], wkst_wd: int) -> list[date]:
         resolved = wn if wn > 0 else (num_weeks + 1 + wn)
         if not (1 <= resolved <= num_weeks):
             continue
-        w_start = wk1_start + timedelta(days=(resolved - 1) * 7)
+        w_start_ord = wk1_start.toordinal() + (resolved - 1) * 7
         for off in range(7):
-            cand = w_start + timedelta(days=off)
-            if cand.year == y:
-                out.add(cand)
+            ord_val = w_start_ord + off
+            if 1 <= ord_val <= date.max.toordinal():
+                out.add(date.fromordinal(ord_val))
     return sorted(out)
 
 
@@ -539,7 +539,11 @@ def _year_yearday_dates(y: int, yeardays: list[int]) -> list[date]:
 
 
 _SUPPORTED_RRULE_KEYS: frozenset[str] = frozenset(
-    {"FREQ", "INTERVAL", "COUNT", "UNTIL", "BYDAY", "BYMONTH", "BYMONTHDAY", "BYWEEKNO", "BYYEARDAY", "BYSETPOS", "WKST"}
+    {
+        "FREQ", "INTERVAL", "COUNT", "UNTIL", "BYDAY", "BYMONTH", "BYMONTHDAY",
+        "BYWEEKNO", "BYYEARDAY", "BYSETPOS", "WKST", "BYHOUR", "BYMINUTE", "BYSECOND",
+        "RSCALE", "SKIP",
+    }
 )
 
 
@@ -622,6 +626,26 @@ def _expand_rrule_dates(
     unsupported_keys = sorted(k for k in parts if k and k not in _SUPPORTED_RRULE_KEYS)
     if unsupported_keys:
         raise ValueError(f"Unsupported RRULE parameter(s): {', '.join(unsupported_keys)}")
+    if "RSCALE" in parts and parts["RSCALE"] != "GREGORIAN":
+        raise ValueError(f"Unsupported RRULE RSCALE: {parts['RSCALE']}")
+    if "SKIP" in parts and parts["SKIP"] != "OMIT":
+        raise ValueError(f"Unsupported RRULE SKIP: {parts['SKIP']}")
+    # Allow single-value BYHOUR/BYMINUTE/BYSECOND matching DTSTART wall-clock (common in Outlook/Google exports);
+    # reject multi-value or mismatched sub-day expansion that cannot be represented accurately here.
+    for sub_key, expected_val in (
+        ("BYHOUR", start_dt.hour if start_dt is not None else None),
+        ("BYMINUTE", start_dt.minute if start_dt is not None else None),
+        ("BYSECOND", start_dt.second if start_dt is not None else None),
+    ):
+        if sub_key in parts:
+            raw_vals = [tok.strip() for tok in parts[sub_key].split(",") if tok.strip()]
+            if (
+                expected_val is None
+                or len(raw_vals) != 1
+                or not raw_vals[0].isdigit()
+                or int(raw_vals[0]) != expected_val
+            ):
+                raise ValueError(f"Unsupported RRULE sub-day modifier: {sub_key}={parts[sub_key]}")
     freq = parts.get("FREQ", "")
     if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
         return [start_d]
@@ -696,19 +720,23 @@ def _expand_rrule_dates(
         return True
 
     def _positioned(candidates: list[date]) -> list[date]:
+        valid = [c for c in candidates if start_dt is None or _is_existent_local_time(c, start_dt)]
         if not positions:
-            return candidates
-        return sorted({candidates[p - 1 if p > 0 else p] for p in positions if abs(p) <= len(candidates)})
+            return valid
+        return sorted({valid[p - 1 if p > 0 else p] for p in positions if abs(p) <= len(valid)})
 
     wkst_wd = _BYDAY_MAP.get(parts.get("WKST", "MO"), 0)
 
     emitted_total = 0
+    seen_emitted: set[date] = set()
     results: list[date] = []
     start_time_of_day = start_dt.timetz() if start_dt is not None else None
 
     def _emit(cand: date) -> bool:
         nonlocal emitted_total
         if cand < start_d:
+            return True
+        if cand in seen_emitted:
             return True
         if cand > until_d or cand > win_end:
             return False
@@ -723,6 +751,7 @@ def _expand_rrule_dates(
             )
             if cand_dt > until_dt:
                 return False
+        seen_emitted.add(cand)
         emitted_total += 1
         if cand >= win_start:
             results.append(cand)
@@ -790,19 +819,29 @@ def _expand_rrule_dates(
         stop = False
         if count_limit is None and start_d < win_start:
             y += (win_start.year - y) // interval * interval
+            if byweekno and y > start_d.year:
+                y = max(start_d.year, y - interval)
+        end_year_limit = min(until_d.year + (1 if byweekno else 0), 9999)
         months_list = bymonth or (list(range(1, 13)) if bymonthday else [start_d.month])
-        while y <= min(until_d.year, 9999) and steps < 400 and not stop:
+        while y <= end_year_limit and steps < 400 and not stop:
             steps += 1
             if byweekno:
                 cands = _year_weekno_dates(y, byweekno, wkst_wd)
                 if byday_rules:
-                    allowed = set(_year_byday_candidates(y, byday_rules))
-                    cands = [c for c in cands if c in allowed]
+                    plain_wds = {wd for ord_v, wd in byday_rules if ord_v is None}
+                    ord_rules = [(ord_v, wd) for ord_v, wd in byday_rules if ord_v is not None]
+                    allowed_ord = set(_year_byday_candidates(y, ord_rules)) if ord_rules else set()
+                    cands = [c for c in cands if (c.weekday() in plain_wds or c in allowed_ord)]
                 cands = [c for c in cands if _filtered(c)]
             elif byyearday:
                 cands = _year_yearday_dates(y, byyearday)
                 if byday_rules:
-                    allowed = set(_year_byday_candidates(y, byday_rules))
+                    if bymonth:
+                        allowed: set[date] = set()
+                        for mo in bymonth:
+                            allowed.update(_month_rule_candidates(y, mo, start_d.day, byday_rules, []))
+                    else:
+                        allowed = set(_year_byday_candidates(y, byday_rules))
                     cands = [c for c in cands if c in allowed]
                 cands = [c for c in cands if _filtered(c)]
             elif byday_rules and not bymonth:
@@ -842,7 +881,12 @@ def _ics_instance_sort_ts(d: date, is_all_day: bool, dt: datetime | None) -> int
     return int(datetime(d.year, d.month, d.day, tzinfo=get_tz()).astimezone(timezone.utc).timestamp())
 
 
-def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict[str, str]]:
+def parse_ics_events(
+    raw_ics: str,
+    min_date_iso: str | None = None,
+    *,
+    incomplete_rules: list[str] | None = None,
+) -> list[dict[str, str]]:
     """Parse RFC 5545 iCalendar (.ics) text into inclusive date ranges [{start, end, summary}]."""
     today = datetime.now(get_tz()).date()
     try:
@@ -1039,8 +1083,11 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
     thisandfuture_rules: dict[str, list[dict[str, Any]]] = {}
     for ev in revisions.values():
         if ev["uid"] and ev["recurrence_id"] and ev["recurrence_meta"]:
-            overridden_instances.add((ev["uid"], ev["recurrence_id"]))
-            if ev.get("this_and_future"):
+            is_taf = bool(ev.get("this_and_future"))
+            # Non-cancelled THISANDFUTURE without SUMMARY lets master handle the anchor occurrence with inherited summary
+            if not (is_taf and ev["status"] != "CANCELLED" and not ev["summary"]):
+                overridden_instances.add((ev["uid"], ev["recurrence_id"]))
+            if is_taf:
                 rec_d, rec_all_day, rec_src_dt, rec_local_d = ev["recurrence_meta"]
                 taf_sort = _ics_instance_sort_ts(rec_local_d, rec_all_day, rec_src_dt)
                 is_cancel = ev["status"] == "CANCELLED"
@@ -1083,18 +1130,44 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
         # Collect candidate instances as (inst_key, occ_src_d, occ_all_day, occ_src_dt, period_spec)
         instances: dict[tuple[str, Any], tuple[date, bool, datetime | None, Any]] = {}
 
-        first_possible = _shift_date(win_start, 1 - max(span_days, 1))
+        taf_list = thisandfuture_rules.get(ev["uid"], []) if (ev["uid"] and not ev["recurrence_id"]) else []
+        max_eff_span = max([span_days] + [r["span"][0] for r in taf_list if r["has_explicit_span"]], default=span_days)
+        first_possible = _shift_date(win_start, 1 - max(max_eff_span, 1))
         for rd_d, rd_all_day, rd_src_dt, rd_pspec in ev["rdates"]:
             rd_loc_d = rd_src_dt.astimezone(get_tz()).date() if (rd_src_dt and not rd_all_day) else rd_d
             r_key = _ics_instance_key(rd_loc_d, rd_all_day, rd_src_dt)
-            instances[r_key] = (rd_d, rd_all_day, rd_src_dt, rd_pspec)
+            prev_inst = instances.get(r_key)
+            if prev_inst is None or (prev_inst[3] is None and rd_pspec is not None):
+                instances[r_key] = (rd_d, rd_all_day, rd_src_dt, rd_pspec)
 
         if ev["rrule"] and not ev["recurrence_id"]:
+            # Compute expansion window padding dynamically from actual THISANDFUTURE shifts
+            max_fwd_shift = 2
+            max_bwd_shift = 2
+            for rule in taf_list:
+                if rule["cancelled"]:
+                    continue
+                if rule["shift_td"] is not None:
+                    sd = int(rule["shift_td"].total_seconds() // 86400)
+                else:
+                    sd = int(rule["shift_days"])
+                if sd > 0:
+                    max_fwd_shift = max(max_fwd_shift, sd + 2)
+                elif sd < 0:
+                    max_bwd_shift = max(max_bwd_shift, abs(sd) + 2)
             # BYDAY and local clock times refer to DTSTART's timezone, including DST.
-            candidates = _expand_rrule_dates(
-                source_d, ev["rrule"], _shift_date(first_possible, -30), _shift_date(win_end, 30),
-                max_instances=_MAX_FEED_EVENTS + 1, start_dt=source_dt, vtz_map=vtz_map,
-            )
+            try:
+                candidates = _expand_rrule_dates(
+                    source_d, ev["rrule"],
+                    _shift_date(first_possible, -max_fwd_shift),
+                    _shift_date(win_end, max_bwd_shift),
+                    max_instances=_MAX_FEED_EVENTS + 1, start_dt=source_dt, vtz_map=vtz_map,
+                )
+            except ValueError as rrule_err:
+                if incomplete_rules is None:
+                    raise
+                incomplete_rules.append(str(rrule_err))
+                candidates = [source_d]
             for cand_d in candidates:
                 if source_dt is not None and not start_all_day:
                     try:
@@ -1114,9 +1187,7 @@ def parse_ics_events(raw_ics: str, min_date_iso: str | None = None) -> list[dict
         else:
             s_loc_d = source_dt.astimezone(get_tz()).date() if (source_dt and not start_all_day) else source_d
             s_key = _ics_instance_key(s_loc_d, start_all_day, source_dt)
-            instances[s_key] = (source_d, start_all_day, source_dt, None)
-
-        taf_list = thisandfuture_rules.get(ev["uid"], []) if (ev["uid"] and not ev["recurrence_id"]) else []
+            instances.setdefault(s_key, (source_d, start_all_day, source_dt, None))
         for inst_key, (occ_src_d, occ_all_day, occ_src_dt, p_spec) in instances.items():
             occ_loc_d = occ_src_dt.astimezone(get_tz()).date() if (occ_src_dt and not occ_all_day) else occ_src_d
             date_only_key = ("D", occ_loc_d.isoformat())
