@@ -499,15 +499,28 @@ def _apply_duration_to_source(
     return _local_inclusive_range_from_datetimes(start_dt, end_utc)
 
 
+def _week_year_start(y: int, wkst_wd: int) -> date:
+    jan4 = date(y, 1, 4)
+    return jan4 - timedelta(days=(jan4.weekday() - wkst_wd) % 7)
+
+
+def _week_year_for_date(d: date, wkst_wd: int) -> int:
+    """Return the ISO-style week year (respecting *wkst_wd*) to which calendar date *d* belongs."""
+    y = d.year
+    if y < 9999 and d >= _week_year_start(y + 1, wkst_wd):
+        return y + 1
+    if y > 1 and d < _week_year_start(y, wkst_wd):
+        return y - 1
+    return y
+
+
 def _year_weekno_dates(y: int, weeknos: list[int], wkst_wd: int) -> list[date]:
     """Expand RFC 5545 BYWEEKNO values for ISO-style week year *y* (including cross-year week days)."""
     if not (1 <= y <= 9999):
         return []
-    jan4 = date(y, 1, 4)
-    wk1_start = jan4 - timedelta(days=(jan4.weekday() - wkst_wd) % 7)
+    wk1_start = _week_year_start(y, wkst_wd)
     if y < 9999:
-        next_jan4 = date(y + 1, 1, 4)
-        next_wk1_start = next_jan4 - timedelta(days=(next_jan4.weekday() - wkst_wd) % 7)
+        next_wk1_start = _week_year_start(y + 1, wkst_wd)
         num_weeks = (next_wk1_start - wk1_start).days // 7
     else:
         num_weeks = 52
@@ -648,7 +661,7 @@ def _expand_rrule_dates(
                 raise ValueError(f"Unsupported RRULE sub-day modifier: {sub_key}={parts[sub_key]}")
     freq = parts.get("FREQ", "")
     if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
-        return [start_d]
+        raise ValueError(f"Unsupported RRULE frequency: {freq or '(missing)'}")
     if "BYWEEKNO" in parts and freq != "YEARLY":
         raise ValueError("RRULE BYWEEKNO is only valid with FREQ=YEARLY")
     try:
@@ -814,14 +827,18 @@ def _expand_rrule_dates(
             if y > min(until_d.year + 1, 9999):
                 break
     elif freq == "YEARLY":
-        y = start_d.year
+        base_y = _week_year_for_date(start_d, wkst_wd) if byweekno else start_d.year
+        y = base_y
         steps = 0
         stop = False
         if count_limit is None and start_d < win_start:
-            y += (win_start.year - y) // interval * interval
-            if byweekno and y > start_d.year:
-                y = max(start_d.year, y - interval)
-        end_year_limit = min(until_d.year + (1 if byweekno else 0), 9999)
+            target_start_y = _week_year_for_date(win_start, wkst_wd) if byweekno else win_start.year
+            if target_start_y > y:
+                y += (target_start_y - y) // interval * interval
+        end_year_limit = min(
+            max(until_d.year, _week_year_for_date(until_d, wkst_wd)) if byweekno else until_d.year,
+            9999,
+        )
         months_list = bymonth or (list(range(1, 13)) if bymonthday else [start_d.month])
         while y <= end_year_limit and steps < 400 and not stop:
             steps += 1

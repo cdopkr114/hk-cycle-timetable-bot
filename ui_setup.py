@@ -735,17 +735,13 @@ class WebsiteIcsModal(_ProfileChangeModal):
                 not info["events_ics_url"] and cyc_url == existing_sch.get("cycle_ics_url")
             ):
                 cached_ext = existing_sch.get("cache_external_events")
-                existing_evs = (
-                    list(cached_ext)
-                    if cached_ext is not None
-                    else list(existing_sch.get("cache_events") or [])
-                )
+                existing_evs = list(cached_ext) if cached_ext is not None else []
                 seen_ev_keys = {(e.get("start"), e.get("end"), e.get("summary")) for e in existing_evs}
                 merged_events = existing_evs + [
                     e for e in new_evs if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev_keys
                 ]
                 next_ext_events = cached_ext
-                if info.get("events_probe_failed"):
+                if info.get("events_probe_failed") or cached_ext is None:
                     last_err = "events_feed_unavailable"
             else:
                 merged_events = new_evs
@@ -3120,6 +3116,7 @@ class PersonalMenuView(_OwnerScopedSubMenu):
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
+        self.lang = lang
         has_timetable = bool(user and any((user.get("cycle_days") or {}).values()))
         has_electives = bool(has_timetable and ((user or {}).get("raw_class_template") or {}).get("elective_groups"))
 
@@ -3319,6 +3316,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
+        self.lang = lang
         has_timetable = bool(user and any((user.get("cycle_days") or {}).values()))
 
         redeem_btn = discord.ui.Button(label=tr(lang, "🔗 輸分享碼", "🔗 Redeem"), style=discord.ButtonStyle.success, row=0)
@@ -3349,8 +3347,9 @@ class MoreMenuView(_OwnerScopedSubMenu):
         self.add_item(back_btn)
 
     async def _on_redeem(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
         await interaction.response.send_modal(
-            ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id, lang_override=self.lang)
+            ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id, lang_override=lang)
         )
 
     async def _on_share_bot(self, interaction: discord.Interaction) -> None:

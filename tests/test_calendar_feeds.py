@@ -65,7 +65,7 @@ class FeedTests(unittest.TestCase):
     def test_partial_refresh_records_a_warning_and_preserves_known_events(self):
         self.db.upsert_school(school_key="s", calendar_mode="ics", events_ics_url="https://example.org/e.ics")
         self.db.update_school_cache("s", cycle_days={"2026-12-07": 2}, event_ranges=[self.old],
-                                    synced_at_ts=1.0, synced_at_local="old")
+                                    external_events=[self.old], synced_at_ts=1.0, synced_at_local="old")
         with patch("schedule_engine.safe_fetch_text", side_effect=[feed("Day 3"), FetchBlockedError("timeout", "timeout")]):
             res = sync_school_calendar(self.db, "s", force=True, lang="en")
         self.assertTrue(res["live_ok"])

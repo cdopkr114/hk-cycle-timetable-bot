@@ -22,7 +22,7 @@ from class_sync_service import (
 from db import CooldownManager, TimetableDB
 from ics_utils import parse_ics_events
 from scan_hk_schools import _save_discovered_school
-from schedule_engine import calibration_cycle_length, make_school_key, sync_school_calendar
+from schedule_engine import calibration_cycle_length, discover_school_ics, make_school_key, sync_school_calendar
 from ssrf_guard import SafeFetchResult
 from ui_setup import (
     ElectivePickerView,
@@ -839,6 +839,144 @@ class CrossReviewRegressionTests(unittest.TestCase):
             (snap_id, expected_hash),
         ).fetchone()[0]
         self.assertEqual(after_cnt, 0)
+
+    # ---------- Batch 6 final verification tests ----------
+    def test_b6_direct_events_only_ics_with_include_partial_succeeds(self) -> None:
+        ev_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            "BEGIN:VEVENT\r\nUID:picnic\r\nDTSTART;VALUE=DATE:20270201\r\nSUMMARY:School Picnic\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR"
+        )
+        url = "https://direct-ev.edu.hk/events.ics"
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch(
+                 "schedule_engine.safe_fetch_text",
+                 return_value=SafeFetchResult(url, 200, "text/calendar", ev_ics),
+             ):
+            info = discover_school_ics(url, include_partial=True)
+        self.assertEqual(info["source_type"], "ics_events")
+        self.assertEqual(info["events_ics_url"], url)
+        self.assertFalse(info["has_incomplete_rrule"])
+        self.assertEqual([e["summary"] for e in info["external_events"]], ["School Picnic"])
+
+    def test_b6_direct_ics_with_multivalue_byhour_keeps_cycle_days_and_flags_partial(self) -> None:
+        direct_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            "BEGIN:VEVENT\r\nUID:d1\r\nDTSTART;VALUE=DATE:20270104\r\nSUMMARY:Day 1\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:d2\r\nDTSTART;VALUE=DATE:20270105\r\nSUMMARY:Day 2\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:asm\r\nDTSTART;TZID=Asia/Hong_Kong:20270104T080000\r\n"
+            "RRULE:FREQ=WEEKLY;BYDAY=MO;BYHOUR=8,15\r\nSUMMARY:Assembly\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR"
+        )
+        url = "https://direct-cyc.edu.hk/cycle.ics"
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch(
+                 "schedule_engine.safe_fetch_text",
+                 return_value=SafeFetchResult(url, 200, "text/calendar", direct_ics),
+             ):
+            info = discover_school_ics(url)
+        self.assertEqual(info["source_type"], "ics_cycle")
+        self.assertEqual(info["cycle_days"], {"2027-01-04": 1, "2027-01-05": 2})
+        self.assertTrue(info["has_incomplete_rrule"])
+
+    def test_b6_legacy_null_external_cache_never_resurrects_revoked_cycle_holiday(self) -> None:
+        cyc_url = "https://legacy.edu.hk/cycle.ics"
+        ev_url = "https://legacy.edu.hk/events.ics"
+        s_key = make_school_key(cyc_url)
+        self.db.upsert_school(
+            school_key=s_key, name="Legacy", short_name="LG",
+            calendar_mode="ics", cycle_ics_url=cyc_url, events_ics_url=ev_url, cycle_length=6,
+        )
+        # Seed legacy migrated row: cache_events has mixed holiday, cache_external_events is NULL/None
+        self.db.update_school_cache(
+            s_key,
+            cycle_days={"2027-01-04": 1},
+            event_ranges=[{"start": "2027-01-05", "end": "2027-01-05", "summary": "Revoked Cycle Holiday", "tags": ["holiday"]}],
+            external_events=None,
+            synced_at_ts=1.0,
+            synced_at_local="old",
+        )
+        self.assertIsNone(self.db.get_school(s_key)["cache_external_events"])
+
+        cyc_v2 = (
+            "BEGIN:VCALENDAR\r\n"
+            "BEGIN:VEVENT\r\nUID:d1\r\nDTSTART;VALUE=DATE:20270104\r\nSUMMARY:Day 1\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR"
+        )
+
+        def _fetch(url: str, **kwargs):
+            if url == cyc_url:
+                return SafeFetchResult(url, 200, "text/calendar", cyc_v2)
+            raise OSError("events feed unavailable")
+
+        with patch("schedule_engine.safe_fetch_text", side_effect=_fetch):
+            res = sync_school_calendar(self.db, s_key, force=True)
+        self.assertTrue(res["live_ok"])
+        self.assertEqual(res["event_ranges"], [])
+        self.assertEqual(self.db.get_school(s_key)["last_error"], "events_feed_unavailable")
+
+    def test_b6_empty_external_events_feed_clears_stale_external_events(self) -> None:
+        html_page = (
+            "<html><title>Empty Ext School</title>"
+            "<a href='https://empty-ext.edu.hk/cycle.ics'>c</a>"
+            "<a href='https://empty-ext.edu.hk/events.ics'>e</a></html>"
+        )
+        cycle_ics = (
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20270104\r\nSUMMARY:Day 1\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20270105\r\nSUMMARY:Day 2\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR"
+        )
+        empty_ev_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR"
+        with patch("schedule_engine.validate_public_https_url", side_effect=lambda u, **kw: u), \
+             patch(
+                 "schedule_engine.safe_fetch_text",
+                 side_effect=[
+                     SafeFetchResult("https://empty-ext.edu.hk/cal", 200, "text/html", html_page),
+                     SafeFetchResult("https://empty-ext.edu.hk/cycle.ics", 200, "text/calendar", cycle_ics),
+                     SafeFetchResult("https://empty-ext.edu.hk/events.ics", 200, "text/calendar", empty_ev_ics),
+                 ],
+             ):
+            info = discover_school_ics("https://empty-ext.edu.hk/cal")
+        self.assertEqual(info["events_ics_url"], "https://empty-ext.edu.hk/events.ics")
+        self.assertEqual(info["external_events"], [])
+        self.assertFalse(info["events_probe_failed"])
+
+    def test_b6_byweekno_negative_starts_in_previous_week_year(self) -> None:
+        ics = (
+            "BEGIN:VCALENDAR\r\n"
+            "BEGIN:VEVENT\r\nUID:previous-week-year\r\nDTSTART;VALUE=DATE:20270103\r\n"
+            "RRULE:FREQ=YEARLY;BYWEEKNO=-1;BYDAY=SU;COUNT=2\r\nSUMMARY:Day 1\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR"
+        )
+        evs = parse_ics_events(ics, "2027-01-01")
+        self.assertEqual([e["start"] for e in evs], ["2027-01-03", "2028-01-02"])
+
+    def test_b6_more_menu_redeem_opens_modal_without_attribute_error(self) -> None:
+        async def _run() -> None:
+            self.db.upsert_user("9101", language="en")
+            view = MoreMenuView(self.db, self.cooldowns, "9101")
+            inter = _MockInter("9101")
+            await view._on_redeem(inter)
+            self.assertEqual(len(inter.response.modals), 1)
+            self.assertIsInstance(inter.response.modals[0], ShareCodeRedeemModal)
+            self.assertEqual(inter.response.modals[0].lang, "en")
+
+        asyncio.run(_run())
+
+    def test_b6_hourly_rrule_with_byminute_flags_incomplete_parse(self) -> None:
+        ics = (
+            "BEGIN:VCALENDAR\r\n"
+            "BEGIN:VEVENT\r\nUID:hourly-ev\r\nDTSTART:20270104T080000Z\r\n"
+            "RRULE:FREQ=HOURLY;INTERVAL=12;BYMINUTE=0;COUNT=6\r\nSUMMARY:School Event\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR"
+        )
+        with self.assertRaises(ValueError):
+            parse_ics_events(ics, "2027-01-01")
+        warns: list[str] = []
+        evs = parse_ics_events(ics, "2027-01-01", incomplete_rules=warns)
+        self.assertEqual(len(warns), 1)
+        self.assertEqual([e["start"] for e in evs], ["2027-01-04"])
 
 
 if __name__ == "__main__":

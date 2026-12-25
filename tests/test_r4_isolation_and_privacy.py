@@ -106,6 +106,7 @@ class IsolationAndPrivacyTests(unittest.IsolatedAsyncioTestCase):
             "cycle_length": 6,
             "cycle_days": {"2026-09-07": 1},
             "event_ranges": [ev_exam],
+            "external_events": [ev_exam],
         }
         skey = _save_discovered_school(self.db, "ics_cycle_ok", entry, info_first)
         self.assertIsNotNone(skey)

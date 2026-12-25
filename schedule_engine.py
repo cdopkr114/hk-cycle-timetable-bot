@@ -159,7 +159,8 @@ def discover_school_ics(
 
     # Case 1: URL directly returned an iCalendar feed
     if "BEGIN:VCALENDAR" in body[:2000].upper():
-        events = _parse_complete_calendar(body)
+        direct_warnings: list[str] = []
+        events = _parse_complete_calendar(body, incomplete_rules=direct_warnings)
         cycle_days = _extract_cycle_days_from_events(events)
         # Guard against event-only calendars containing 1-2 stray "Day 1" events
         if len(events) >= 10 and len(set(cycle_days.values())) < 2:
@@ -182,7 +183,7 @@ def discover_school_ics(
                     "cycle_days": {},
                     "event_ranges": ev_ranges,
                     "external_events": list(ev_ranges),
-                    "has_incomplete_rrule": bool(rrule_warn_by_url.get(ev_url)),
+                    "has_incomplete_rrule": bool(direct_warnings),
                 }
             raise ValueError(
                 "已成功讀取該 `.ics` 日曆檔，但裡面沒有標註 `Day 1–N` 循環日；"
@@ -205,6 +206,7 @@ def discover_school_ics(
             "cycle_days": cycle_days,
             "event_ranges": inline_events,
             "external_events": [],
+            "has_incomplete_rrule": bool(direct_warnings),
         }
 
     candidates = _extract_candidate_ics_urls(final_url, body)
@@ -350,12 +352,18 @@ def discover_school_ics(
     cycle_ics_url, cycle_raw_evs, best_cycle_days = max(cycle_entries, key=lambda x: len(x[2]))
     events_ics_url = ""
     inline_ev_ranges = _build_event_ranges(cycle_raw_evs, exclude_pure_cycle_markers=True)
-    other_entries = [item for item in probed if item[0] != cycle_ics_url and item[1]]
+    # Include successfully fetched empty secondary feeds so a cleared events feed overwrites stale events
+    other_entries = [item for item in probed if item[0] != cycle_ics_url]
     external_ev_ranges: list[dict[str, Any]] = []
     if other_entries:
+        non_empty_other = [item for item in other_entries if item[1]]
+        pool_base = non_empty_other or other_entries
         # Prefer school-specific event feeds over Google's generic public holiday feed when both exist
-        school_specific = [item for item in other_entries if "holiday%40group.v.calendar.google.com" not in item[0].lower()]
-        pick_pool = school_specific or other_entries
+        school_specific = [
+            item for item in pool_base
+            if "holiday%40group.v.calendar.google.com" not in item[0].lower()
+        ]
+        pick_pool = school_specific or pool_base
         events_ics_url, raw_evs, _ = max(pick_pool, key=lambda x: len(x[1]))
         ext_ranges = _build_event_ranges(raw_evs)
         external_ev_ranges = list(ext_ranges)
@@ -601,9 +609,10 @@ def sync_school_calendar(
                     if not cycle_url:
                         raise
                     error = _PARTIAL_REFRESH
-                    # Reuse ONLY the failed external feed's cached events (never resurrect revoked cycle-feed holidays)
+                    # Reuse ONLY an explicitly isolated external-events cache; never recycle an unknown
+                    # legacy mixed cache that could resurrect revoked cycle-feed holidays.
                     cached_ext = school.get("cache_external_events")
-                    external = list(cached_ext) if cached_ext is not None else list(school["cache_events"])
+                    external = list(cached_ext) if cached_ext is not None else []
                     next_ext_events = cached_ext
                 events = _merge_calendar_events(external, events)
             if not error and rrule_warnings:
