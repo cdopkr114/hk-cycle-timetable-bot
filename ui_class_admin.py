@@ -44,6 +44,8 @@ from ui_setup_common import (
     _OwnerScopedModal,
     _OwnerScopedSubMenu,
     _ProfileChangeModal,
+    StaleProfileError,
+    current_profile,
     decode_json_attachment,
     timetable_revision,
     _user_lang,
@@ -722,6 +724,9 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         self.role = role
         self.class_id = metrics["class_id"] if metrics else ""
 
+        self._member_revision = timetable_revision(db.get_user(self.user_id)) if role == "member" else None
+        self._join_code = metrics["join_code"] if role == "manager" and metrics else None
+
         if role == "manager" and metrics is not None:
             push_btn = discord.ui.Button(label=tr(lang, "📢 推送課表更新", "📢 Push Update"), style=discord.ButtonStyle.success, row=0)
             push_btn.callback = self._on_push_update  # type: ignore[method-assign]
@@ -810,9 +815,13 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         if cd_msg:
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
-        updated = self.db.rotate_managed_class_join_code(self.class_id, self.user_id)
+        with self.db.transaction():
+            cls = self.db.get_managed_class(self.class_id)
+            updated = None
+            if cls and self._join_code == cls["join_code"]:
+                updated = self.db.rotate_managed_class_join_code(self.class_id, self.user_id)
         if updated is None:
-            await interaction.response.send_message(tr(lang, "⚠️ 無權操作此班別。", "⚠️ Unauthorized."), ephemeral=True)
+            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
             return
         role, metrics = resolve_class_console_state(self.db, self.user_id)
         await interaction.response.edit_message(
@@ -864,22 +873,25 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
             view=ConfirmDisbandClassView(self.db, self.cooldowns, self.user_id, self.class_id),
         )
 
+    def _sync_current_member(self) -> dict[str, Any] | None:
+        if self._member_revision is None:
+            return None
+        try:
+            with current_profile(self.db, self.user_id, self._member_revision):
+                cls = self.db.get_managed_class(self.class_id)
+                return sync_member_to_class(self.db, self.user_id, cls) if cls else None
+        except StaleProfileError:
+            return None
+
     async def _on_member_sync(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_member_sync", 5.0, lang)
         if cd_msg:
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
-        cls = self.db.get_managed_class(self.class_id)
-        if cls is None:
-            await interaction.response.send_message(tr(lang, "⚠️ 該班別已解散。", "⚠️ This class has been disbanded."), ephemeral=True)
-            return
-        result = await asyncio.to_thread(sync_member_to_class, self.db, self.user_id, cls)
+        result = await asyncio.to_thread(self._sync_current_member)
         if result is None:
-            await interaction.response.send_message(
-                tr(lang, "⚠️ 班別已變更，請重新開啟 `/class`。", "⚠️ Membership changed. Please reopen `/class`."),
-                ephemeral=True,
-            )
+            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
             return
         version = result["user"]["synced_class_version"]
         role, metrics = resolve_class_console_state(self.db, self.user_id)
@@ -895,7 +907,14 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
 
     async def _on_member_leave(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
-        left = leave_managed_class_keep_personal(self.db, self.user_id, expected_class_id=self.class_id)
+        left = False
+        if self._member_revision is not None:
+            try:
+                with current_profile(self.db, self.user_id, self._member_revision):
+                    left = leave_managed_class_keep_personal(self.db, self.user_id, expected_class_id=self.class_id)
+            except StaleProfileError:
+                await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+                return
         if not left:
             await interaction.response.send_message(
                 tr(lang, "⚠️ 班別已變更或你是管理者，請重新開啟 `/class`。", "⚠️ Membership changed or you manage this class. Please reopen `/class`."),

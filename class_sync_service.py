@@ -335,8 +335,11 @@ def sync_member_to_class(
             tpl["personal_lesson_edits"] = personal_edits
         resolved = resolve_template_with_electives(tpl, selected)
         stored_tpl = {**tpl, "selected_electives": selected} if elective_groups else tpl
-        if personal_edits:
-            stored_tpl["personal_lesson_edits"] = personal_edits
+        # Class ID and version can be identical after leaving and rejoining.
+        # Keep the membership marker private and stable across regular syncs.
+        previous_tpl = (existing or {}).get("raw_class_template") or {}
+        nonce = None if class_changed else previous_tpl.get("import_nonce")
+        stored_tpl["import_nonce"] = nonce or secrets.token_urlsafe(12)
         merged_tips = dict(resolved["day_tips"])
         if existing:
             old_days = existing.get("cycle_days") or {}
