@@ -1297,7 +1297,7 @@ class TimetableBotClient(discord.Client):
                 if not fresh or not still_due(fresh):
                     stats["skipped"] += 1
                     continue
-                if not any((fresh.get("cycle_days") or {}).values()):
+                if not fresh.get("managed_class_id") and not any((fresh.get("cycle_days") or {}).values()):
                     await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=False)
                     stats["skipped"] += 1
                     continue
@@ -1309,14 +1309,13 @@ class TimetableBotClient(discord.Client):
                 else:
                     push_now_dt = current
 
-                payload, runtime_cfg = await asyncio.to_thread(
-                    build_user_schedule_payload,
-                    self.db,
-                    uid,
-                    mode="tomorrow",
-                    now_dt=push_now_dt,
-                    track_metrics=False,
-                )
+                async def build_card() -> tuple[dict[str, Any], dict[str, Any] | None]:
+                    return await asyncio.to_thread(
+                        build_user_schedule_payload, self.db, uid,
+                        mode="tomorrow", now_dt=push_now_dt, track_metrics=False,
+                    )
+
+                payload, runtime_cfg = await build_card()
                 post_sync = await asyncio.to_thread(self.db.get_user, uid)
                 if (
                     post_sync is not None
@@ -1324,12 +1323,21 @@ class TimetableBotClient(discord.Client):
                     and post_sync.get("managed_class_id") == fresh.get("managed_class_id")
                     and int(post_sync.get("synced_class_version") or 0) > int(fresh.get("synced_class_version") or 0)
                 ):
+                    # A version bump may be lazy sync *or* a publication after
+                    # the builder read the old profile. Never attach the newer
+                    # revision to an older card. Retry once, then rely on the
+                    # final profile check (including on the quiet path).
                     fresh = post_sync
+                    payload, runtime_cfg = await build_card()
                 info = payload.get("info") or {}
                 if (
                     payload.get("kind") != "single"
                     or payload.get("not_found")
                     or not info.get("cycle_day")
+                    # A missing key can be a partial import. Only an explicit
+                    # empty day (or a completely empty profile) is a known gap.
+                    or not any((fresh.get("cycle_days") or {}).values())
+                    or (fresh.get("cycle_days") or {}).get(str(info.get("cycle_day"))) == []
                 ):
                     await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=False)
                     stats["skipped"] += 1
