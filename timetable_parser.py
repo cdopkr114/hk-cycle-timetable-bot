@@ -2386,6 +2386,7 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
                 bell = built_bell
                 bell_from_source = True
 
+    source_regular: dict[str, Any] = {}
     if bell is None and isinstance(data.get("bell_schedule"), dict):
         if strict_periods:
             raw_bs = data["bell_schedule"]
@@ -2398,8 +2399,27 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
                 return {"ok": False, "error": str(bell_err), "template": {}}
         bell = _import_bell_schedule(data["bell_schedule"])
         bell_from_source = bool(bell)
+        if bell:
+            source_regular = data["bell_schedule"]["regular"]
 
-    if bell is None:
+    if bell is not None:
+        regular = bell["regular"]
+        if max(map(int, regular["periods"])) < max_p:
+            # A partial bell may specify a valid custom dismissal. Never derive
+            # dismissal or session labels from the last *known* morning lesson.
+            preset = get_default_bell_schedule(preset_key)["regular"]
+            last_end = max(t[3] for t in _normalize_periods_dict(regular["periods"]))
+            cutoff = regular["dismissal_hm"]
+            if cutoff[0] * 60 + cutoff[1] <= last_end:
+                regular["dismissal_hm"] = max(preset["dismissal_hm"], list(divmod(last_end, 60)))
+                warnings.append("JSON 鐘點未涵蓋末節，已參考預設放學時間，請核對。")
+            for key in ("morning_label", "afternoon_label"):
+                if not isinstance(source_regular.get(key), str) or not source_regular[key].strip():
+                    regular[key] = ""
+            split = _parse_json_int_field(source_regular.get("afternoon_start_period"))
+            if split is None or not 1 <= split <= 17:
+                regular["afternoon_start_period"] = preset["afternoon_start_period"]
+    else:
         inferred_reg: dict[str, str] = {}
         conflicting_inf: set[str] = set()
         for items in normalized_grid.values():
@@ -2421,8 +2441,15 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
         elif inferred_reg:
             warnings.append("JSON 課表僅包含部分節次時間（未涵蓋末節），已保留預設放學時間。")
 
-    if bell is None:
-        bell = get_default_bell_schedule(preset_key)
+        if bell is None:
+            bell = get_default_bell_schedule(preset_key)
+            # The renderer prefers global times. Leave conflicting slots to
+            # the individual day and retain all unambiguous imported times.
+            periods = bell["regular"]["periods"]
+            for pk in conflicting_inf:
+                periods.pop(pk, None)
+            for p, span, *_ in _infer_afternoon_rollover(_normalize_periods_dict(inferred_reg)):
+                periods[str(p)] = span
 
     student = data.get("student") if isinstance(data.get("student"), dict) else {}
     class_name = str(data.get("class_name") or student.get("class_name") or "").strip()
