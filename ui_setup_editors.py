@@ -140,12 +140,18 @@ def _editor_day_list_and_mode(db: TimetableDB, user: dict[str, Any] | None) -> t
     return sorted(day_nums), cal_mode
 
 
-def _raw_template_slot(user: dict[str, Any] | None, day_num: int, period_num: int) -> dict[str, Any]:
-    raw_tpl = (user or {}).get("raw_class_template")
-    if not isinstance(raw_tpl, dict) or not isinstance(raw_tpl.get("grid"), dict):
-        return {}
-    rows = raw_tpl["grid"].get(str(day_num)) or []
-    return next((dict(it) for it in rows if int(it.get("period", -1)) == int(period_num)), {})
+def _lesson_source(
+    user: dict[str, Any] | None, day_num: int, period_num: int, lesson: dict[str, Any],
+) -> tuple[Any, ...]:
+    # Two sections can share the same displayed room and teacher for one day.
+    # Bind this editor to its own section, leaving unrelated lessons editable.
+    raw = (user or {}).get("raw_class_template") or {}
+    rows = (raw.get("grid") or {}).get(str(day_num)) or []
+    slot = next((it for it in rows if int(it.get("period", -1)) == period_num), {})
+    group = _normalize_group_key(str(slot.get("subject") or ""))
+    selected = raw.get("selected_electives") or {}
+    choice = next((v for k, v in selected.items() if _normalize_group_key(k) == group), None)
+    return editor_context(user), lesson, slot, choice
 
 
 def _build_day_editor_embed(
@@ -258,7 +264,7 @@ class EditLessonDetailModal(_OwnerScopedModal):
 
         day_list = ((user or {}).get("cycle_days") or {}).get(str(self.day_num)) or []
         cur = next((it for it in day_list if int(it.get("period", -1)) == self.period_num), {})
-        self._source = (editor_context(user), cur, _raw_template_slot(user, self.day_num, self.period_num))
+        self._source = _lesson_source(user, self.day_num, self.period_num, cur)
         self._orig_subject = str(cur.get("subject") or "")
         self._orig_teacher = str(cur.get("teacher") or "")
         self._orig_room = str(cur.get("room") or "")
@@ -315,13 +321,16 @@ class EditLessonDetailModal(_OwnerScopedModal):
                 old_day_list = [dict(it) for it in cycle_days.get(day_key, [])]
                 day_list = [dict(it) for it in old_day_list]
                 existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == self.period_num), None)
-                cur_state = (
-                    editor_context(user),
-                    day_list[existing_idx] if existing_idx is not None else {},
-                    _raw_template_slot(user, self.day_num, self.period_num),
-                )
+                existing_item = day_list[existing_idx] if existing_idx is not None else {}
+                cur_state = _lesson_source(user, self.day_num, self.period_num, existing_item)
                 if self._source != cur_state:
                     status = "stale"
+                elif existing_idx is not None and (subj_raw, teacher_clean, room_clean) == (
+                    self._orig_subject, self._orig_teacher, self._orig_room,
+                ):
+                    # Confirming the preview must not turn inherited values
+                    # into permanent personal overrides or strip the raw slot.
+                    msg = tr(lang, "✅ 課堂資料沒有變更。", "✅ No lesson changes.")
                 else:
                     day_tips = dict(user.get("day_tips") or {})
                     cur_tip = str(day_tips.get(day_key) or "").strip()
@@ -355,7 +364,6 @@ class EditLessonDetailModal(_OwnerScopedModal):
                                 f"ℹ️ `{self.slot_label} P{self.period_num}` was already empty.",
                             )
                     else:
-                        existing_item = day_list[existing_idx] if existing_idx is not None else {}
                         bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
                         time_str = str(bell_reg.get(str(self.period_num)) or existing_item.get("time") or "")
                         new_subj = _normalize_subject_code(subj_raw)
