@@ -1659,14 +1659,24 @@ def compute_live_lesson_status(
         return None
 
     timed: list[tuple[int, int, dict[str, Any]]] = []
+    untimed: list[int] = []
     for item in lessons:
         span = _parse_time_span_minutes(str(item.get("time") or ""))
         if span is not None:
             timed.append((span[0], span[1], item))
+        else:
+            untimed.append(int(item["period"]))
     if not timed:
         return None
 
     timed.sort(key=lambda t: (t[0], int(t[2]["period"])))
+    # A missing bell is not a free period. Only make a prediction between
+    # two known times if no scheduled lesson falls in that gap.
+    def unknown_before(index: int) -> bool:
+        prev = int(timed[index - 1][2]["period"]) if index else 0
+        following = int(timed[index][2]["period"]) if index < len(timed) else None
+        return any(period > prev and (following is None or period < following) for period in untimed)
+
     now_min = now_dt.hour * 60 + now_dt.minute
     subj_map = subjects_cfg or {}
 
@@ -1700,7 +1710,7 @@ def compute_live_lesson_status(
                 f"▶️ **In Class: {cur_b}** (`{rem}` min left)",
             )
             next_period: int | None = None
-            if idx + 1 < len(timed):
+            if idx + 1 < len(timed) and not unknown_before(idx + 1):
                 nxt_item = timed[idx + 1][2]
                 next_period = int(nxt_item["period"])
                 nxt_b = _brief(nxt_item).replace("`", "")
@@ -1714,6 +1724,8 @@ def compute_live_lesson_status(
                 "banner": banner,
             }
         if now_min < s_min:
+            if unknown_before(idx):
+                return None
             wait = s_min - now_min
             start_hhmm = f"{s_min // 60:02d}:{s_min % 60:02d}"
             cur_b = _brief(item)
@@ -1747,6 +1759,8 @@ def compute_live_lesson_status(
                 "banner": banner,
             }
 
+    if unknown_before(len(timed)):
+        return None
     return {
         "state": "finished",
         "active_period": None,
@@ -2052,6 +2066,8 @@ def _build_payload_with_cal(
             rel_lbl = tr(lang, "今天（尚未開課）", "Today (Before School)")
         elif ls_state == "finished":
             rel_lbl = tr(lang, "今天（已完課）", "Today (Finished)")
+        elif ls_state is None:
+            rel_lbl = _relative_label(0, lang)
         else:
             rel_lbl = tr(lang, "今天（上課中）", "Today (In Session)")
     else:
