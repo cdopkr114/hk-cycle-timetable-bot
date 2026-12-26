@@ -34,19 +34,16 @@ from calendar_parser import (
     get_calendar_ai_conversion_prompt,
     validate_calendar_json_with_weekday_crosscheck,
 )
-from class_sync_service import _migrate_personal_lesson_edits, strip_personal_template_fields
-from db import CooldownManager, TimetableDB, atomic, infer_academic_year
+from class_sync_service import strip_personal_template_fields
+from db import CooldownManager, TimetableDB, infer_academic_year
 from hk_holidays import (
     build_auto_day_reminders,
-    get_default_bell_schedule,
     lookup_subject_meta,
     merge_subject_metadata,
-    matches_auto_tip,
 )
 from i18n import LANGUAGE_LABELS, normalize_lang, to_zh_hans, tr
 from schedule_engine import (
     calibration_cycle_length,
-    DEFAULT_CONFIG_PATH,
     build_user_schedule_payload,
     discover_school_ics,
     expand_date_ranges,
@@ -72,7 +69,19 @@ from timetable_parser import (
     parse_ai_json_timetable,
     parse_bell_periods_text,
     parse_timetable_pdf,
-    resolve_template_with_electives,
+)
+from timetable_service import (
+    _user_has_timetable,
+    apply_demo_profile,
+    apply_template_to_user,
+    calibration_revision,
+    can_try_demo,
+    delete_current_profile,
+    elective_revision,
+    load_example_template,
+    reset_calibration,
+    save_calibration,
+    save_electives,
 )
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup_common import (
@@ -122,35 +131,6 @@ from ui_setup_library import (
 MAX_JSON_BYTES = 512 * 1024  # 512 KB
 
 
-def load_example_template() -> dict[str, Any]:
-    raw = json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
-    school = raw.get("school") or {}
-    student = raw.get("student") or {}
-    return {
-        "school": school,
-        "class_name": student.get("class_name", "4A"),
-        "homeroom": student.get("homeroom", "R301"),
-        "electives_summary": student.get("electives_summary", ""),
-        "cycle_length": len(raw.get("cycle_days") or {}) or 6,
-        "bell_schedule": raw.get("bell_schedule") or get_default_bell_schedule("hk_7p"),
-        "subjects": raw.get("subjects") or {},
-        "elective_groups": raw.get("elective_groups") or {},
-        "grid": raw.get("grid") or raw.get("cycle_days") or {},
-        "day_tips": {},
-        "source_track": "demo",
-    }
-
-
-def _user_has_timetable(user: dict[str, Any] | None) -> bool:
-    return bool(
-        user
-        and (
-            any((user.get("cycle_days") or {}).values())
-            or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
-        )
-    )
-
-
 def _localize_modal_err(err_msg: str, lang: str) -> str:
     s = str(err_msg or "")
     norm = normalize_lang(lang)
@@ -169,155 +149,6 @@ def _localize_modal_err(err_msg: str, lang: str) -> str:
     if norm == "zh-Hans":
         return to_zh_hans(s)
     return s
-
-
-def can_try_demo(user: dict[str, Any] | None) -> bool:
-    return not user or not (
-        user.get("school_key") or user.get("managed_class_id") or user.get("calibration")
-        or _user_has_timetable(user)
-    )
-
-
-@atomic
-def apply_demo_profile(
-    db: TimetableDB, user_id: str, *, language: str | None = None, expected_revision: bytes | None = None,
-) -> dict[str, Any]:
-    """Only load a trial into an unconfigured profile, even after a delayed click."""
-    user = db.get_user(user_id)
-    if not can_try_demo(user) or (expected_revision is not None and timetable_revision(user) != expected_revision):
-        raise StaleProfileError
-    if user and user.get("language"):
-        language = None
-    demo = load_example_template()
-    school_key = "demo-example-school"
-    # Keep the shared demo school anchored stably instead of shifting it on every trial click
-    if db.get_school(school_key) is None:
-        db.upsert_school(
-            school_key=school_key,
-            name=demo["school"].get("name", "Example Secondary School"),
-            short_name=demo["school"].get("short_name", "ESS"),
-            calendar_mode="offline",
-            cycle_length=demo["cycle_length"],
-            offline_config={
-                "cycle_length": demo["cycle_length"],
-                "anchor_date": "2026-09-01",
-                "anchor_day": 1,
-                "use_hk_holidays": True,
-                "school_weekdays": [0, 1, 2, 3, 4],
-                "holidays": [],
-                "exams": [],
-                "compressed": [],
-            },
-        )
-    resolved = resolve_template_with_electives(
-        demo,
-        (
-            demo_sel := {
-                g: entries[0]["option_id"]
-                for g, opts in (demo.get("elective_groups") or {}).items()
-                if (entries := build_elective_option_entries(opts))
-            }
-        ),
-    )
-    return db.upsert_user(
-        user_id,
-        school_key=school_key,
-        class_name=resolved["class_name"],
-        homeroom=resolved["homeroom"],
-        electives_summary=resolved["electives_summary"],
-        bell_schedule=resolved["bell_schedule"],
-        subjects=resolved["subjects"],
-        cycle_days=resolved["cycle_days"],
-        raw_class_template={**demo, "selected_electives": demo_sel},
-        day_tips=resolved["day_tips"],
-        clear_calibration=True,
-        language=language,
-    )
-
-
-@atomic
-def apply_template_to_user(
-    db: TimetableDB,
-    user_id: str,
-    template: dict[str, Any],
-    *,
-    school_key: str | None = None,
-    default_language: str | None = None,
-) -> tuple[dict[str, Any], bool]:
-    """
-    Save an imported template to user profile.
-    If template contains elective_groups, pre-selects first options cleanly and
-    returns (user_record, needs_elective_picker=True).
-    """
-    existing = db.get_user(user_id)
-    if existing and existing.get("managed_class_id"):
-        # A fresh personal import replaces a subscription. Managers keep their
-        # membership so they can preview their draft and publish it separately.
-        db.leave_managed_class(user_id)
-    existing_school = (existing or {}).get("school_key")
-    target_school = school_key if school_key is not None else existing_school
-    school_changed = (target_school or None) != existing_school
-    elective_groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
-
-    if elective_groups:
-        default_sel = match_elective_choices(elective_groups, None if school_changed else existing)
-        for group, value in (template.get("selected_electives") or {}).items():
-            if group in elective_groups and value in {
-                e["option_id"] for e in build_elective_option_entries(elective_groups[group])
-            }:
-                default_sel[group] = value
-        resolved = resolve_template_with_electives(template, default_sel)
-        stored_template = {**template, "selected_electives": default_sel, "import_nonce": secrets.token_hex(6)}
-        needs_picker = bool(default_sel)
-    else:
-        resolved = resolve_template_with_electives(template, {})
-        stored_template = {**template, "import_nonce": secrets.token_hex(6)}
-        needs_picker = False
-
-    merged_tips = dict(resolved["day_tips"])
-    if existing and not school_changed:
-        explicit_tpl_tips = {
-            str(k): str(v).strip()
-            for k, v in (template.get("day_tips") or {}).items()
-            if str(v or "").strip()
-        }
-        old_days = existing.get("cycle_days") or {}
-        for dk, old_tip in (existing.get("day_tips") or {}).items():
-            dk_s = str(dk)
-            tip_clean = str(old_tip or "").strip()
-            if not tip_clean or dk_s in explicit_tpl_tips:
-                continue
-            if not matches_auto_tip(tip_clean, old_days.get(dk_s) or []):
-                merged_tips[dk_s] = tip_clean
-
-    existing_bell = (existing or {}).get("bell_schedule") or {}
-    new_bell = resolved["bell_schedule"]
-    if template.get("bell_from_source") or not existing_bell or school_changed:
-        keep_bell = dict(new_bell)
-        if (
-            not school_changed and not template.get("clear_compressed")
-            and not (keep_bell.get("compressed") or {}).get("periods")
-            and (existing_bell.get("compressed") or {}).get("periods")
-        ):
-            keep_bell["compressed"] = existing_bell["compressed"]
-    else:
-        keep_bell = existing_bell
-
-    user_rec = db.upsert_user(
-        user_id,
-        school_key=target_school,
-        class_name=resolved["class_name"],
-        homeroom=resolved["homeroom"],
-        electives_summary=resolved["electives_summary"],
-        bell_schedule=keep_bell,
-        subjects=resolved["subjects"],
-        cycle_days=resolved["cycle_days"],
-        raw_class_template=stored_template,
-        day_tips=merged_tips,
-        clear_calibration=school_changed,
-        language=(default_language if (existing is None and default_language) else None),
-    )
-    return user_rec, needs_picker
 
 
 # ==================== Elective Picker ====================
@@ -434,12 +265,7 @@ class ElectivePickerView(discord.ui.View):
         self._show_page()
         await interaction.response.edit_message(view=self)
 
-    @staticmethod
-    def _profile_state(user: dict[str, Any] | None) -> tuple[Any, ...]:
-        # Language, reminders and notification settings may safely change while the picker is open.
-        return tuple((user or {}).get(k) for k in (
-            "school_key", "managed_class_id", "synced_class_version", "raw_class_template", "cycle_days"
-        ))
+    _profile_state = staticmethod(elective_revision)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:
@@ -459,12 +285,8 @@ class ElectivePickerView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        with self.db.transaction():
-            existing = self.db.get_user(self.user_id)
-            stale = existing is None or self._profile_state(existing) != self._source
-            if not stale:
-                resolved = self._save_selection(existing)
-        if stale:
+        resolved = save_electives(self.db, self.user_id, self.template, self.selected, self._source)
+        if resolved is None:
             await interaction.response.send_message(
                 tr(lang, "⚠️ 課表已變更，請重新開啟 `/setup` 選擇選修科。",
                    "⚠️ Your timetable changed. Reopen `/setup` to choose electives."),
@@ -483,43 +305,6 @@ class ElectivePickerView(discord.ui.View):
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )
-
-    def _save_selection(self, existing: dict[str, Any]) -> dict[str, Any]:
-        # Preserve import_nonce and still-valid personal_lesson_edits from the verified stored template
-        existing_tpl = (existing or {}).get("raw_class_template") or {}
-        base_tpl = dict(self.template)
-        if existing_tpl.get("import_nonce") and "import_nonce" not in base_tpl:
-            base_tpl["import_nonce"] = existing_tpl["import_nonce"]
-        filtered_edits = _migrate_personal_lesson_edits(existing, base_tpl, self.selected)
-        if filtered_edits:
-            base_tpl["personal_lesson_edits"] = filtered_edits
-        else:
-            base_tpl.pop("personal_lesson_edits", None)
-        # A reminder cleared since import must not come back from the old grid.
-        resolved = resolve_template_with_electives({**base_tpl, "day_tips": {}}, self.selected)
-        keep_bell = (existing or {}).get("bell_schedule") or resolved["bell_schedule"]
-        merged_tips = dict(resolved["day_tips"])
-        if existing:
-            old_days = existing.get("cycle_days") or {}
-            for dk, old_tip in (existing.get("day_tips") or {}).items():
-                tip_clean = str(old_tip or "").strip()
-                if not tip_clean:
-                    continue
-                if not matches_auto_tip(tip_clean, old_days.get(str(dk)) or []):
-                    merged_tips[str(dk)] = tip_clean
-        stored_tpl = {**base_tpl, "selected_electives": dict(self.selected)}
-        self.db.upsert_user(
-            self.user_id,
-            class_name=resolved["class_name"],
-            homeroom=resolved["homeroom"],
-            electives_summary=resolved["electives_summary"],
-            bell_schedule=keep_bell,
-            subjects=resolved["subjects"],
-            cycle_days=resolved["cycle_days"],
-            raw_class_template=stored_tpl,
-            day_tips=merged_tips,
-        )
-        return resolved
 
     @discord.ui.button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary, row=4)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -1780,7 +1565,7 @@ class CalibrationModal(_OwnerScopedModal):
         is_odd_even = (cal_mode == "odd_even") or bool(off_cfg_init.get("anchor_week"))
         self.cal_mode = cal_mode
         self.is_odd_even = is_odd_even
-        self._source = (editor_context(user), (user or {}).get("calibration"))
+        self._source = calibration_revision(user)
         today_iso = get_local_now().date().isoformat()
 
         if cal_mode == "weekly":
@@ -1852,7 +1637,7 @@ class CalibrationModal(_OwnerScopedModal):
                 ephemeral=True,
             )
             return
-        if self._source != (editor_context(user), user.get("calibration")):
+        if self._source != calibration_revision(user):
             await reject_stale_edit(interaction, lang)
             return
         school = self.db.get_school(user["school_key"]) if user.get("school_key") else None
@@ -1885,11 +1670,8 @@ class CalibrationModal(_OwnerScopedModal):
                 "suspended_dates": susp_dates,
                 "note": "weekly_suspension",
             }
-            with self.db.transaction():
-                cur = self.db.get_user(self.user_id)
-                stale = cur is None or self._source != (editor_context(cur), cur.get("calibration"))
-                updated = None if stale else self.db.update_user_calibration(self.user_id, cal_payload_wk)
-            if stale or updated is None:
+            updated = save_calibration(self.db, self.user_id, self._source, cal_payload_wk)
+            if updated is None:
                 await reject_stale_edit(interaction, lang)
                 return
             span_s = format_date_spans(susp_dates)
@@ -1978,11 +1760,8 @@ class CalibrationModal(_OwnerScopedModal):
         }
         if anchor_week:
             cal_payload["anchor_week"] = anchor_week
-        with self.db.transaction():
-            cur = self.db.get_user(self.user_id)
-            stale = cur is None or self._source != (editor_context(cur), cur.get("calibration"))
-            updated = None if stale else self.db.update_user_calibration(self.user_id, cal_payload)
-        if stale or updated is None:
+        updated = save_calibration(self.db, self.user_id, self._source, cal_payload)
+        if updated is None:
             await reject_stale_edit(interaction, lang)
             return
         label_txt = f"Week {anchor_week}" if anchor_week else f"Day {d_val}"
@@ -2405,10 +2184,7 @@ class CalibrationView(discord.ui.View):
     async def _on_reset(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         try:
-            with current_profile(self.db, self.user_id, self._revision):
-                cur_user = self.db.get_user(self.user_id)
-                reset_src = "personal_cleared" if (cur_user and cur_user.get("managed_class_id")) else "personal"
-                self.db.update_user_calibration(self.user_id, None, source=reset_src)
+            reset_calibration(self.db, self.user_id, self._revision)
         except StaleProfileError:
             await reject_stale_edit(interaction, lang)
             return
@@ -2443,11 +2219,8 @@ class ConfirmDeleteView(_OneShotConfirmation):
         if not await self._claim(interaction):
             return
         lang = _user_lang(self.db, self.user_id)
-        with self.db.transaction():
-            stale = self.db.deletion_revision(self.user_id) != self._revision
-            if not stale:
-                stats = self.db.delete_user_data(self.user_id, delete_created_share_codes=True)
-        if stale:
+        stats = delete_current_profile(self.db, self.user_id, self._revision)
+        if stats is None:
             await interaction.response.send_message(
                 tr(lang, "⚠️ 資料已變更，未刪除任何內容。請從 `/setup` 重新確認。",
                    "⚠️ Your data changed. Nothing was deleted. Confirm again from `/setup`."),

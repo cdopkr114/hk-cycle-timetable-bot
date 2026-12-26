@@ -7,22 +7,20 @@ Shared lightweight UI helpers and owner-scoped base view for the /setup wizard s
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import logging
 import os
 import secrets
 import traceback
 import urllib.parse
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from collections import deque
-from contextlib import contextmanager
 from typing import Any
 
 import aiohttp
 import discord
 
 from db import CooldownManager, TimetableDB
+from profile_guard import StaleProfileError, current_profile, editor_context, timetable_revision
 from i18n import normalize_lang, tr
 from ui_embeds import build_setup_dashboard_embed
 
@@ -36,14 +34,6 @@ def error_location(error: BaseException) -> str:
         for frame, line in traceback.walk_tb(error.__traceback__)
     ]
     return " -> ".join(frames[-6:])
-
-
-def editor_context(user: dict[str, Any] | None) -> tuple[Any, ...]:
-    """Identify the school, class version, and import generation from which a form was opened."""
-    raw_tpl = (user or {}).get("raw_class_template") or {}
-    return tuple((user or {}).get(key) for key in (
-        "school_key", "managed_class_id", "synced_class_version", "class_name", "created_at",
-    )) + (raw_tpl.get("import_nonce"),)
 
 
 async def reject_stale_edit(interaction: discord.Interaction, lang: str) -> None:
@@ -354,28 +344,6 @@ class _OwnerScopedModal(discord.ui.Modal):
             ephemeral=True,
         )
         return False
-
-
-class StaleProfileError(ValueError):
-    """The profile changed while a form or file was pending."""
-
-
-def timetable_revision(user: dict[str, Any] | None) -> bytes:
-    # Avoid keeping another full copy of the timetable for each abandoned form.
-    # Notification and language changes do not conflict with timetable edits.
-    state = editor_context(user) + tuple((user or {}).get(k) for k in (
-        "homeroom", "raw_class_template", "cycle_days", "bell_schedule", "subjects", "calibration", "day_tips",
-    ))
-    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).digest()
-
-
-@contextmanager
-def current_profile(db: TimetableDB, uid: str, revision: bytes) -> Iterator[None]:
-    """Compare and write in the same transaction, after all network I/O."""
-    with db.transaction():
-        if timetable_revision(db.get_user(uid)) != revision:
-            raise StaleProfileError("班別或課表已變更，請重新開啟 `/class` 後再試。")
-        yield
 
 
 class _ProfileChangeModal(_OwnerScopedModal):

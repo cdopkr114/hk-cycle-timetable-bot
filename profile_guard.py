@@ -1,0 +1,43 @@
+"""Profile versions and atomic checks shared by timetable and class services."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+from db import TimetableDB
+
+STALE_FORM = "班別或課表已變更，請重新開啟 `/class` 後再試。"
+
+
+def editor_context(user: dict[str, Any] | None) -> tuple[Any, ...]:
+    """Identify the school, class version, and import generation from which a form was opened."""
+    raw_tpl = (user or {}).get("raw_class_template") or {}
+    return tuple((user or {}).get(key) for key in (
+        "school_key", "managed_class_id", "synced_class_version", "class_name", "created_at",
+    )) + (raw_tpl.get("import_nonce"),)
+
+
+class StaleProfileError(ValueError):
+    """The profile changed while a form or file was pending."""
+
+
+def timetable_revision(user: dict[str, Any] | None) -> bytes:
+    # Avoid keeping another full copy of the timetable for each abandoned form.
+    # Notification and language changes do not conflict with timetable edits.
+    state = editor_context(user) + tuple((user or {}).get(k) for k in (
+        "homeroom", "raw_class_template", "cycle_days", "bell_schedule", "subjects", "calibration", "day_tips",
+    ))
+    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).digest()
+
+
+@contextmanager
+def current_profile(db: TimetableDB, uid: str, revision: bytes) -> Iterator[None]:
+    """Compare and write in the same transaction, after all network I/O."""
+    with db.transaction():
+        if timetable_revision(db.get_user(uid)) != revision:
+            raise StaleProfileError(STALE_FORM)
+        yield
