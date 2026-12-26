@@ -24,6 +24,7 @@ from hk_holidays import (
     merge_subject_metadata,
 )
 from json_import import load_import_json
+from profile_guard import STALE_FORM, timetable_revision
 from schedule_engine import calibration_cycle_length, format_date_spans
 from ssrf_guard import SSRFBlockedError, validate_public_https_url
 from timetable_parser import (
@@ -415,6 +416,31 @@ def sync_all_class_members(
         if res["preserved_personal_cal"]:
             preserved += 1
     return {"synced": synced, "preserved_personal_cal": preserved}
+
+
+@atomic
+def publish_current_draft(
+    db: TimetableDB, user_id: str, class_id: str | None, revision: bytes, note: str,
+) -> dict[str, Any]:
+    """A stale create request must never become an update of an existing class."""
+    if revision != timetable_revision(db.get_user(user_id)):
+        raise ValueError(STALE_FORM)
+    if not class_id and (
+        db.list_managed_classes_by_manager(user_id) or (db.get_user(user_id) or {}).get("managed_class_id")
+    ):
+        raise ValueError(STALE_FORM)
+    return publish_class_from_manager(db, user_id, class_id=class_id, change_note=note)
+
+
+@atomic
+def publish_current_calibration(
+    db: TimetableDB, user_id: str, class_id: str, version: int | None, calibration: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Use the same transaction for the version check and class-wide update."""
+    current = db.get_managed_class(class_id)
+    if not current or current["version"] != version:
+        raise ValueError(STALE_FORM)
+    return publish_class_calibration(db, user_id, class_id, calibration)
 
 
 @atomic

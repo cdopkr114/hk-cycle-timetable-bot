@@ -24,12 +24,13 @@ from class_sync_service import (
     import_class_pack_json,
     join_managed_class,
     leave_managed_class_keep_personal,
-    publish_class_calibration,
-    publish_class_from_manager,
+    publish_current_calibration,
+    publish_current_draft,
     sync_member_to_class,
 )
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, to_zh_hans, tr
+from profile_guard import STALE_FORM as _STALE_FORM
 from schedule_engine import (
     calibration_cycle_length,
     get_local_now,
@@ -57,8 +58,6 @@ from ui_setup_common import (
 )
 
 MAX_CLASS_PACK_BYTES = 512 * 1024
-
-_STALE_FORM = "班別或課表已變更，請重新開啟 `/class` 後再試。"
 
 _EN_SYNC_ERROR_MAP: tuple[tuple[str, str], ...] = (
     (_STALE_FORM, "Class or timetable changed. Reopen `/class` and try again."),
@@ -183,17 +182,7 @@ class ClassPublishNoteModal(_OwnerScopedModal):
         )
 
     def _publish(self, note: str) -> dict[str, Any]:
-        # Validate and publish under the same lock. A stale Create modal must
-        # never fall through to the service's implicit update of an existing class.
-        with self.db.transaction():
-            if self._draft != timetable_revision(self.db.get_user(self.user_id)):
-                raise ValueError(_STALE_FORM)
-            if not self.class_id and (self.db.list_managed_classes_by_manager(self.user_id)
-                                      or (self.db.get_user(self.user_id) or {}).get("managed_class_id")):
-                raise ValueError(_STALE_FORM)
-            return publish_class_from_manager(
-                self.db, self.user_id, class_id=self.class_id, change_note=note,
-            )
+        return publish_current_draft(self.db, self.user_id, self.class_id, self._draft, note)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
@@ -320,11 +309,7 @@ class ClassCalibrationModal(_OwnerScopedModal):
             )
 
     def _publish(self, calibration: dict[str, Any] | None) -> dict[str, Any]:
-        with self.db.transaction():
-            current = self.db.get_managed_class(self.class_id)
-            if not current or current["version"] != self._version:
-                raise ValueError(_STALE_FORM)
-            return publish_class_calibration(self.db, self.user_id, self.class_id, calibration)
+        return publish_current_calibration(self.db, self.user_id, self.class_id, self._version, calibration)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
