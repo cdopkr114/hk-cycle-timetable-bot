@@ -47,6 +47,7 @@ from ui_setup_common import (
     StaleProfileError,
     current_profile,
     decode_json_attachment,
+    read_attachment,
     timetable_revision,
     _user_lang,
     clamp_content,
@@ -603,7 +604,9 @@ class ImportClassPackModal(_ProfileChangeModal):
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
         await interaction.response.defer()
-        raw_bytes = await att.read()
+        raw_bytes = await read_attachment(interaction, att, lang)
+        if raw_bytes is None:
+            return
         is_ephemeral = not is_bot_dm(interaction)
         if len(raw_bytes) > MAX_CLASS_PACK_BYTES:
             limit_msg = tr(lang, "⚠️ 部署包檔案超過 `512 KB` 上限。", "⚠️ Class pack file exceeds `512 KB` limit.")

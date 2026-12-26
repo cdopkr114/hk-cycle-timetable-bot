@@ -6,6 +6,7 @@ Shared lightweight UI helpers and owner-scoped base view for the /setup wizard s
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -18,6 +19,7 @@ from collections import deque
 from contextlib import contextmanager
 from typing import Any
 
+import aiohttp
 import discord
 
 from db import CooldownManager, TimetableDB
@@ -386,6 +388,31 @@ class _ProfileChangeModal(_OwnerScopedModal):
     def _apply_if_current(self, action: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         with current_profile(self.db, self.user_id, self._revision):
             return action(self.db, self.user_id, *args, **kwargs)
+
+
+ATTACHMENT_TIMEOUT_SECONDS = 30
+
+
+async def read_attachment(
+    interaction: discord.Interaction, attachment: discord.Attachment, lang: str,
+    *, retry_view: Callable[[], discord.ui.View] | None = None,
+) -> bytes | None:
+    """Finish deferred uploads on timeout or download failure. Preserve cancellation."""
+    try:
+        return await asyncio.wait_for(attachment.read(), timeout=ATTACHMENT_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        message = tr(lang, "⚠️ 檔案下載逾時，請稍後再試。", "⚠️ Download timed out. Please try again.")
+    except (discord.HTTPException, aiohttp.ClientError, OSError):
+        message = tr(lang, "⚠️ 無法下載檔案，請重新選擇檔案再試。",
+                     "⚠️ Download failed. Please attach the file and try again.")
+    kwargs: dict[str, Any] = {"content": message}
+    if retry_view is not None:
+        kwargs["view"] = retry_view()
+    try:
+        await interaction.edit_original_response(**kwargs)
+    except discord.HTTPException:
+        await interaction.followup.send(ephemeral=not is_bot_dm(interaction), **kwargs)
+    return None
 
 
 async def decode_json_attachment(interaction: discord.Interaction, data: bytes, lang: str) -> str | None:

@@ -28,6 +28,7 @@ from ui_setup_common import (
     timetable_revision,
     _OwnerScopedSubMenu,
     decode_json_attachment,
+    read_attachment,
     _dashboard_for_user,
     _user_lang,
     clamp_content,
@@ -345,7 +346,9 @@ class UploadCalendarJsonModal(_OwnerScopedModal):
             return
 
         await interaction.response.defer()
-        raw_bytes = await att.read()
+        raw_bytes = await read_attachment(interaction, att, lang)
+        if raw_bytes is None:
+            return
         is_ephemeral = not is_bot_dm(interaction)
         if len(raw_bytes) > MAX_CALENDAR_JSON_BYTES:
             too_big = tr(lang, "⚠️ 校曆 JSON 檔案超過 `512 KB` 上限。", "⚠️ Calendar JSON file exceeds the `512 KB` limit.")

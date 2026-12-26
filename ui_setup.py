@@ -84,6 +84,7 @@ from ui_setup_common import (
     current_profile,
     timetable_revision,
     decode_json_attachment,
+    read_attachment,
     _dashboard_for_user,
     _user_lang,
     build_bot_share_links,
@@ -1553,7 +1554,9 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 )
                 return
             await interaction.response.defer()
-            raw_bytes = await att.read()
+            raw_bytes = await read_attachment(interaction, att, lang)
+            if raw_bytes is None:
+                return
             if len(raw_bytes) > MAX_JSON_BYTES:
                 await _finish_deferred_response(
                     interaction,
@@ -1722,14 +1725,11 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 return None
 
             await interaction.response.defer()
-            try:
-                raw_bytes = await asyncio.wait_for(att.read(), timeout=30)
-            except asyncio.TimeoutError:
-                await _finish_deferred_response(
-                    interaction,
-                    content=tr(lang, "⚠️ PDF 下載逾時，請稍後再試。", "⚠️ PDF download timed out. Please try again."),
-                    view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
-                )
+            raw_bytes = await read_attachment(
+                interaction, att, lang,
+                retry_view=lambda: TimetableMenuView(self.db, self.cooldowns, self.user_id),
+            )
+            if raw_bytes is None:
                 return None
             if len(raw_bytes) > MAX_PDF_BYTES:
                 await _finish_deferred_response(
