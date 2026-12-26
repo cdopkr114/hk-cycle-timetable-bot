@@ -1,0 +1,721 @@
+{
+  "zh-Hant-unconfigured": {
+    "footer": {
+      "text": "💡 點下方按鈕可直接載入虛構示例體驗，或開啟設定精靈"
+    },
+    "flags": 0,
+    "color": 5793266,
+    "type": "rich",
+    "description": "你還沒有設定個人課表哦！全程只需用手機 **20 秒**就能搞定：\n1. 輸入 **`/setup`** 綁定學校校曆（支援小學固定週、離線循環周、單雙周或官網 `.ics`）\n2. 上傳課表 PDF、貼入同班 10 秒分享碼，或用免費 AI Prompt 轉 JSON 匯入\n3. 隨時敲 **`/timetable`** 查看下一個上課天、壓縮時間表和跑班課室！",
+    "title": "📅 歡迎使用香港中小學課表機器人！"
+  },
+  "zh-Hant-error": {
+    "footer": {
+      "text": "🌐 同步於 未知"
+    },
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "未能識別該日期。",
+    "title": "📅 校曆查詢提示"
+  },
+  "zh-Hant-cycle": {
+    "footer": {
+      "text": "🏷️ Day 2 · 🌐 未知 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "☀️ 上午課表",
+        "value": "`P1 08:00` 📐 **MATH** 數學 · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午課表",
+        "value": "`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 課表小提醒",
+        "value": "帶備體育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "2A 選修組合：`ICT`",
+    "title": "📚 Day 2 完整課表 👕"
+  },
+  "zh-Hant-week": {
+    "footer": {
+      "text": "📆 2026-09-07 · 🌐 未知 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "👕 09-07（Mon）｜ Day 2 · 🌀校準 · ⏱️壓縮 · 體育課",
+        "value": "📌 Open Day\n📚 `MATH` `PE 👕`"
+      },
+      {
+        "inline": false,
+        "name": "🛏️ 09-08（Tue · 今天）｜ 假期",
+        "value": "🛏️ 休息日"
+      },
+      {
+        "inline": false,
+        "name": "📝 09-09（Wed）｜ 考試日",
+        "value": "🛏️ 休息日"
+      },
+      {
+        "inline": false,
+        "name": "🟢 09-12（Sat）｜ 週末活動",
+        "value": "📌 Club"
+      }
+    ],
+    "flags": 0,
+    "color": 8162559,
+    "type": "rich",
+    "description": "2A課表（選修：`ICT` · 班房 `201`）",
+    "title": "📆 未來 7 天即時校曆速覽（09-07 ~ 09-13）"
+  },
+  "zh-Hant-live": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "☀️ 上午課表",
+        "value": "▶️ `P1 08:00` 📐 **MATH** 數學 · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午課表",
+        "value": "`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 課表小提醒",
+        "value": "帶備體育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "✅ **已即時同步官網校曆**（循環日 `40` 天 · 活動 `2` 條）\n🕒 **Today** ｜ 🏷️ `Day 2`\n08:15",
+    "title": "📅 校曆 · 09-07（Mon）｜ Day 2 👕"
+  },
+  "zh-Hant-compressed": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "早課",
+        "value": "`P1 08:00` 📐 **MATH** 數學 · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "📌 其他節次",
+        "value": "`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 課表小提醒",
+        "value": "帶備體育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "🏫 **當前使用校級不可變校曆快照**（免重複解析官網）\n🏷️ `Day 2` ｜ 🏫 `v2` ｜ 🌀 **已套用班別統一校準** ｜ ⏱️ **壓縮時間表**\n> 📢 **班別同步更新 (v2)**：班別課表已更新至 v2\n> 📌 **Open Day**\n⏱️ *壓縮時間表*\n**期間特別校曆日程（非循環課表日）：**\n> 🔔 `09-06（Sun）` Club",
+    "title": "📅 校曆 · 09-07（Mon）｜ Day 2 👕"
+  },
+  "zh-Hant-missing": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 未知 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "🗓️ 今日安排",
+        "value": "請點下方 **「🌀 校準」** 設定今天是 Day 幾（或 Week A/B），馬上開始自動推算；也可點 `🔎 查日期` 輸入 `Day 1` 先預覽課表。"
+      }
+    ],
+    "flags": 0,
+    "color": 5793266,
+    "type": "rich",
+    "description": "🌀 **尚未校準基準循環日！** 你已綁定循環周／單雙周校曆，只需點下方 **「🌀 校準」** 設定一次今天是 `Day X`（或 `Week A/B`），即可自動推算全年課表！",
+    "title": "📅 校曆 · 09-07（Mon）｜ 常規日"
+  },
+  "zh-Hans-unconfigured": {
+    "footer": {
+      "text": "💡 点下方按钮可直接载入虚构示例体验，或开启设置精灵"
+    },
+    "flags": 0,
+    "color": 5793266,
+    "type": "rich",
+    "description": "你还没有设置个人课表哦！全程只需用手机 **20 秒**就能搞定：\n1. 输入 **`/setup`** 绑定学校校历（支持小学固定周、离线循环周、单双周或官网 `.ics`）\n2. 上传课表 PDF、贴入同班 10 秒分享码，或用免费 AI Prompt 转 JSON 导入\n3. 随时敲 **`/timetable`** 查看下一个上课天、压缩时间表和跑班课室！",
+    "title": "📅 欢迎使用香港中小学课表机器人！"
+  },
+  "zh-Hans-error": {
+    "footer": {
+      "text": "🌐 同步于 未知"
+    },
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "未能识别该日期。",
+    "title": "📅 校历查询提示"
+  },
+  "zh-Hans-cycle": {
+    "footer": {
+      "text": "🏷️ Day 2 · 🌐 未知 · 下方下拉菜单可随时切换"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即时校历 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "☀️ 上午课表",
+        "value": "`P1 08:00` 📐 **MATH** 数学 · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午课表",
+        "value": "`P6 13:45` 👕 **PE** 体育 · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 课表小提醒",
+        "value": "带备体育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "2A 选修组合：`ICT`",
+    "title": "📚 Day 2 完整课表 👕"
+  },
+  "zh-Hans-week": {
+    "footer": {
+      "text": "📆 2026-09-07 · 🌐 未知 · 下方下拉菜单可随时切换"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即时校历 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "👕 09-07（Mon）｜ Day 2 · 🌀校准 · ⏱️压缩 · 体育课",
+        "value": "📌 Open Day\n📚 `MATH` `PE 👕`"
+      },
+      {
+        "inline": false,
+        "name": "🛏️ 09-08（Tue · 今天）｜ 假期",
+        "value": "🛏️ 休息日"
+      },
+      {
+        "inline": false,
+        "name": "📝 09-09（Wed）｜ 考试日",
+        "value": "🛏️ 休息日"
+      },
+      {
+        "inline": false,
+        "name": "🟢 09-12（Sat）｜ 周末活动",
+        "value": "📌 Club"
+      }
+    ],
+    "flags": 0,
+    "color": 8162559,
+    "type": "rich",
+    "description": "2A课表（选修：`ICT` · 班房 `201`）",
+    "title": "📆 未来 7 天即时校历速览（09-07 ~ 09-13）"
+  },
+  "zh-Hans-live": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · 下方下拉菜单可随时切换"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即时校历 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "☀️ 上午课表",
+        "value": "▶️ `P1 08:00` 📐 **MATH** 数学 · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午课表",
+        "value": "`P6 13:45` 👕 **PE** 体育 · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 课表小提醒",
+        "value": "带备体育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "✅ **已即时同步官网校历**（循环日 `40` 天 · 活动 `2` 条）\n🕒 **Today** ｜ 🏷️ `Day 2`\n08:15",
+    "title": "📅 校历 · 09-07（Mon）｜ Day 2 👕"
+  },
+  "zh-Hans-compressed": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · 下方下拉菜单可随时切换"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即时校历 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "早课",
+        "value": "`P1 08:00` 📐 **MATH** 数学 · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "📌 其他节次",
+        "value": "`P6 13:45` 👕 **PE** 体育 · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 课表小提醒",
+        "value": "带备体育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "🏫 **当前使用校级不可变校历快照**（免重复解析官网）\n🏷️ `Day 2` ｜ 🏫 `v2` ｜ 🌀 **已套用班别统一校准** ｜ ⏱️ **压缩时间表**\n> 📢 **班别同步更新 (v2)**：班别课表已更新至 v2\n> 📌 **Open Day**\n⏱️ *压缩时间表*\n**期间特别校历日程（非循环课表日）：**\n> 🔔 `09-06（Sun）` Club",
+    "title": "📅 校历 · 09-07（Mon）｜ Day 2 👕"
+  },
+  "zh-Hans-missing": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 未知 · 下方下拉菜单可随时切换"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即时校历 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "🗓️ 今日安排",
+        "value": "请点下方 **「🌀 校准」** 设置今天是 Day 几（或 Week A/B），马上开始自动推算；也可点 `🔎 查日期` 输入 `Day 1` 先预览课表。"
+      }
+    ],
+    "flags": 0,
+    "color": 5793266,
+    "type": "rich",
+    "description": "🌀 **尚未校准基准循环日！** 你已绑定循环周／单双周校历，只需点下方 **「🌀 校准」** 设置一次今天是 `Day X`（或 `Week A/B`），即可自动推算全年课表！",
+    "title": "📅 校历 · 09-07（Mon）｜ 常规日"
+  },
+  "en-unconfigured": {
+    "footer": {
+      "text": "💡 Tap a button below to open Setup or try a sample timetable"
+    },
+    "flags": 0,
+    "color": 5793266,
+    "type": "rich",
+    "description": "You haven't set up your timetable yet — it only takes **20 seconds** on mobile:\n1. Run **`/setup`** to pick your calendar (Weekly Mon–Fri for Primary, Cycle Day, Odd/Even, or `.ics`)\n2. Upload a timetable PDF, redeem a classmate share code, or paste AI-converted JSON\n3. Run **`/timetable`** anytime for live period countdowns, compressed schedules & room alerts!",
+    "title": "📅 Welcome to HK Primary & Secondary Timetable Bot!"
+  },
+  "en-error": {
+    "footer": {
+      "text": "🌐 Synced Unknown"
+    },
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "Date could not be recognized.",
+    "title": "📅 Calendar Lookup Notice"
+  },
+  "en-cycle": {
+    "footer": {
+      "text": "🏷️ Day 2 · 🌐 Unknown · Use menu below to switch"
+    },
+    "author": {
+      "name": "📅 Demo 2A Timetable · Room 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "☀️ Morning Lessons",
+        "value": "`P1 08:00` 📐 **MATH** Maths · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ Afternoon Lessons",
+        "value": "`P6 13:45` 👕 **PE** · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 Reminders",
+        "value": "帶備體育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "2A Electives: `ICT`",
+    "title": "📚 Day 2 Full Timetable 👕"
+  },
+  "en-week": {
+    "footer": {
+      "text": "📆 2026-09-07 · 🌐 Unknown · Use menu below to switch"
+    },
+    "author": {
+      "name": "📅 Demo 2A Timetable · Room 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "👕 09-07 (Mon) | Day 2 · 🌀Calibrated · ⏱️Compressed · PE",
+        "value": "📌 Open Day\n📚 `MATH` `PE 👕`"
+      },
+      {
+        "inline": false,
+        "name": "🛏️ 09-08 (Tue · Today) | Holiday",
+        "value": "🛏️ Rest Day"
+      },
+      {
+        "inline": false,
+        "name": "📝 09-09 (Wed) | Exam",
+        "value": "🛏️ Rest Day"
+      },
+      {
+        "inline": false,
+        "name": "🟢 09-12 (Sat) | Weekend Event",
+        "value": "📌 Club"
+      }
+    ],
+    "flags": 0,
+    "color": 8162559,
+    "type": "rich",
+    "description": "2A Timetable (Electives: `ICT` · Room `201`)",
+    "title": "📆 Next 7 Days Overview (09-07 – 09-13)"
+  },
+  "en-live": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · Use menu below to switch"
+    },
+    "author": {
+      "name": "📅 Demo 2A Timetable · Room 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "☀️ Morning Lessons",
+        "value": "▶️ `P1 08:00` 📐 **MATH** Maths · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ Afternoon Lessons",
+        "value": "`P6 13:45` 👕 **PE** · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 Reminders",
+        "value": "帶備體育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "✅ **Synced live `.ics` calendar** (`40` cycle days · `2` events)\n🕒 **Today** | 🏷️ `Day 2`\n08:15",
+    "title": "📅 Calendar · 09-07 (Mon) | Day 2 👕"
+  },
+  "en-compressed": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · Use menu below to switch"
+    },
+    "author": {
+      "name": "📅 Demo 2A Timetable · Room 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "⏱️ Session 1",
+        "value": "`P1 08:00` 📐 **MATH** Maths · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "📌 Other Periods",
+        "value": "`P6 13:45` 👕 **PE** · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 Reminders",
+        "value": "帶備體育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "🏫 **Using Shared School Calendar Snapshot**\n🏷️ `Day 2` | 🏫 `v2` | 🌀 **Class-Wide Calibration** | ⏱️ **Compressed Timetable**\n> 📢 **Class Sync Update (v2)**: Class timetable updated to v2\n> 📌 **Open Day**\n⏱️ *Compressed timetable active today.*\n**Upcoming Special Dates:**\n> 🔔 `09-06 (Sun)` Club",
+    "title": "📅 Calendar · 09-07 (Mon) | Day 2 👕"
+  },
+  "en-missing": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 Unknown · Use menu below to switch"
+    },
+    "author": {
+      "name": "📅 Demo 2A Timetable · Room 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "🗓️ Today's Schedule",
+        "value": "Tap **`🌀 Calibrate`** below to set today's Day X (or Week A/B), or tap `🔎 Lookup` and enter `Day 1` to preview."
+      }
+    ],
+    "flags": 0,
+    "color": 5793266,
+    "type": "rich",
+    "description": "🌀 **Calibration needed!** Tap **`🌀 Calibrate`** below once to set today's `Day X` (or `Week A/B`) and unlock automatic cycle calculation!",
+    "title": "📅 Calendar · 09-07 (Mon) | Regular"
+  },
+  "holiday": {
+    "footer": {
+      "text": "📅 2026-09-08 · 🌐 未知 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "🗓️ 今日安排",
+        "value": "🛏️ 今天是假期，無需按課表上課。"
+      }
+    ],
+    "flags": 0,
+    "color": 7064439,
+    "type": "rich",
+    "description": "🛏️ **假期**",
+    "title": "📅 校曆 · 09-08（Tue）｜ 🛏️ 假期"
+  },
+  "exam": {
+    "footer": {
+      "text": "📅 2026-09-09 · 🌐 未知 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "🗓️ 今日安排",
+        "value": "📝 今天是考試日程，請按考卷時間表應考。"
+      }
+    ],
+    "flags": 0,
+    "color": 8162559,
+    "type": "rich",
+    "description": "📝 **考試日程**",
+    "title": "📅 校曆 · 09-09（Wed）｜ 📝 考試日"
+  },
+  "weekend": {
+    "footer": {
+      "text": "📅 2026-09-12 · 🌐 未知 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "🗓️ 今日安排",
+        "value": "🟢 今天是週末無常規課表（上方為公開校曆活動記錄，請依學校通告為準）。"
+      }
+    ],
+    "flags": 0,
+    "color": 7064439,
+    "type": "rich",
+    "description": "> 📌 **Club**",
+    "title": "📅 校曆 · 09-12（Sat）｜ 🟢 週末"
+  },
+  "fallback": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "☀️ 上午課表（暫按常規鐘點）",
+        "value": "`P1 08:00` 📐 **MATH** 數學 · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午課表（暫按常規鐘點）",
+        "value": "`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 課表小提醒",
+        "value": "帶備體育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "🏷️ `Day 2` ｜ 🌀 **已套用颱風/手動校準** ｜ ⏱️ **壓縮時間表**\n> 📌 **Open Day**\n⏱️ *今日為壓縮時間表（下方暫按常規鐘點顯示；可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*",
+    "title": "📅 校曆 · 09-07（Mon）｜ Day 2 👕"
+  },
+  "no-import": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "🗓️ 今日安排",
+        "value": "📄 尚未匯入個人課表，請輸入 `/setup` 點「📄 上傳 PDF」或「📋 AI Prompt」匯入！"
+      },
+      {
+        "inline": false,
+        "name": "💡 課表小提醒",
+        "value": "帶備體育服"
+      }
+    ],
+    "flags": 0,
+    "color": 5793266,
+    "type": "rich",
+    "description": "🏷️ `Day 2`",
+    "title": "📅 校曆 · 09-07（Mon）｜ Day 2"
+  },
+  "cycle-empty": {
+    "footer": {
+      "text": "🏷️ Day 1 · 🌐 未知 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 School即時校曆"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "🗓️ 課表內容",
+        "value": "📄 這一天暫無排課。"
+      }
+    ],
+    "flags": 0,
+    "color": 5793266,
+    "type": "rich",
+    "title": "📚 Day 1 完整課表"
+  },
+  "expired": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "☀️ 上午課表",
+        "value": "`P1 08:00` 📐 **MATH** 數學 · `201` · Lee"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午課表",
+        "value": "`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**"
+      },
+      {
+        "inline": false,
+        "name": "💡 課表小提醒",
+        "value": "帶備體育服"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "⚠️ 同步提示：`timeout`\n🏷️ `Day 2` ｜ 🏫 `v2`",
+    "title": "📅 校曆 · 09-07（Mon）｜ Day 2 👕"
+  },
+  "oversized": {
+    "footer": {
+      "text": "📅 2026-09-07 · 🌐 08:30 · 下方拉表可隨時切換"
+    },
+    "author": {
+      "name": "📅 Demo 2A 班即時校曆 · 班房 201"
+    },
+    "fields": [
+      {
+        "inline": false,
+        "name": "☀️ 上午課表",
+        "value": "`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH…"
+      },
+      {
+        "inline": false,
+        "name": "☀️ 上午課表 (2)",
+        "value": "`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH…"
+      },
+      {
+        "inline": false,
+        "name": "☀️ 上午課表 (3)",
+        "value": "`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH…"
+      },
+      {
+        "inline": false,
+        "name": "☀️ 上午課表 (4)",
+        "value": "`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH** 數學 · `201` · Lee\n`P1 08:00` 📐 **MATH…"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午課表",
+        "value": "`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · *…"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午課表 (2)",
+        "value": "`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · *…"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午課表 (3)",
+        "value": "`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · *…"
+      },
+      {
+        "inline": false,
+        "name": "🌤️ 下午課表 (4)",
+        "value": "`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`**\n`P6 13:45` 👕 **PE** 體育 · **`📍Gym`*…"
+      },
+      {
+        "inline": false,
+        "name": "💡 課表小提醒",
+        "value": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz…"
+      }
+    ],
+    "flags": 0,
+    "color": 16098851,
+    "type": "rich",
+    "description": "🏷️ `Day 2`\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!…",
+    "title": "TitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitleTitle…"
+  }
+}
