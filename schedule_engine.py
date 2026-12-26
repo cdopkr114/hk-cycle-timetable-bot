@@ -1527,6 +1527,12 @@ def find_next_school_day(
     cmp_cfg = bell.get("compressed") or {}
     cmp_hm = _coerce_hm(cmp_cfg.get("dismissal_hm"), reg_hm) if cmp_cfg.get("dismissal_hm") else reg_hm
     cutoff_hm = cmp_hm if today_info["is_compressed"] else reg_hm
+    # A per-day lesson can run past a preset bell (e.g. a period 10 lab).
+    # Use the times resolved for this day, including compressed periods.
+    for lesson in today_info["lessons"]:
+        span = _parse_time_span_minutes(str(lesson.get("time") or ""))
+        if span:
+            cutoff_hm = max(cutoff_hm, divmod(span[1], 60))
 
     if today_info["cycle_day"] and (current.hour, current.minute) < cutoff_hm:
         return {

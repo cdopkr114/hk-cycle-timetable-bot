@@ -30,6 +30,7 @@ from timetable_parser import (
     build_elective_option_entries,
     elective_slot_defaults,
     format_bell_periods_text,
+    guard_partial_regular_bell,
     parse_bell_periods_text,
 )
 from ui_setup_common import (
@@ -828,6 +829,7 @@ class CustomBellModal(_OwnerScopedModal):
 
         status = "ok"
         bell: dict[str, Any] = {}
+        partial = False
         with self.db.transaction():
             user = self.db.get_user(self.user_id)
             if user is None:
@@ -842,6 +844,14 @@ class CustomBellModal(_OwnerScopedModal):
                 old_reg_p = {str(k): str(v) for k, v in (old_reg.get("periods") or {}).items()}
                 if old_reg_p and old_reg_p == reg_map:
                     bell["regular"] = copy.deepcopy(old_reg)
+                else:
+                    last_period = max(
+                        (int(item["period"]) for day in (user.get("cycle_days") or {}).values() for item in day),
+                        default=0,
+                    )
+                    partial = guard_partial_regular_bell(
+                        bell["regular"], last_period, previous_cutoff=old_reg.get("dismissal_hm"),
+                    )
                 old_cmp = old_bell.get("compressed") if isinstance(old_bell.get("compressed"), dict) else {}
                 old_cmp_p = {str(k): str(v) for k, v in (old_cmp.get("periods") or {}).items()}
                 if cmp_map and old_cmp_p and old_cmp_p == cmp_map:
@@ -878,6 +888,13 @@ class CustomBellModal(_OwnerScopedModal):
         else:
             cmp_span = ""
 
+        notice = ""
+        if partial:
+            h, m = bell["regular"]["dismissal_hm"]
+            notice = tr(
+                lang, f"\n⚠️ 未填寫末節鐘點，暫用 `{h:02d}:{m:02d}` 作放學時間，請核對。",
+                f"\n⚠️ The last period is missing. Please check the assumed dismissal time of `{h:02d}:{m:02d}`.",
+            )
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -885,7 +902,7 @@ class CustomBellModal(_OwnerScopedModal):
                 lang,
                 f"⏱️ **已更新貴校鐘點時間表！**（共 `{len(sorted_reg)}` 節 · 常規 `{reg_span}`{cmp_span}）",
                 f"⏱️ **Bell schedule updated!** (`{len(sorted_reg)}` periods · Regular `{reg_span}`{cmp_span})",
-            ),
+            ) + notice,
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
         )

@@ -1364,6 +1364,37 @@ def _extract_metadata_from_text(full_text: str) -> tuple[str, str]:
     return class_name, homeroom
 
 
+def guard_partial_regular_bell(
+    regular: dict[str, Any], last_period: int, *, source: dict[str, Any] | None = None,
+    previous_cutoff: list[int] | None = None,
+) -> bool:
+    """Avoid inferring dismissal and session labels from a partial list of bells."""
+    if max(map(int, regular["periods"])) >= last_period:
+        return False
+    source = source or {}
+    preset = get_default_bell_schedule(
+        "hk_9p" if last_period >= 9 else ("hk_8p" if last_period == 8 else "hk_7p")
+    )["regular"]
+    last_end = max(t[3] for t in _normalize_periods_dict(regular["periods"]))
+    cutoff = regular["dismissal_hm"]
+    inferred = cutoff[0] * 60 + cutoff[1] <= last_end
+    if inferred:
+        fallback = preset["dismissal_hm"]
+        if (isinstance(previous_cutoff, list) and len(previous_cutoff) == 2
+                and all(type(n) is int for n in previous_cutoff)
+                and 0 <= previous_cutoff[0] <= 23 and 0 <= previous_cutoff[1] <= 59
+                and previous_cutoff[0] * 60 + previous_cutoff[1] > last_end):
+            fallback = previous_cutoff
+        regular["dismissal_hm"] = max(fallback, list(divmod(last_end, 60)))
+    for key in ("morning_label", "afternoon_label"):
+        if not isinstance(source.get(key), str) or not source[key].strip():
+            regular[key] = ""
+    split = _parse_json_int_field(source.get("afternoon_start_period"))
+    if split is None or not 1 <= split <= 17:
+        regular["afternoon_start_period"] = preset["afternoon_start_period"]
+    return inferred
+
+
 def _infer_grid_bell(
     times: dict[str, str], day_specific: set[str], last_period: int, preset_key: str,
 ) -> tuple[dict[str, Any], bool]:
@@ -2425,22 +2456,8 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
             source_regular = data["bell_schedule"]["regular"]
 
     if bell is not None:
-        regular = bell["regular"]
-        if max(map(int, regular["periods"])) < max_p:
-            # A partial bell may specify a valid custom dismissal. Never derive
-            # dismissal or session labels from the last *known* morning lesson.
-            preset = get_default_bell_schedule(preset_key)["regular"]
-            last_end = max(t[3] for t in _normalize_periods_dict(regular["periods"]))
-            cutoff = regular["dismissal_hm"]
-            if cutoff[0] * 60 + cutoff[1] <= last_end:
-                regular["dismissal_hm"] = max(preset["dismissal_hm"], list(divmod(last_end, 60)))
-                warnings.append("JSON 鐘點未涵蓋末節，已參考預設放學時間，請核對。")
-            for key in ("morning_label", "afternoon_label"):
-                if not isinstance(source_regular.get(key), str) or not source_regular[key].strip():
-                    regular[key] = ""
-            split = _parse_json_int_field(source_regular.get("afternoon_start_period"))
-            if split is None or not 1 <= split <= 17:
-                regular["afternoon_start_period"] = preset["afternoon_start_period"]
+        if guard_partial_regular_bell(bell["regular"], max_p, source=source_regular):
+            warnings.append("JSON 鐘點未涵蓋末節，已參考預設放學時間，請核對。")
     else:
         inferred_reg: dict[str, str] = {}
         conflicting_inf: set[str] = set()
