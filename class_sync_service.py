@@ -693,12 +693,14 @@ def export_class_pack_json(
                 school.get("cache_cycle_days") or (school.get("cache_events") and not school.get("events_ics_url"))
             )
         ):
-            raw_cd = school.get("cache_cycle_days") or {}
-            raw_ev = school.get("cache_events") or []
-            school_payload["snapshot_cache"] = {
-                "cycle_days": {str(k): int(v) for k, v in list(raw_cd.items())[:1000] if str(v).isdigit()},
-                "event_ranges": deepcopy(list(raw_ev)[:1000]),
-            }
+            # Apply the same structural and size limits in both directions.
+            # A truncated pack could silently omit an exam or a suspension.
+            dates, ranges = _validate_snapshot_cache(
+                {"cycle_days": school["cache_cycle_days"], "event_ranges": school["cache_events"]},
+                calendar_mode=s_mode,
+                cycle_length=eff_cycle_len,
+            )
+            school_payload["snapshot_cache"] = {"cycle_days": dates, "event_ranges": ranges}
 
     pack = {
         "schema_version": CLASS_PACK_SCHEMA_VERSION,
@@ -895,11 +897,11 @@ def _validate_snapshot_cache(
     *,
     calendar_mode: str = "snapshot",
     cycle_length: int = 14,
-) -> tuple[dict[str, int], list[dict[str, Any]]] | None:
+) -> tuple[dict[str, int], list[dict[str, Any]]]:
     if not isinstance(raw_cache, dict):
-        return None
+        raise ValueError("`school.snapshot_cache` 必須是 JSON 物件。")
     clean_days: dict[str, int] = {}
-    raw_days = raw_cache.get("cycle_days") or {}
+    raw_days = raw_cache.get("cycle_days", {})
     if not isinstance(raw_days, dict) or len(raw_days) > 1000:
         raise ValueError("`school.snapshot_cache.cycle_days` 格式無效或超過 1000 筆。")
     max_slot = 5 if calendar_mode == "weekly" else (10 if calendar_mode == "odd_even" else max(1, min(14, int(cycle_length or 14))))
@@ -915,7 +917,7 @@ def _validate_snapshot_cache(
                 raise ValueError(f"`school.snapshot_cache.cycle_days[{ds}]` 的星期槽位 `{v}` 與實際星期不符。")
         clean_days[ds] = v
     clean_events: list[dict[str, Any]] = []
-    raw_evs = raw_cache.get("event_ranges") or []
+    raw_evs = raw_cache.get("event_ranges", [])
     if not isinstance(raw_evs, list) or len(raw_evs) > 1000:
         raise ValueError("`school.snapshot_cache.event_ranges` 格式無效或超過 1000 筆。")
     for ev in raw_evs:
@@ -925,13 +927,15 @@ def _validate_snapshot_cache(
         e_iso = _parse_iso_date_strict(ev.get("end", s_iso), "snapshot_cache.event_ranges.end")
         if date.fromisoformat(e_iso) < date.fromisoformat(s_iso):
             raise ValueError("`school.snapshot_cache.event_ranges` 結束日不可早於開始日。")
-        tags = ev.get("tags") if isinstance(ev.get("tags"), list) else []
-        clean_tags = [str(t)[:24] for t in tags[:6] if isinstance(t, str)]
+        tags = ev.get("tags", [])
+        if (not isinstance(tags, list) or len(tags) > 6
+                or any(not isinstance(t, str) or len(t) > 24 for t in tags)):
+            raise ValueError("`school.snapshot_cache.event_ranges[].tags` 必須是最多 6 個標籤的陣列，每個標籤最多 24 字。")
         clean_events.append({
             "start": s_iso,
             "end": e_iso,
             "summary": str(ev.get("summary") or "")[:160],
-            "tags": clean_tags,
+            "tags": list(tags),
         })
     return clean_days, clean_events
 

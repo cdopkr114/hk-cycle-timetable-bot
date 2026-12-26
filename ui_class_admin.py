@@ -77,6 +77,7 @@ _EN_SYNC_ERROR_MAP: tuple[tuple[str, str], ...] = (
     ("未通過安全檢查", "Calendar URL inside class pack failed SSRF security validation."),
     ("class_calibration", "Invalid `class_calibration` fields in class pack."),
     ("offline_config", "Invalid `offline_config` fields in class pack."),
+    ("格式無效或超過 1000 筆", "Invalid calendar data or too many entries. Limit 1000 dates and 1000 events per class pack."),
     ("snapshot_cache", "Invalid `snapshot_cache` fields in class pack."),
     ("suspended_dates", "Invalid `suspended_dates` entries in class pack."),
 )
