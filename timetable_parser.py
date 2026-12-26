@@ -615,6 +615,13 @@ def parse_period_and_time(cell_text: str) -> tuple[int | None, str]:
     - '108:30-09:15' (glued period 1 + 08:30)
     - '1\\n08:3009:15'
     """
+_ZH_PERIOD_MAP = {**ZH_DAY_MAP, "十五": 15, "十六": 16}
+_ZH_PERIOD_RE = re.compile(
+    r"第\s*([零〇一二三四五六七八九十百]+)"
+    r"(?:\s*[節节]?\s*[-/至到~]\s*第?\s*([零〇一二三四五六七八九十百]+))?\s*[節节]?"
+)
+
+
 def _parse_period_range_and_time(cell_text: str) -> tuple[int | None, int | None, str, bool]:
     """
     Internal parser returning (start_period, end_period, normalized_time, invalid_explicit_period).
@@ -669,12 +676,15 @@ def _parse_period_range_and_time(cell_text: str) -> tuple[int | None, int | None
     cleaned_no_time = re.sub(r"[\(（]?\b\d+\s*(?:mins?|minutes?|分鐘|分钟)\b[\)）]?", " ", cleaned_no_time, flags=re.I)
     cleaned_no_time = re.sub(r"\b(?:Hall|Room|Rm\.?)\s*\d+[A-Z]?\b", " ", cleaned_no_time, flags=re.I)
 
-    # Support Chinese numeral periods (第一節..第十四節)
-    m_zh_p = re.search(r"第\s*(十[一二三四]|[一二三四五六七八九十])\s*[節节]?", cleaned_no_time)
+    # Consume the entire numeral before checking limits. Periods go up to 16,
+    # whereas the shared cycle-day vocabulary stops at 14.
+    m_zh_p = _ZH_PERIOD_RE.search(cleaned_no_time)
     if m_zh_p:
-        p_num = ZH_DAY_MAP.get(m_zh_p.group(1))
-        if p_num is not None and 1 <= p_num <= 16:
-            return p_num, p_num, tm, False
+        p1 = _ZH_PERIOD_MAP.get(m_zh_p.group(1))
+        p2 = _ZH_PERIOD_MAP.get(m_zh_p.group(2) or m_zh_p.group(1))
+        if p1 is None or p2 is None or p2 < p1:
+            return None, None, tm, True
+        return p1, p2, tm, False
 
     # Prefer anchored / explicitly labelled period markers (supports double-period 'P3-4' -> (3, 4))
     m_pref = re.search(
@@ -848,6 +858,17 @@ def _extract_teacher_room_from_segment(
         up = tok.strip("()[]（）【】:：=@").upper()
         if not up or up in KNOWN_TEACHER_SKIP:
             continue
+        if "/" in up and not teacher and not room:
+            # A slash may join two teachers, two rooms, or both sets of codes.
+            rooms, teachers = [], []
+            for part in up.split("/"):
+                (rooms if COMMON_ROOM_RE.fullmatch(part) else teachers).append(part)
+            if rooms and teachers and all(
+                part not in KNOWN_TEACHER_SKIP and re.fullmatch(r"[A-Z][A-Z0-9]{1,5}", part)
+                for part in teachers
+            ):
+                teacher, room = "/".join(teachers), "/".join(rooms)
+                continue
         if COMMON_ROOM_RE.match(up) and not room:
             room = up
         elif not teacher and re.fullmatch(r"[A-Z][A-Z0-9]{1,5}(?:/[A-Z][A-Z0-9]{1,5})*", up):
@@ -1355,7 +1376,8 @@ def _continuation_header(
     patterns = (DAY_HEADER_RE, DAY_ZH_HEADER_RE, DAY_ROMAN_HEADER_RE, DAY_ALPHA_HEADER_RE,
                 week_ab_re, *(pattern for pattern, _ in WEEKDAY_HEADER_PATTERNS))
     for index, row in enumerate(table[:4]):
-        days = _detect_row_day_map(row, min_days=1)
+        above = table[index - 1] if index else None
+        days = _detect_row_day_map(row, min_days=1, above_row=above)
         if not days or index + 1 >= len(table):
             continue
         first = min(days)
