@@ -1364,6 +1364,35 @@ def _extract_metadata_from_text(full_text: str) -> tuple[str, str]:
     return class_name, homeroom
 
 
+def _infer_grid_bell(
+    times: dict[str, str], day_specific: set[str], last_period: int, preset_key: str,
+) -> tuple[dict[str, Any], bool]:
+    """Keep only clocks which can safely apply to every day in a PDF or JSON grid."""
+    known = _infer_afternoon_rollover(_normalize_periods_dict(times))
+    # Different days can have adjacent periods that overlap when superimposed.
+    # Both original times are already on the lessons, so leave those slots local.
+    local = set(day_specific)
+    for index, (p, _, start, *_) in enumerate(known):
+        for earlier, _, _, end, *_ in known[:index]:
+            if start < end:
+                local.update((str(earlier), str(p)))
+    shared = {str(p): span for p, span, *_ in known if str(p) not in local}
+    if str(last_period) in shared:
+        return build_bell_schedule_from_periods(shared), True
+
+    bell = get_default_bell_schedule(preset_key)
+    regular = bell["regular"]
+    # The renderer prefers global times. An incompatible preset would both
+    # mask an imported time and make the backup fail strict re-import.
+    for p, span, start, end, *_ in _normalize_periods_dict(regular["periods"]):
+        if str(p) in local or str(p) in shared:
+            continue
+        if all(end <= ks if p < k else start >= ke for k, _, ks, ke, *_ in known):
+            shared[str(p)] = span
+    regular["periods"] = shared
+    return bell, False
+
+
 def _continuation_header(
     table: list[list[str | None]], start_day: int,
 ) -> tuple[dict[int, int], int]:
@@ -1656,21 +1685,9 @@ def parse_timetable_tables(
     # Build bell schedule directly from parsed PDF period times when complete up to max_period
     max_period = max((item["period"] for items in grid.values() for item in items), default=7)
     preset_key = "hk_9p" if max_period >= 9 else ("hk_8p" if max_period == 8 else "hk_7p")
-    covers_last_period = bool(regular_periods and str(max_period) in regular_periods)
-    if covers_last_period:
-        bell = build_bell_schedule_from_periods(regular_periods)
-        bell_from_source = bool((bell.get("regular") or {}).get("periods"))
-        if not bell_from_source:
-            bell = get_default_bell_schedule(preset_key)
-    else:
-        bell = get_default_bell_schedule(preset_key)
-        if regular_periods:
-            # Keep preset dismissal_hm so partial times (e.g. only P1) never mark school dismissed at 08:45
-            bell_periods = dict((bell.get("regular") or {}).get("periods") or {})
-            bell_periods.update(regular_periods)
-            bell["regular"]["periods"] = bell_periods
-            warnings.append("PDF 僅辨識到部分節次鐘點（未涵蓋末節），已保留預設放學時間，建議稍後核對鐘點。")
-        bell_from_source = False
+    bell, bell_from_source = _infer_grid_bell(regular_periods, conflicting_bell_periods, max_period, preset_key)
+    if regular_periods and not bell_from_source:
+        warnings.append("PDF 僅辨識到部分節次鐘點（未涵蓋末節），已保留預設放學時間，建議稍後核對鐘點。")
 
     cycle_length = max(header_days)
     complete = len(grid) == cycle_length and total_lessons >= cycle_length * 5
@@ -2438,23 +2455,9 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
                         inferred_reg[pk] = norm_t
         for pk in conflicting_inf:
             inferred_reg.pop(pk, None)
-        if inferred_reg and str(max_p) in inferred_reg:
-            built_inf = build_bell_schedule_from_periods(inferred_reg)
-            if (built_inf.get("regular") or {}).get("periods"):
-                bell = built_inf
-                bell_from_source = True
-        elif inferred_reg:
+        bell, bell_from_source = _infer_grid_bell(inferred_reg, conflicting_inf, max_p, preset_key)
+        if inferred_reg and not bell_from_source:
             warnings.append("JSON 課表僅包含部分節次時間（未涵蓋末節），已保留預設放學時間。")
-
-        if bell is None:
-            bell = get_default_bell_schedule(preset_key)
-            # The renderer prefers global times. Leave conflicting slots to
-            # the individual day and retain all unambiguous imported times.
-            periods = bell["regular"]["periods"]
-            for pk in conflicting_inf:
-                periods.pop(pk, None)
-            for p, span, *_ in _infer_afternoon_rollover(_normalize_periods_dict(inferred_reg)):
-                periods[str(p)] = span
 
     student = data.get("student") if isinstance(data.get("student"), dict) else {}
     class_name = str(data.get("class_name") or student.get("class_name") or "").strip()
