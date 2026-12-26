@@ -1900,6 +1900,20 @@ def match_elective_choices(
     return chosen
 
 
+def elective_slot_defaults(
+    slot: dict[str, Any], option_id: str, option: dict[str, str],
+) -> tuple[str, str, bool]:
+    """Return inherited teacher, room and whether a slot-specific room applies."""
+    subject = option.get("subject") or option_id.split("#", 1)[0]
+    overrides = {str(k).upper(): str(v).upper() for k, v in (slot.get("room_override") or {}).items()}
+    special = overrides.get(option_id.upper()) or overrides.get(subject.upper())
+    return (
+        option.get("teacher") or str(slot.get("teacher") or ""),
+        special or option.get("room") or str(slot.get("room") or ""),
+        bool(special),
+    )
+
+
 def resolve_template_with_electives(
     template: dict[str, Any],
     selected_electives: dict[str, str],
@@ -1941,34 +1955,25 @@ def resolve_template_with_electives(
             teacher = str(item.get("teacher") or "")
             room = str(item.get("room") or "")
             note = str(item.get("note") or "")
-            overrides: dict[str, str] = {
-                str(k).upper(): str(v).upper()
-                for k, v in (item.get("room_override") or {}).items()
-            }
-
             if norm_subj_key in norm_selected:
                 chosen_tok = norm_selected[norm_subj_key]
                 opt_meta = (norm_group_lookup.get(norm_subj_key) or {}).get(chosen_tok, {})
                 subj = opt_meta.get("subject") or chosen_tok.split("#", 1)[0]
-                teacher = opt_meta.get("teacher") or teacher
-                default_room = opt_meta.get("room") or room
-                ov_room = overrides.get(chosen_tok) or overrides.get(subj.upper())
+                teacher, room, special = elective_slot_defaults(item, chosen_tok, opt_meta)
                 personal = (template.get("personal_lesson_edits") or {}).get(f"{day_key}:{p}")
                 if isinstance(personal, dict) and personal.get("option") == chosen_tok:
-                    teacher = personal["teacher"]
-                    room = personal["room"]
-                    if note == "選修組別" or note.startswith(("含特例課室覆蓋(", "特例課室 ")):
-                        note = ""
-                elif ov_room:
-                    room = ov_room
+                    teacher = personal.get("teacher", teacher)
+                    if "room" in personal:
+                        room = personal["room"]
+                        special = False
+                if special:
                     note = f"特例課室 {room}"
                     special_notes.append(f"第 {p} 節 **{subj}** 改於 **`{room}`** 上課（非平時課室）")
-                else:
-                    room = default_room
-                    if note == "選修組別" or note.startswith("含特例課室覆蓋("):
-                        note = ""
+                elif note == "選修組別" or note.startswith(("含特例課室覆蓋(", "特例課室 ")):
+                    note = ""
             else:
                 subj = raw_subj.upper() if len(raw_subj) <= 10 else raw_subj
+                overrides = {str(k).upper(): str(v).upper() for k, v in (item.get("room_override") or {}).items()}
                 ov_room = overrides.get(subj.upper())
                 if ov_room:
                     room = ov_room
@@ -2503,9 +2508,10 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
     edits = data.get("personal_lesson_edits")
     if isinstance(edits, dict) and normalized_groups:
         template["personal_lesson_edits"] = {
-            key: {field: item[field] for field in ("option", "teacher", "room")}
+            key: {field: item[field] for field in ("option", "teacher", "room") if field in item}
             for key, item in edits.items()
             if re.fullmatch(r"(?:[1-9]|1[0-4]):(?:[1-9]|1[0-6])", key) and isinstance(item, dict)
-            and all(isinstance(item.get(field), str) for field in ("option", "teacher", "room"))
+            and isinstance(item.get("option"), str) and ("teacher" in item or "room" in item)
+            and all(isinstance(item[field], str) for field in ("teacher", "room") if field in item)
         }
     return {"ok": True, "error": "", "template": template, "warnings": warnings}

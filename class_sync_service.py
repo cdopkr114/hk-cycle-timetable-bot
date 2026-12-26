@@ -87,7 +87,7 @@ def _migrate_personal_lesson_edits(
         old_entries = old_group_entries.get(gk) or []
         new_entries = new_group_entries.get(gk) or []
         old_ent = next((e for e in old_entries if e["option_id"].upper() == old_opt_upper), None)
-        if old_ent is None:
+        if old_ent is None or old_entries == new_entries:
             return old_opt_upper
         old_same_subject = [e for e in old_entries if e["subject"] == old_ent["subject"]]
         same_subject = [e for e in new_entries if e["subject"] == old_ent["subject"]]
@@ -136,8 +136,7 @@ def _migrate_personal_lesson_edits(
         if mapped_opt == expected_opt:
             kept[sk] = {
                 "option": expected_opt,
-                "teacher": str(edit.get("teacher") or ""),
-                "room": str(edit.get("room") or ""),
+                **{field: str(edit[field] or "") for field in ("teacher", "room") if field in edit},
             }
     return kept
 

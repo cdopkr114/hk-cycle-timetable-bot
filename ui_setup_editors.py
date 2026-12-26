@@ -28,6 +28,7 @@ from timetable_parser import (
     _normalize_group_key,
     build_bell_schedule_from_periods,
     build_elective_option_entries,
+    elective_slot_defaults,
     format_bell_periods_text,
     parse_bell_periods_text,
 )
@@ -83,12 +84,26 @@ def _sync_raw_template_lesson(
         )
         if sel_subj and str(new_entry.get("subject") or "").strip().upper() == sel_subj:
             edits = dict(raw_tpl.get("personal_lesson_edits") or {})
-            edits[f"{day_key}:{period_num}"] = {
-                "option": matched_sel,
-                "teacher": new_entry.get("teacher") or "",
-                "room": new_entry.get("room") or "",
-            }
-            tpl_copy["personal_lesson_edits"] = edits
+            teacher, room, special = elective_slot_defaults(day_rows[idx], matched_sel, matched_entry or {})
+            # Keep the displayed row in sync immediately when the user restores
+            # the inherited special room, even before the next class publication.
+            if special and new_entry.get("room") == room:
+                new_entry["note"] = f"特例課室 {room}"
+            # Missing means inherited. An empty string explicitly clears a value.
+            changes = {}
+            for field, inherited in (("teacher", teacher), ("room", room)):
+                value = new_entry.get(field) or ""
+                if value != inherited:
+                    changes[field] = value
+            key = f"{day_key}:{period_num}"
+            if changes:
+                edits[key] = {"option": matched_sel, **changes}
+            else:
+                edits.pop(key, None)
+            if edits:
+                tpl_copy["personal_lesson_edits"] = edits
+            else:
+                tpl_copy.pop("personal_lesson_edits", None)
             return tpl_copy
     if raw_tpl.get("personal_lesson_edits"):
         edits = dict(raw_tpl["personal_lesson_edits"])
