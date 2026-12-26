@@ -16,6 +16,7 @@ from copy import deepcopy
 from datetime import date
 from typing import Any
 
+from calendar_rules import calibration_cycle_length, format_date_spans
 from db import TimetableDB, atomic
 from hk_holidays import (
     DEFAULT_SUBJECTS,
@@ -25,7 +26,6 @@ from hk_holidays import (
 )
 from json_import import load_import_json
 from profile_guard import STALE_FORM, timetable_revision
-from schedule_engine import calibration_cycle_length, format_date_spans
 from ssrf_guard import SSRFBlockedError, validate_public_https_url
 from timetable_parser import (
     _normalize_group_key,

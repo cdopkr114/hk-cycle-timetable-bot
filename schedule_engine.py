@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from calendar_rules import calibration_cycle_length, format_date_spans
 from db import TimetableDB
 from hk_holidays import (
     HIGHLIGHT_CHAIN_CODES,
@@ -776,28 +777,6 @@ def expand_date_ranges(ranges: list[dict[str, str]], max_days_per_range: int = 1
     return sorted(dates)
 
 
-def format_date_spans(iso_dates: list[str]) -> str:
-    """Group only truly consecutive ISO dates into start..end ranges and join disjoint spans with ', '."""
-    parsed: list[date] = []
-    for raw in sorted(set(iso_dates or [])):
-        try:
-            parsed.append(date.fromisoformat(str(raw).strip()))
-        except ValueError:
-            continue
-    if not parsed:
-        return ""
-    spans: list[str] = []
-    start = end = parsed[0]
-    for cur in parsed[1:]:
-        if (cur - end).days == 1:
-            end = cur
-        else:
-            spans.append(f"{start.isoformat()}..{end.isoformat()}" if start != end else start.isoformat())
-            start = end = cur
-    spans.append(f"{start.isoformat()}..{end.isoformat()}" if start != end else start.isoformat())
-    return ", ".join(spans)
-
-
 def _build_date_lookup(ranges: list[dict[str, str]], *, max_days_per_range: int = 180) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for r in ranges:
@@ -946,31 +925,6 @@ def _prepare_calendar_context(
                 include(start, end, label, {tag} if tag else set(ev.get("tags") or []))
 
     return _SchoolDays(offline_cfg, closures, extra_school_days=extra_school_days), events, tags
-
-
-def calibration_cycle_length(
-    school: dict[str, Any] | None,
-    grid: dict[str, Any],
-    template: dict[str, Any] | None = None,
-) -> int:
-    """Official cycle lengths take priority. Placeholder directory schools defer to the timetable template."""
-    school = school or {}
-    cfg = school.get("offline_config") or {}
-    if school.get("calendar_mode") == "weekly":
-        return 5
-    if school.get("calendar_mode") == "odd_even" or cfg.get("anchor_week"):
-        return 10
-    is_placeholder = bool(
-        cfg.get("cycle_length_placeholder")
-        or cfg.get("directory_source") in ("ics_events", "web_calendar", "ics_events_only", "web_calendar_only")
-    )
-    length = int(school.get("cycle_length") or cfg.get("cycle_length") or 0)
-    if not length or is_placeholder:
-        last_day = max((int(k) for k in grid if str(k).isdecimal()), default=0)
-        tpl_len = int((template or {}).get("cycle_length") or 0)
-        inferred = max(tpl_len, last_day)
-        length = inferred if inferred >= 2 else (length or 6)
-    return max(2, min(14, length))
 
 
 def compute_offline_cycle_day(
