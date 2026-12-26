@@ -662,10 +662,15 @@ class TimetableDB:
             ),
         )
         if existing and (existing["cycle_ics_url"], existing["events_ics_url"]) != (next_cycle_url, next_events_url):
-            # Events can be a merge of both feeds. Do not reuse them for different sources.
+            # Static dates are independent of the events URL. Never carry
+            # dates from a removed/replaced cycle feed into the new calendar.
+            keep_static_days = (
+                not existing["cycle_ics_url"] and not next_cycle_url
+                and existing["calendar_mode"] == calendar_mode
+            )
             self._update_school_cache_unlocked(
                 school_key,
-                cycle_days={},
+                cycle_days=existing["cache_cycle_days"] if keep_static_days else {},
                 event_ranges=[],
                 synced_at_ts=0,
                 synced_at_local="",

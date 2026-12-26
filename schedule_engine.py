@@ -548,7 +548,7 @@ def _calendar_result(school: dict[str, Any] | None, lang: str) -> dict[str, Any]
                 "odd_even": tr(lang, "固定單雙周推算引擎（Week A / B）", "Fixed Odd/Even Engine (Week A / B)"),
                 "weekly": tr(lang, "固定星期一至五（小學／固定週）", "Fixed Weekly Engine (Mon–Fri)"),
             }[mode]
-    elif mode in ("ics", "hybrid") and not row.get("cycle_ics_url"):
+    elif mode in ("ics", "hybrid") and not row.get("cycle_ics_url") and not days and not error:
         error = tr(lang, "尚未設定循環日 .ics 連結", "Cycle-day .ics URL not configured")
     partial = error in (_PARTIAL_REFRESH, _PARTIAL_RRULE)
     if error == _PARTIAL_REFRESH:
@@ -558,6 +558,7 @@ def _calendar_result(school: dict[str, Any] | None, lang: str) -> dict[str, Any]
         error = tr(lang, "校曆已更新，但包含少量未支援的重複規則，部分活動可能未完整展開。",
                    "Calendar updated, but some events used unsupported recurrence rules and may be incomplete.")
     return {
+        "cycle_length": row.get("cycle_length"),
         "synced_at_ts": row.get("synced_at_ts", 0),
         "synced_at_local": label or tr(lang, "尚未同步成功", "Not synced yet"),
         "cycle_days_count": len(days),
@@ -602,7 +603,8 @@ def sync_school_calendar(
         elif not force and cache_fresh:
             return _calendar_result(school, lang)
 
-        days = school["cache_cycle_days"] if mode == "odd_even" else {}
+        # Activity-only refreshes must not erase a pack's explicit cycle dates.
+        days = school["cache_cycle_days"] if not cycle_url else {}
         events: list[dict[str, Any]] = []
         next_ext_events: Any = None
         next_cycle_len: int | None = None
@@ -2163,8 +2165,7 @@ def build_user_schedule_payload(
         return {"kind": "unconfigured", "language": normalize_lang(user.get("language"))}, None
 
     school = db.get_school(user["school_key"]) if user.get("school_key") else None
-    runtime_cfg = build_runtime_user_config(user, school)
-    lang = runtime_cfg["language"]
+    lang = normalize_lang(user.get("language"))
     mode_key = (mode or "next_school").strip().lower()
     custom_q = (custom or "").strip()
 
@@ -2194,6 +2195,11 @@ def build_user_schedule_payload(
     else:
         cal = sync_school_calendar(db, school["school_key"], force=False, lang=lang)
 
+    # A refresh can discover a longer cycle. Use the length from the same
+    # calendar result for the very first card as well as future cache hits.
+    if school and cal.get("cycle_length"):
+        school = {**school, "cycle_length": cal["cycle_length"]}
+    runtime_cfg = build_runtime_user_config(user, school)
     payload = _build_payload_with_cal(
         runtime_cfg,
         cal,
