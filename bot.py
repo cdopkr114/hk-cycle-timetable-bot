@@ -1267,7 +1267,10 @@ class TimetableBotClient(discord.Client):
     async def dispatch_due_dm_pushes(self, now_dt: datetime | None = None) -> dict[str, int]:
         """Deliver nightly tomorrow-school-day timetable cards to users whose HKT push time is due."""
         async with self._dm_dispatch_lock:
-            return await self._dispatch_due_dm_pushes(now_dt)
+            with self.db.dm_dispatch_slot() as acquired:
+                if not acquired:
+                    return {"sent": 0, "skipped": 0, "forbidden_disabled": 0, "errors": 0}
+                return await self._dispatch_due_dm_pushes(now_dt)
 
     async def _dispatch_due_dm_pushes(self, now_dt: datetime | None) -> dict[str, int]:
         current = now_dt or get_local_now()
@@ -1368,11 +1371,26 @@ class TimetableBotClient(discord.Client):
                     ),
                     embed=embed,
                 )
-                await asyncio.to_thread(self.db.record_dm_delivery, fresh, target_date)
+                # Once Discord accepted the message, finish the receipt before
+                # releasing the batch lock or allowing shutdown to close SQLite.
+                receipt = asyncio.create_task(asyncio.to_thread(self.db.record_dm_delivery, fresh, target_date))
+                try:
+                    await asyncio.shield(receipt)
+                except asyncio.CancelledError:
+                    try:
+                        await receipt
+                    except Exception as err:
+                        # Keep shutdown cancellation even if SQLite failed too.
+                        print(f"⚠️ Nightly DM receipt warning: {type(err).__name__}", file=sys.stderr)
+                    raise
                 stats["sent"] += 1
             except (discord.Forbidden, discord.NotFound):
-                disabled = fresh and await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=True)
-                stats["forbidden_disabled" if disabled else "skipped"] += 1
+                try:
+                    disabled = fresh and await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=True)
+                    stats["forbidden_disabled" if disabled else "skipped"] += 1
+                except Exception as err:
+                    print(f"⚠️ Nightly DM disable warning: {type(err).__name__}", file=sys.stderr)
+                    stats["errors"] += 1
             except Exception as err:
                 print(f"⚠️ Nightly DM push warning: {type(err).__name__}", file=sys.stderr)
                 stats["errors"] += 1

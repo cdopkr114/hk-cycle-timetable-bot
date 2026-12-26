@@ -196,6 +196,7 @@ class TimetableDB:
         self._is_special_uri = raw_str == ":memory:" or raw_str.startswith("file:")
         self._lock = threading.RLock()
         self._backup_lock = threading.Lock()
+        self._dm_batch_lock = threading.Lock()
         self._refresh_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
         if self._is_special_uri:
             self.db_path = Path(raw_str)
@@ -1168,6 +1169,33 @@ class TimetableDB:
             return self.get_user(uid)
 
     # ---------- Nightly DM Push ----------
+
+    @contextmanager
+    def dm_dispatch_slot(self) -> Iterator[bool]:
+        """Only one sender per database. Never hold a SQLite transaction over network I/O."""
+        if not self._dm_batch_lock.acquire(blocking=False):
+            yield False
+            return
+        fd = None
+        try:
+            if self._file_backed and fcntl is not None:
+                # A separate, stable inode avoids interfering with SQLite's own
+                # locks. Closing the descriptor releases the lock, even on exit.
+                path = self.db_path.resolve()
+                lock = path.with_name(path.name + ".dm.lock")
+                fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    yield False
+                    return
+            yield True
+        finally:
+            try:
+                if fd is not None:
+                    os.close(fd)
+            finally:
+                self._dm_batch_lock.release()
 
     def update_user_dm_push(
         self,
