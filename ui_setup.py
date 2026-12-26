@@ -470,10 +470,12 @@ class ElectivePickerView(discord.ui.View):
             return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
-            content=tr(
-                lang,
-                f"🎉 **個人選修已綁定完成！** 你的選修組合：`{resolved['electives_summary']}`\n現在隨時敲 `/timetable` 就可以查課表啦！",
-                f"🎉 **Electives saved!** Your electives: `{resolved['electives_summary']}`\nRun `/timetable` anytime to view your schedule!",
+            content=clamp_content(
+                tr(
+                    lang,
+                    f"🎉 **個人選修已綁定完成！** 你的選修組合：`{resolved['electives_summary']}`\n現在隨時敲 `/timetable` 就可以查課表啦！",
+                    f"🎉 **Electives saved!** Your electives: `{resolved['electives_summary']}`\nRun `/timetable` anytime to view your schedule!",
+                )
             ),
             embed=embed,
             view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
@@ -1316,7 +1318,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
             return
 
         def redeem(db: TimetableDB, uid: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool] | None:
-            code = db.redeem_share_code(raw_code)
+            code = db.redeem_share_code(raw_code, require_valid_template=True)
             if code is None:
                 return None
             tpl = code["payload"].get("template") or {}
@@ -1329,6 +1331,12 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
             redeemed = self._apply_if_current(redeem)
         except StaleProfileError:
             await reject_stale_edit(interaction, lang)
+            return
+        except ValueError as err:
+            await interaction.response.send_message(
+                tr(lang, f"⚠️ {err}", f"⚠️ Invalid or corrupted share code template."),
+                ephemeral=True,
+            )
             return
         if redeemed is None:
             await interaction.response.send_message(
@@ -1863,7 +1871,13 @@ class CalibrationModal(_OwnerScopedModal):
                 "suspended_dates": susp_dates,
                 "note": "weekly_suspension",
             }
-            self.db.update_user_calibration(self.user_id, cal_payload_wk)
+            with self.db.transaction():
+                cur = self.db.get_user(self.user_id)
+                stale = cur is None or self._source != (editor_context(cur), cur.get("calibration"))
+                updated = None if stale else self.db.update_user_calibration(self.user_id, cal_payload_wk)
+            if stale or updated is None:
+                await reject_stale_edit(interaction, lang)
+                return
             span_s = format_date_spans(susp_dates)
             if self.from_setup:
                 embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -1950,7 +1964,13 @@ class CalibrationModal(_OwnerScopedModal):
         }
         if anchor_week:
             cal_payload["anchor_week"] = anchor_week
-        self.db.update_user_calibration(self.user_id, cal_payload)
+        with self.db.transaction():
+            cur = self.db.get_user(self.user_id)
+            stale = cur is None or self._source != (editor_context(cur), cur.get("calibration"))
+            updated = None if stale else self.db.update_user_calibration(self.user_id, cal_payload)
+        if stale or updated is None:
+            await reject_stale_edit(interaction, lang)
+            return
         label_txt = f"Week {anchor_week}" if anchor_week else f"Day {d_val}"
         if self.from_setup:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -2032,7 +2052,7 @@ def format_date_ranges_text(ranges: list[dict[str, str]] | None) -> str:
     for r in ranges or []:
         s = str(r.get("start") or "").strip()
         e = str(r.get("end") or s).strip()
-        lbl = str(r.get("label") or "").strip()
+        lbl = re.sub(r"[\r\n]+", " ", str(r.get("label") or "")).strip()
         if not s:
             continue
         span = f"{s}..{e}" if (e and e != s) else s
@@ -2071,10 +2091,11 @@ class EditOfflineEventsModal(_OwnerScopedModal):
         self._hidden = {}
         defaults = {}
         for key in ("holidays", "exams", "compressed"):
-            ranges = off_cfg.get(key) or []
+            ranges = [r for r in (off_cfg.get(key) or []) if str(r.get("start") or "").strip()]
             visible = _truncate_lines_to_limit(format_date_ranges_text(ranges), 2000)
             defaults[key] = visible
-            self._hidden[key] = ranges[len(visible.splitlines()):]
+            shown_count = len(visible.splitlines()) if visible else 0
+            self._hidden[key] = ranges[shown_count:]
 
         def overflow_hint(key: str) -> str | None:
             count = len(self._hidden[key])
@@ -2163,8 +2184,9 @@ class EditOfflineEventsModal(_OwnerScopedModal):
                 self.compressed_input.value, default_label=tr(lang, "壓縮時間表", "Compressed Timetable"), strict=True
             )
         except ValueError as err:
+            err_l = _localize_modal_err(str(err), lang)
             await interaction.response.send_message(
-                tr(lang, f"⚠️ 日期格式有誤：{err}", f"⚠️ Invalid date format: {err}"),
+                tr(lang, f"⚠️ 日期格式有誤：{err_l}", f"⚠️ Invalid date format: {err_l}"),
                 ephemeral=True,
             )
             return
@@ -2873,7 +2895,9 @@ class CalendarMenuView(_OwnerScopedSubMenu):
                 back_btn.callback = self._on_back  # type: ignore[method-assign]
                 self.add_item(back_btn)
             else:
-                if school.get("events_ics_url"):
+                if school.get("events_ics_url") or (
+                    school.get("calendar_mode") == "hybrid" and school.get("cycle_ics_url")
+                ):
                     refresh_btn = discord.ui.Button(label=tr(lang, "🔄 刷新校曆", "🔄 Refresh"), style=discord.ButtonStyle.primary, row=0)
                     refresh_btn.callback = self._on_refresh  # type: ignore[method-assign]
                     self.add_item(refresh_btn)
@@ -2989,16 +3013,36 @@ class CalendarMenuView(_OwnerScopedSubMenu):
                 ephemeral=True,
             )
             return
-        if not self.bound_school:
+        cur_user = self.db.get_user(self.user_id)
+        cur_school = self.db.get_school(cur_user["school_key"]) if (cur_user and cur_user.get("school_key")) else None
+        if not cur_school:
             await self._go_home(interaction)
             return
+        old_key = (self.bound_school or {}).get("school_key")
+        has_live = bool(
+            (cur_school.get("calendar_mode") in ("ics", "hybrid") and cur_school.get("cycle_ics_url"))
+            or cur_school.get("events_ics_url")
+        )
+        if (old_key and cur_school["school_key"] != old_key) or not has_live:
+            banner = _format_bound_school_banner(cur_school, lang)
+            await interaction.response.edit_message(
+                content=tr(
+                    lang,
+                    f"ℹ️ 你的學校校曆已變更，已為你更新面板：\n\n{banner}",
+                    f"ℹ️ Your bound school calendar changed — panel updated:\n\n{banner}",
+                ),
+                embed=None,
+                view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=False),
+            )
+            return
         await interaction.response.defer()
-        res = await asyncio.to_thread(sync_school_calendar, self.db, self.bound_school["school_key"], force=True, lang=lang)
-        banner = _format_bound_school_banner(self.bound_school, lang)
+        res = await asyncio.to_thread(sync_school_calendar, self.db, cur_school["school_key"], force=True, lang=lang)
+        fresh_school = self.db.get_school(cur_school["school_key"]) or cur_school
+        banner = _format_bound_school_banner(fresh_school, lang)
         if res.get("live_ok") and res.get("last_error"):
             status_line = f"⚠️ {res['last_error']}"
         elif res.get("live_ok"):
-            if self.bound_school.get("calendar_mode") != "ics" and int(res.get("cycle_days_count") or 0) == 0:
+            if fresh_school.get("calendar_mode") not in ("ics", "hybrid") and int(res.get("cycle_days_count") or 0) == 0:
                 status_line = tr(
                     lang,
                     f"✅ **已刷新官網活動 `.ics`！**（共 `{res['event_ranges_count']}` 條官方假期與活動 · `{res['synced_at_local']}`）",
@@ -3289,7 +3333,7 @@ class ShareBotView(discord.ui.View):
         return True
 
     async def _on_post_public(self, interaction: discord.Interaction) -> None:
-        lang = _user_lang(self.db, self.user_id)
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
         wait_s = self.cooldowns.check_and_touch(self.user_id, "bot_share_post", 30.0)
         if wait_s > 0:
             await interaction.response.send_message(
@@ -3307,6 +3351,7 @@ class ShareBotView(discord.ui.View):
             in_guild=True,
             from_setup=False,
             public_card=True,
+            lang_override=lang,
         )
         await interaction.response.send_message(embed=pub_embed, view=pub_view, ephemeral=False)
 
@@ -3408,16 +3453,32 @@ class MoreMenuView(_OwnerScopedSubMenu):
             )
             return
 
-        user = self.db.get_user(self.user_id)
-        if not user or not any((user.get("cycle_days") or {}).values()):
+        try:
+            with self.db.transaction():
+                user = self.db.get_user(self.user_id)
+                if not user or not any((user.get("cycle_days") or {}).values()):
+                    code = ""
+                else:
+                    school_key = user.get("school_key") or ""
+                    tpl = strip_personal_template_fields(user)
+                    code = self.db.create_share_code(
+                        self.user_id,
+                        school_key,
+                        {"template": tpl},
+                        require_school_exists=True,
+                    )
+        except ValueError as err:
+            await interaction.response.send_message(
+                tr(lang, f"⚠️ {err}", f"⚠️ Could not create share code: {err}"),
+                ephemeral=True,
+            )
+            return
+        if not code:
             await interaction.response.send_message(
                 tr(lang, "⚠️ 請先匯入班別課表後再產生分享碼哦！", "⚠️ Please import a timetable before creating a share code!"),
                 ephemeral=True,
             )
             return
-        school_key = user.get("school_key") or ""
-        tpl = strip_personal_template_fields(user)
-        code = self.db.create_share_code(self.user_id, school_key, {"template": tpl})
         embed = discord.Embed(
             title=tr(lang, f"🔗 同班 10 秒分享碼已產生：{code}", f"🔗 Classmate Share Code Ready: {code}"),
             description=tr(

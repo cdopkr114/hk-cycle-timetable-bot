@@ -51,6 +51,13 @@ def _normalize_opt_out_host(raw_item: Any) -> str:
         host = (urllib.parse.urlsplit(cand).hostname or "").strip().lower()
     except ValueError:
         return ""
+    host = host.rstrip(".")
+    if not host:
+        return ""
+    try:
+        host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        pass
     return host.rstrip(".").removeprefix("www.")
 
 
@@ -212,14 +219,21 @@ def _probe_one(
         if src_type == "ics_cycle":
             if int(info.get("cycle_days_count", 0)) >= min_cycle_days:
                 return {"status": "ics_cycle_ok", "entry": entry, "info": info}
-            # Stray 1-2 day sports/camp "Day 1/2" match: fall back to events-only (preferring school-owned feed over generic HK holidays)
+            # Stray 1-2 day sports/camp "Day 1/2" match: fall back to events-only (pairing URL strictly with its own events)
             raw_ev_url = info.get("events_ics_url") or ""
             raw_cyc_url = info.get("cycle_ics_url") or ""
-            if raw_ev_url and _is_generic_holiday_feed(raw_ev_url) and raw_cyc_url and not _is_generic_holiday_feed(raw_cyc_url):
-                ev_url = raw_cyc_url
-            else:
-                ev_url = raw_ev_url or raw_cyc_url or ""
-            ev_ranges = info.get("event_ranges") or []
+            inline_evs = list(info["inline_event_ranges"]) if "inline_event_ranges" in info else list(info.get("event_ranges") or [])
+            ext_evs = list(info["external_events"]) if "external_events" in info else list(info.get("event_ranges") or [])
+            ev_url = ""
+            ev_ranges: list[dict[str, Any]] = []
+            if raw_ev_url and not _is_generic_holiday_feed(raw_ev_url) and ext_evs:
+                ev_url, ev_ranges = raw_ev_url, ext_evs
+            elif raw_cyc_url and not _is_generic_holiday_feed(raw_cyc_url) and inline_evs:
+                ev_url, ev_ranges = raw_cyc_url, inline_evs
+            elif raw_ev_url and ext_evs:
+                ev_url, ev_ranges = raw_ev_url, ext_evs
+            elif raw_cyc_url and inline_evs:
+                ev_url, ev_ranges = raw_cyc_url, inline_evs
             if ev_url and ev_ranges:
                 info = dict(info)
                 info["source_type"] = "ics_events"
@@ -227,6 +241,9 @@ def _probe_one(
                 info["events_ics_url"] = ev_url
                 info["cycle_days"] = {}
                 info["cycle_days_count"] = 0
+                info["event_ranges"] = ev_ranges
+                info["external_events"] = list(ev_ranges)
+                info["events_count"] = len(ev_ranges)
                 info["school_key"] = make_school_key(entry["url"]) if _is_generic_holiday_feed(ev_url) else make_school_key(ev_url)
                 return {"status": "ics_events_only", "entry": entry, "info": info}
             return {"status": "no_ics_found", "entry": entry, "detail": "too_few_cycle_days"}
@@ -246,17 +263,33 @@ def _probe_one(
         return {"status": "error", "entry": entry, "detail": f"{type(err).__name__}: {err}"}
 
 
+def _site_identity_key(raw_url: str) -> str:
+    """Canonical site key stripping trailing slash / www. / tracking params so rescans stay stable."""
+    norm = _normalize_edb_url(raw_url)
+    if norm is not None:
+        _, host, dedup_path = norm
+        return make_school_key(f"https://{host}{dedup_path}")
+    return make_school_key(raw_url)
+
+
 def _resolve_directory_school_key(db: TimetableDB, entry: dict[str, str], info: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     """Avoid cross-school collisions on shared generic holiday feeds while staying compatible with existing rows."""
     cand_key = info["school_key"]
-    site_key = make_school_key(entry["url"])
+    site_key = _site_identity_key(entry["url"])
+    legacy_site_key = make_school_key(entry["url"])
     ev_url = info.get("events_ics_url") or ""
     if _is_generic_holiday_feed(ev_url) and not info.get("cycle_ics_url"):
         cand_key = site_key
 
+    def _find_by_site() -> dict[str, Any] | None:
+        found = db.find_directory_school_by_site(site_key)
+        if found is None and legacy_site_key != site_key:
+            found = db.find_directory_school_by_site(legacy_site_key)
+        return found
+
     existing = db.get_school(cand_key)
     if existing is None:
-        by_site = db.find_directory_school_by_site(site_key)
+        by_site = _find_by_site()
         if by_site is not None:
             return by_site["school_key"], by_site
     if existing is not None:
@@ -264,10 +297,19 @@ def _resolve_directory_school_key(db: TimetableDB, entry: dict[str, str], info: 
         ex_host = _normalize_opt_out_host(existing.get("calendar_page_url") or "")
         entry_host = _normalize_opt_out_host(entry.get("host") or "")
         info_host = _normalize_opt_out_host(info.get("calendar_page_url") or "")
+        ex_dir_site = ex_off.get("directory_site")
+        same_site = ex_dir_site in (None, site_key, legacy_site_key)
         # Different school sharing the same external .ics URL -> isolate under the school's own website key
-        if (ex_off.get("user_submitted_ics") or ex_off.get("directory_site", site_key) != site_key
+        if (ex_off.get("user_submitted_ics") or not same_site
                 or (ex_host and entry_host and ex_host != entry_host and (not info_host or ex_host != info_host))):
+            by_site = _find_by_site()
+            if by_site is not None:
+                return by_site["school_key"], by_site
             existing = db.get_school(site_key)
+            if existing is None and legacy_site_key != site_key:
+                existing = db.get_school(legacy_site_key)
+                if existing is not None:
+                    site_key = legacy_site_key
             if existing and (existing.get("offline_config") or {}).get("user_submitted_ics"):
                 site_key = "dir-" + site_key
                 existing = db.get_school(site_key)
@@ -276,14 +318,25 @@ def _resolve_directory_school_key(db: TimetableDB, entry: dict[str, str], info: 
 
 
 @atomic
-def _save_discovered_school(db: TimetableDB, status: str, entry: dict[str, str], info: dict[str, Any]) -> str | None:
+def _save_discovered_school(
+    db: TimetableDB,
+    status: str,
+    entry: dict[str, str],
+    info: dict[str, Any],
+    *,
+    probe_started_ts: float | None = None,
+) -> str | None:
     """Persist discovered cycle .ics, events-only .ics, or web calendar into SQLite `schools` table."""
     s_key, existing = _resolve_directory_school_key(db, entry, info)
     bilingual_name, bilingual_short = _format_bilingual_names(entry, info.get("name_hint", ""))
     prev_off = dict((existing or {}).get("offline_config") or {})
     if prev_off.get("user_submitted_ics"):
         return None
-    prev_off["directory_site"] = make_school_key(entry["url"])
+    if probe_started_ts is not None and existing is not None:
+        ex_synced = float(existing.get("synced_at_ts") or 0.0)
+        if ex_synced > probe_started_ts and status in ("ics_cycle_ok", "ics_events_only"):
+            return None
+    prev_off["directory_site"] = _site_identity_key(entry["url"])
     keep_name = (existing or {}).get("name") or bilingual_name
     keep_short = (existing or {}).get("short_name") or bilingual_short
     is_primary = entry.get("level", "").upper() == "PRIMARY"
@@ -468,15 +521,19 @@ def scan_and_populate(
         "error": 0,
     }
     saved_counts = {"ics_cycle_ok": 0, "ics_events_only": 0, "web_calendar_only": 0}
+    save_errors = 0
     done = 0
 
     opt_out = load_opt_out_hosts()
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, 40))) as pool:
             # Release completed feed bodies as they are saved, even on large rescans.
-            futs = {pool.submit(_probe_one, e, opt_out_hosts=opt_out) for e in entries}
-            for fut in concurrent.futures.as_completed(futs):
-                futs.discard(fut)
+            fut_start: dict[concurrent.futures.Future, float] = {}
+            for e in entries:
+                started_ts = time.time()
+                fut_start[pool.submit(_probe_one, e, opt_out_hosts=opt_out)] = started_ts
+            for fut in concurrent.futures.as_completed(list(fut_start.keys())):
+                probe_ts = fut_start.pop(fut, None)
                 res = fut.result()
                 done += 1
                 st = res["status"]
@@ -484,11 +541,14 @@ def scan_and_populate(
 
                 if st in ("ics_cycle_ok", "ics_events_only", "web_calendar_only") and "info" in res:
                     try:
-                        saved_key = _save_discovered_school(db, st, res["entry"], res["info"])
+                        saved_key = _save_discovered_school(
+                            db, st, res["entry"], res["info"], probe_started_ts=probe_ts
+                        )
                         if saved_key:
                             saved_counts[st] += 1
                     except Exception as save_err:
                         counts["error"] = counts.get("error", 0) + 1
+                        save_errors += 1
                         print(
                             f"[WARN] Failed saving {res['entry'].get('host', '?')}: {type(save_err).__name__}",
                             flush=True,
@@ -513,6 +573,7 @@ def scan_and_populate(
         "elapsed_seconds": elapsed_total,
         "counts": counts,
         "saved_counts": saved_counts,
+        "save_errors": save_errors,
         "db_directory_totals": dir_totals,
     }
     print(f"[DONE] Summary: {json.dumps(summary, ensure_ascii=False)}", flush=True)
@@ -527,12 +588,14 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--db-path", type=str, default="")
     args = parser.parse_args()
-    scan_and_populate(
+    summary = scan_and_populate(
         db_path=(args.db_path or None),
         level=args.level,
         workers=args.workers,
         limit=args.limit,
     )
+    if summary.get("save_errors", 0) > 0:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

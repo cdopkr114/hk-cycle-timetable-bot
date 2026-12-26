@@ -91,7 +91,32 @@ def _extract_header_weekday_num(cell_text: str) -> int | None:
     return None
 
 
-def _detect_row_day_map(row: list[str | None], *, min_days: int = 3) -> dict[int, int]:
+def _extract_merged_week_hints(above_row: list[str | None] | None, width: int) -> dict[int, str]:
+    """Propagate merged banner headers like 'Week B | None | None | Week A' across columns."""
+    hints: dict[int, str] = {}
+    if not above_row:
+        return hints
+    cur_wk = ""
+    for col_idx in range(width):
+        cell = str(above_row[col_idx] or "").strip() if col_idx < len(above_row) else ""
+        if cell:
+            if re.search(r"(?:week|wk)\s*B\b|[雙双B][週周]|\beven\b", cell, re.I):
+                cur_wk = "B"
+            elif re.search(r"(?:week|wk)\s*A\b|[單单A][週周]|\bodd\b", cell, re.I):
+                cur_wk = "A"
+            else:
+                cur_wk = ""
+        if cur_wk:
+            hints[col_idx] = cur_wk
+    return hints
+
+
+def _detect_row_day_map(
+    row: list[str | None],
+    *,
+    min_days: int = 3,
+    above_row: list[str | None] | None = None,
+) -> dict[int, int]:
     """Return {col_idx: day_num} if a header row contains enough cycle days or weekdays (supports 10-col Week A/B)."""
     row_days: dict[int, int] = {}
     for col_idx, cell in enumerate(row):
@@ -102,6 +127,7 @@ def _detect_row_day_map(row: list[str | None], *, min_days: int = 3) -> dict[int
             row_days[col_idx] = d_num
     if len(row_days) >= min_days:
         return row_days
+    week_hints = _extract_merged_week_hints(above_row, len(row))
     row_wd: dict[int, int] = {}
     seen_wd: set[int] = set()
     for col_idx, cell in enumerate(row):
@@ -112,9 +138,10 @@ def _detect_row_day_map(row: list[str | None], *, min_days: int = 3) -> dict[int
         if wd_num is not None:
             is_explicit_b = bool(re.search(r"(?:week|wk)\s*B\b|[雙双B][週周]|\beven\b", s, re.I))
             is_explicit_a = bool(re.search(r"(?:week|wk)\s*A\b|[單单A][週周]|\bodd\b", s, re.I))
-            if is_explicit_b:
+            hint = week_hints.get(col_idx, "")
+            if is_explicit_b or (not is_explicit_a and hint == "B"):
                 row_wd[col_idx] = wd_num + 5
-            elif is_explicit_a:
+            elif is_explicit_a or hint == "A":
                 row_wd[col_idx] = wd_num
             elif wd_num in seen_wd and (wd_num + 5) not in row_wd.values():
                 row_wd[col_idx] = wd_num + 5
@@ -124,25 +151,30 @@ def _detect_row_day_map(row: list[str | None], *, min_days: int = 3) -> dict[int
     return row_wd if len(row_wd) >= min_days else {}
 
 
-def _maybe_transpose_day_rows_table(tbl: list[list[str | None]]) -> list[list[str | None]] | None:
+def _maybe_transpose_day_rows_table(
+    tbl: list[list[str | None]],
+    *,
+    min_days: int = 3,
+) -> list[list[str | None]] | None:
     """
     Detect landscape/transposed HK timetables where Days (Day 1..N or Mon..Fri) run down
     the left column and Periods run across the top row; return a transposed copy if detected.
     """
-    if not tbl or len(tbl) < 4:
+    min_rows = 4 if min_days >= 3 else (min_days + 1)
+    if not tbl or len(tbl) < min_rows:
         return None
     max_cols = max((len(r) for r in tbl if r), default=0)
     if max_cols < 3:
         return None
     for probe_col in (0, 1):
         col_vals = [r[probe_col] if probe_col < len(r) else None for r in tbl]
-        day_rows = _detect_row_day_map(col_vals)
-        if len(day_rows) >= 3:
+        day_rows = _detect_row_day_map(col_vals, min_days=min_days)
+        if len(day_rows) >= min_days:
             padded = [list(r) + [None] * (max_cols - len(r)) for r in tbl]
             return [[padded[r_idx][c_idx] for r_idx in range(len(padded))] for c_idx in range(max_cols)]
     return None
 
-KNOWN_TEACHER_SKIP = frozenset({"ROOM", "TEACHER", "DAY", "PERIOD", "TIME", "ELECTIVE", "CLASS", "BREAK", "LUNCH"})
+KNOWN_TEACHER_SKIP = frozenset({"ROOM", "RM", "VENUE", "TEACHER", "DAY", "PERIOD", "TIME", "ELECTIVE", "CLASS", "BREAK", "LUNCH"})
 _ROOM_ATOM = (
     r"(?:[A-Z]{0,3}\d{3,4}[A-Z]?|[A-Z]{1,3}-\d{2,4}[A-Z]?|[GR]\d{2}[A-Z]?|"
     r"[A-Z]\.?LAB|LAB\d*|COMP\d*|MMLC\d*|PLGR|GYM|HALL|ART|MUS|LIB)"
@@ -339,7 +371,7 @@ def parse_bell_periods_text(raw_text: str, *, lang: str = "zh-Hant") -> dict[str
             tm = normalize_time_range(norm_line)
             if prefix:
                 m_pref = re.fullmatch(
-                    r"\(?(?:P|Period|第)?\s*(\d{1,2})\s*[節节]?\s*(?:[:：.、)\]-])?",
+                    r"\(?(?:P|Period|第)?\s*(\d{1,2})\s*[節节]?\s*(?:[:：.、)\]-])?\s*(?:上午|下午|AM|PM)?\s*\(?",
                     prefix,
                     re.I,
                 )
@@ -383,7 +415,7 @@ def parse_bell_periods_text(raw_text: str, *, lang: str = "zh-Hant") -> dict[str
                 lang, f"第 {previous[0]}、{current[0]} 節時間重疊或次序有誤。",
                 f"Periods {previous[0]} and {current[0]} overlap or are out of order.",
             ))
-    return periods
+    return {str(item[0]): f"{item[4]}-{item[5]}" for item in ordered}
 
 
 def format_bell_periods_text(periods: dict[str, str] | None) -> str:
@@ -405,23 +437,40 @@ def format_bell_periods_text(periods: dict[str, str] | None) -> str:
     return "\n".join(f"P{p} {rng}" for p, rng in items)
 
 
-def _normalize_periods_dict(raw_periods: Any) -> list[tuple[int, str, int, int, str, str]]:
+def _normalize_periods_dict(
+    raw_periods: Any,
+    *,
+    strict: bool = False,
+) -> list[tuple[int, str, int, int, str, str]]:
     if not isinstance(raw_periods, dict):
         return []
     parsed: list[tuple[int, str, int, int, str, str]] = []
+    seen_p: set[int] = set()
     for k, v in raw_periods.items():
         m_p = re.fullmatch(r"(?:p|period)?\s*(\d{1,2})", str(k).strip(), re.I)
         if not m_p:
             continue
         p_num = int(m_p.group(1))
         if not (1 <= p_num <= 16):
+            if strict:
+                raise ValueError(f"鐘點節次編號 `{k}` 超出範圍（需介於 1 到 16）。")
             continue
         parts = _split_time_range_minutes(str(v or ""))
         if parts is None:
             continue
+        if p_num in seen_p:
+            if strict:
+                raise ValueError(f"鐘點設定中第 {p_num} 節重複（例如 `1` 與 `P1` 同時存在）。")
+            continue
+        seen_p.add(p_num)
         sm, em, s_str, e_str = parts
         parsed.append((p_num, f"{s_str}-{e_str}", sm, em, s_str, e_str))
     parsed.sort(key=lambda x: x[0])
+    if strict:
+        ordered = _infer_afternoon_rollover(parsed)
+        for prev, curr in zip(ordered, ordered[1:], strict=False):
+            if curr[2] < prev[3]:
+                raise ValueError(f"鐘點設定中第 {prev[0]}、{curr[0]} 節時間重疊或次序有誤。")
     return parsed
 
 
@@ -566,9 +615,39 @@ def parse_period_and_time(cell_text: str) -> tuple[int | None, str]:
     - '108:30-09:15' (glued period 1 + 08:30)
     - '1\\n08:3009:15'
     """
+def _parse_period_range_and_time(cell_text: str) -> tuple[int | None, int | None, str, bool]:
+    """
+    Internal parser returning (start_period, end_period, normalized_time, invalid_explicit_period).
+    Supports 'P3:09:30-10:15', 'P3-4', '108:30-09:15', and detects out-of-range explicit periods (e.g. P17).
+    """
     txt = (cell_text or "").translate(_FULLWIDTH_TRANS).strip()
     if not txt or BREAK_BANNER_RE.search(txt):
-        return None, ""
+        return None, None, "", False
+
+    # Separate colon-delimited prefix + HH:MM (e.g. 'P3:09:30-10:15' or '3:09:30-10:15')
+    m_colon_p = re.match(
+        r"^\s*(?:P|Period|第)\s*(\d{1,2})(?:\s*[-/]\s*(\d{1,2}))?\s*[節节]?\s*[:：]\s*(\d{1,2}[:.]\d{2}.*)$",
+        txt,
+        re.I | re.S,
+    )
+    if m_colon_p:
+        p1 = int(m_colon_p.group(1))
+        p2 = int(m_colon_p.group(2)) if m_colon_p.group(2) else p1
+        tm = normalize_time_range(m_colon_p.group(3))
+        if 1 <= p1 <= 16 and 1 <= p2 <= 16 and p2 >= p1:
+            return p1, p2, tm, False
+        return None, None, tm, True
+    m_num_colon = re.match(
+        r"^\s*(\d{1,2})\s*[:：]\s*(\d{1,2}[:.]\d{2}\s*[-~至到]\s*\d{1,2}[:.]\d{2}.*)$",
+        txt,
+        re.I | re.S,
+    )
+    if m_num_colon:
+        p1 = int(m_num_colon.group(1))
+        tm = normalize_time_range(m_num_colon.group(2))
+        if 1 <= p1 <= 16:
+            return p1, p1, tm, False
+        return None, None, tm, True
 
     # Separate glued period digit + HH:MM (e.g. '108:30-09:15' -> '1' and '08:30-09:15')
     # Careful: '10:15' has ':' right after two digits, whereas '108:30' has 3 digits before ':'!
@@ -576,7 +655,9 @@ def parse_period_and_time(cell_text: str) -> tuple[int | None, str]:
     if m_glued_p and int(m_glued_p.group(2)[:2]) <= 23:
         p_num = int(m_glued_p.group(1))
         tm = normalize_time_range(m_glued_p.group(2))
-        return (p_num if 1 <= p_num <= 16 else None), tm
+        if 1 <= p_num <= 16:
+            return p_num, p_num, tm, False
+        return None, None, tm, True
 
     tm = normalize_time_range(txt)
     cleaned_no_time = re.sub(
@@ -593,32 +674,42 @@ def parse_period_and_time(cell_text: str) -> tuple[int | None, str]:
     if m_zh_p:
         p_num = ZH_DAY_MAP.get(m_zh_p.group(1))
         if p_num is not None and 1 <= p_num <= 16:
-            return p_num, tm
+            return p_num, p_num, tm, False
 
-    # Prefer anchored / explicitly labelled period markers (supports double-period 'P3-4' -> 3)
+    # Prefer anchored / explicitly labelled period markers (supports double-period 'P3-4' -> (3, 4))
     m_pref = re.search(
-        r"(?:^|\b)(?:P|Period|第)\s*(\d{1,2})(?:\s*[-/]\s*\d{1,2})?\s*[節节]?(?:\b|$)",
+        r"(?:^|\b)(?:P|Period|第)\s*(\d{1,3})(?:\s*[-/]\s*(\d{1,3}))?\s*[節节]?(?:\b|$)",
         cleaned_no_time,
         re.I,
     )
     if m_pref:
-        p_num = int(m_pref.group(1))
-        if 1 <= p_num <= 16:
-            return p_num, tm
+        p1 = int(m_pref.group(1))
+        p2 = int(m_pref.group(2)) if m_pref.group(2) else p1
+        if 1 <= p1 <= 16 and 1 <= p2 <= 16 and p2 >= p1:
+            return p1, p2, tm, False
+        return None, None, tm, True
 
-    m_plain = re.search(r"^\s*(\d{1,2})(?:\s*[-/]\s*\d{1,2})?\s*[節节]?\s*$", cleaned_no_time)
+    m_plain = re.search(r"^\s*(\d{1,3})(?:\s*[-/]\s*(\d{1,3}))?\s*[節节]?\s*$", cleaned_no_time)
     if m_plain:
-        p_num = int(m_plain.group(1))
-        if 1 <= p_num <= 16:
-            return p_num, tm
+        p1 = int(m_plain.group(1))
+        p2 = int(m_plain.group(2)) if m_plain.group(2) else p1
+        if 1 <= p1 <= 16 and 1 <= p2 <= 16 and p2 >= p1:
+            return p1, p2, tm, False
+        return None, None, tm, True
 
-    m_any = re.search(r"\b(\d{1,2})\b", cleaned_no_time)
+    m_any = re.search(r"\b(\d{1,3})\b", cleaned_no_time)
     if m_any:
         p_num = int(m_any.group(1))
         if 1 <= p_num <= 16:
-            return p_num, tm
+            return p_num, p_num, tm, False
+        return None, None, tm, True
 
-    return None, tm
+    return None, None, tm, False
+
+
+def parse_period_and_time(cell_text: str) -> tuple[int | None, str]:
+    p1, _, tm, _ = _parse_period_range_and_time(cell_text)
+    return p1, tm
 
 
 ELECTIVE_SLOT_RE = re.compile(
@@ -705,6 +796,9 @@ def _extract_subject_and_remainder(first_line: str) -> tuple[str, str]:
             return code, ""
         if low.startswith(phrase) and len(s) > len(phrase) and s[len(phrase)] in " \t,/|(":
             return code, s[len(phrase):].strip(" \t,|")
+    m_colon = re.match(r"^([A-Z0-9&]{2,10})\s*[:：=@]\s*(.+)$", s, re.I)
+    if m_colon and not m_colon.group(1).isdigit() and m_colon.group(1).upper() not in KNOWN_TEACHER_SKIP:
+        return m_colon.group(1).upper(), m_colon.group(2).strip()
     parts = s.split(None, 1)
     subj = parts[0].upper()
     rem = parts[1].strip() if len(parts) > 1 else ""
@@ -748,8 +842,10 @@ def _extract_teacher_room_from_segment(
             teacher = m_zt.group(0).strip()
             working = (working[:m_zt.start()] + " " + working[m_zt.end():]).strip()
 
+    # Collapse spaces around '/' between short code tokens (e.g. 'T02 / T09' -> 'T02/T09', 'R301 / R501' -> 'R301/R501')
+    working = re.sub(r"(?<=[A-Za-z0-9.])\s*/\s*(?=[A-Za-z0-9])", "/", working)
     for tok in working.replace("|", " ").split():
-        up = tok.strip("()[]（）【】").upper()
+        up = tok.strip("()[]（）【】:：=@").upper()
         if not up or up in KNOWN_TEACHER_SKIP:
             continue
         if COMMON_ROOM_RE.match(up) and not room:
@@ -824,9 +920,11 @@ def _extract_inline_room_overrides(
         line = raw_line.strip()
         if not line:
             continue
-        # Never treat line 0 elective slot headers like 'Block 10' as a room override
+        # Never treat line 0 elective slot headers like 'Block 10' or normal 'CHEM: R302' cells as room overrides
         if line_idx == 0 and (
-            ELECTIVE_SLOT_RE.fullmatch(line) or _normalize_group_key(line) in eq_keys
+            not allow_space_override
+            or ELECTIVE_SLOT_RE.fullmatch(line)
+            or _normalize_group_key(line) in eq_keys
         ):
             cleaned_lines.append(line)
             continue
@@ -982,9 +1080,11 @@ def _parse_horizontal_elective_columns(table: list[list[str | None]]) -> dict[st
         if not lines:
             continue
 
-        if any(re.search(r"[\(（][^()（）]*/[^()（）]*[\)）]", ln) for ln in lines):
-            continue
-        slash_rows = [[p.strip().upper() for p in ln.split("/") if p.strip()] for ln in lines if "/" in ln]
+        slash_rows = (
+            [[p.strip().upper() for p in ln.split("/") if p.strip()] for ln in lines if "/" in ln]
+            if not any(re.search(r"[\(\[（【][^()\[\]（）【】]*/[^()\[\]（）【】]*[\)\]）】]", ln) for ln in lines)
+            else []
+        )
         if slash_rows:
             subjects = slash_rows[0]
             teachers = slash_rows[1] if len(slash_rows) > 1 and len(slash_rows[1]) == len(subjects) else []
@@ -1002,7 +1102,63 @@ def _parse_horizontal_elective_columns(table: list[list[str | None]]) -> dict[st
                 groups.setdefault(grp_label, [])
                 if opt not in groups[grp_label]:
                     groups[grp_label].append(opt)
+        else:
+            for ln in lines:
+                for raw_item in _split_top_level_delims(ln):
+                    cand_opt = _parse_compact_legend_item(raw_item)
+                    if cand_opt is not None:
+                        groups.setdefault(grp_label, [])
+                        if cand_opt not in groups[grp_label]:
+                            groups[grp_label].append(cand_opt)
     return groups
+
+
+def _parse_compact_legend_item(raw_item: str) -> dict[str, str] | None:
+    """Parse one compact legend option like 'CHEM (T05 / C.LAB)' or 'ICT (T06 / R402)'."""
+    item_str = raw_item.strip()
+    if not item_str:
+        return None
+    subj = ""
+    teacher = ""
+    room = ""
+    m_paren = re.match(r"^(.+?)\s*[\(（\[]([^()（）\[\]]+)[\)）\]]\s*$", item_str)
+    if m_paren:
+        subj_raw = m_paren.group(1).strip()
+        subj_cand, _ = _extract_subject_and_remainder(subj_raw)
+        subj = subj_cand if subj_cand else subj_raw
+        inner = m_paren.group(2).strip()
+        if re.search(r"\s+/\s+|\s*\|\s*", inner):
+            meta_parts = [p.strip() for p in re.split(r"\s+/\s+|\s*\|\s*", inner) if p.strip()]
+        elif "/" in inner:
+            meta_parts = [p.strip() for p in inner.split("/", 1) if p.strip()]
+        else:
+            meta_parts = [p.strip() for p in inner.split() if p.strip()]
+        if len(meta_parts) >= 2:
+            teacher = meta_parts[0].upper() if meta_parts[0].isascii() and not ENG_TITLED_TEACHER_RE.match(meta_parts[0]) else meta_parts[0]
+            room = meta_parts[1].upper() if meta_parts[1].isascii() and not ENG_MULTIWORD_ROOM_RE.match(meta_parts[1]) else meta_parts[1]
+        elif len(meta_parts) == 1:
+            tok0 = meta_parts[0]
+            if COMMON_ROOM_RE.match(tok0.upper()) or ZH_SPECIAL_ROOM_RE.search(tok0):
+                room = tok0.upper() if tok0.isascii() else tok0
+            else:
+                teacher = tok0.upper() if tok0.isascii() and not ENG_TITLED_TEACHER_RE.match(tok0) else tok0
+    else:
+        clean_item = re.sub(r"[()（）\[\]|]+|\s+/\s+", " ", item_str)
+        toks = [t.strip("/·•") for t in clean_item.split() if t.strip("/·•")]
+        if toks:
+            subj = toks[0].upper() if toks[0].isascii() else toks[0]
+            if len(toks) == 2 and "/" in toks[1]:
+                t_part, r_part = [p.strip() for p in toks[1].split("/", 1)]
+                teacher = t_part.upper() if t_part.isascii() else t_part
+                room = r_part.upper() if r_part.isascii() else r_part
+            else:
+                if len(toks) > 1:
+                    teacher = toks[1].upper() if toks[1].isascii() else toks[1]
+                if len(toks) > 2:
+                    room = toks[2].upper() if toks[2].isascii() else toks[2]
+    if not subj:
+        return None
+    return {"subject": subj, "teacher": teacher, "room": room}
 
 
 def _split_top_level_delims(text: str) -> list[str]:
@@ -1050,6 +1206,7 @@ def _parse_elective_legend_table(table: list[list[str | None]]) -> dict[str, lis
 
     current_group = ""
     for row in table:
+        raw_non_empty = [str(c).strip() for c in row if c and str(c).strip()]
         cells = [re.sub(r"\s+", " ", (c or "")).strip() for c in row]
         non_empty = [c for c in cells if c]
         if not non_empty:
@@ -1062,61 +1219,26 @@ def _parse_elective_legend_table(table: list[list[str | None]]) -> dict[str, lis
 
         # Detect group name in first non-empty column if it looks like Elective N / Block N / X1
         first = non_empty[0]
+        raw_first = raw_non_empty[0]
         m_colon = re.match(
             rf"^({_LEGEND_GROUP_PREFIX})\s*[:：]\s*(.+)$",
-            first,
-            re.I,
+            raw_first,
+            re.I | re.S,
         )
         if m_colon:
             grp_label = _canonical_group_label(m_colon.group(1))
-            rest = " ".join([m_colon.group(2)] + non_empty[1:])
-            for raw_item in _split_top_level_delims(rest):
-                item_str = raw_item.strip()
-                if not item_str:
-                    continue
-                subj = ""
-                teacher = ""
-                room = ""
-                m_paren = re.match(r"^(.+?)\s*[\(（\[]([^()（）\[\]]+)[\)）\]]\s*$", item_str)
-                if m_paren:
-                    subj_raw = m_paren.group(1).strip()
-                    subj_cand, _ = _extract_subject_and_remainder(subj_raw)
-                    subj = subj_cand if subj_raw.isascii() else subj_raw
-                    inner = m_paren.group(2).strip()
-                    if re.search(r"\s+/\s+|\s*\|\s*", inner):
-                        meta_parts = [p.strip() for p in re.split(r"\s+/\s+|\s*\|\s*", inner) if p.strip()]
-                    elif "/" in inner:
-                        meta_parts = [p.strip() for p in inner.split("/", 1) if p.strip()]
-                    else:
-                        meta_parts = [p.strip() for p in inner.split() if p.strip()]
-                    if len(meta_parts) >= 2:
-                        teacher = meta_parts[0].upper() if meta_parts[0].isascii() and not ENG_TITLED_TEACHER_RE.match(meta_parts[0]) else meta_parts[0]
-                        room = meta_parts[1].upper() if meta_parts[1].isascii() and not ENG_MULTIWORD_ROOM_RE.match(meta_parts[1]) else meta_parts[1]
-                    elif len(meta_parts) == 1:
-                        tok0 = meta_parts[0]
-                        if COMMON_ROOM_RE.match(tok0.upper()) or ZH_SPECIAL_ROOM_RE.search(tok0):
-                            room = tok0.upper() if tok0.isascii() else tok0
-                        else:
-                            teacher = tok0.upper() if tok0.isascii() and not ENG_TITLED_TEACHER_RE.match(tok0) else tok0
-                else:
-                    clean_item = re.sub(r"[()（）\[\]|]+|\s+/\s+", " ", item_str)
-                    toks = [t.strip("/·•") for t in clean_item.split() if t.strip("/·•")]
-                    if toks:
-                        subj = toks[0].upper() if toks[0].isascii() else toks[0]
-                        if len(toks) == 2 and "/" in toks[1]:
-                            t_part, r_part = [p.strip() for p in toks[1].split("/", 1)]
-                            teacher = t_part.upper() if t_part.isascii() else t_part
-                            room = r_part.upper() if r_part.isascii() else r_part
-                        else:
-                            if len(toks) > 1:
-                                teacher = toks[1].upper() if toks[1].isascii() else toks[1]
-                            if len(toks) > 2:
-                                room = toks[2].upper() if toks[2].isascii() else toks[2]
-                if subj:
-                    cand_opt = {"subject": subj, "teacher": teacher, "room": room}
-                    groups.setdefault(grp_label, [])
-                    if cand_opt not in groups[grp_label]:
-                        groups[grp_label].append(cand_opt)
+            raw_chunks = [m_colon.group(2)] + raw_non_empty[1:]
+            for chunk in raw_chunks:
+                for sub_line in chunk.splitlines():
+                    sub_clean = re.sub(r"\s+", " ", sub_line).strip()
+                    if not sub_clean:
+                        continue
+                    for raw_item in _split_top_level_delims(sub_clean):
+                        cand_opt = _parse_compact_legend_item(raw_item)
+                        if cand_opt is not None:
+                            groups.setdefault(grp_label, [])
+                            if cand_opt not in groups[grp_label]:
+                                groups[grp_label].append(cand_opt)
             current_group = grp_label
             continue
 
@@ -1128,7 +1250,7 @@ def _parse_elective_legend_table(table: list[list[str | None]]) -> dict[str, lis
 
         if current_group and rem:
             subj_raw, extra_rem = _extract_subject_and_remainder(rem[0])
-            subj = subj_raw if subj_raw.isascii() else rem[0].strip()
+            subj = subj_raw if subj_raw else rem[0].strip()
             teacher = ""
             room = ""
 
@@ -1225,8 +1347,13 @@ def _continuation_header(
     table: list[list[str | None]], start_day: int,
 ) -> tuple[dict[int, int], int]:
     """Accept a narrow final panel only when its entire header extends the prior days."""
+    week_ab_re = re.compile(
+        r"^(?:(?:week|wk)\s*[ab]|(?:單|雙|单|双)[週周])\s*(?:[-–—:/]|\s)+\s*"
+        r"(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|[週周][一二三四五]|星期[一二三四五])$",
+        re.I,
+    )
     patterns = (DAY_HEADER_RE, DAY_ZH_HEADER_RE, DAY_ROMAN_HEADER_RE, DAY_ALPHA_HEADER_RE,
-                *(pattern for pattern, _ in WEEKDAY_HEADER_PATTERNS))
+                week_ab_re, *(pattern for pattern, _ in WEEKDAY_HEADER_PATTERNS))
     for index, row in enumerate(table[:4]):
         days = _detect_row_day_map(row, min_days=1)
         if not days or index + 1 >= len(table):
@@ -1239,8 +1366,12 @@ def _continuation_header(
         if not all(any(p.fullmatch((c or "").strip()) for p in patterns) for c in row[first:]):
             continue
         # A room such as D5 in an elective legend is not a day heading.
-        if first and not any(parse_period_and_time(c or "") != (None, "")
-                             for c in table[index + 1][:first]):
+        # Scan past leading assembly/blank rows to verify the panel has actual period/time rows.
+        if first and not any(
+            parse_period_and_time(c or "") != (None, "")
+            for data_row in table[index + 1:]
+            for c in data_row[:first]
+        ):
             continue
         return days, index
     return {}, 0
@@ -1268,14 +1399,23 @@ def parse_timetable_tables(
 
     # 1. Identify main timetable grid (plus matching continuation-page tables) vs elective legend tables
     for tbl in tables:
-        if not tbl or len(tbl) < 2:
+        if not tbl:
+            continue
+        if len(tbl) < 2:
+            parsed_legend = _parse_elective_legend_table(tbl)
+            for g_name, opts in parsed_legend.items():
+                elective_groups.setdefault(g_name, [])
+                for opt in opts:
+                    if opt not in elective_groups[g_name]:
+                        elective_groups[g_name].append(opt)
             continue
         candidate_tbl = tbl
         found_days: dict[int, int] = {}
         hdr_idx = 0
-        # Scan top 4 rows for Day 1..N / 第1日 / Day I..VIII / Day A..H, or Mon..Fri headers
+        # Scan top 4 rows for Day 1..N / 第1日 / Day I..VIII / Day A..H, or Mon..Fri headers (with merged Week A/B above)
         for r_i, row in enumerate(candidate_tbl[:4]):
-            row_days = _detect_row_day_map(row)
+            above = candidate_tbl[r_i - 1] if r_i > 0 else None
+            row_days = _detect_row_day_map(row, above_row=above)
             if len(row_days) >= 3:
                 found_days = row_days
                 hdr_idx = r_i
@@ -1286,7 +1426,8 @@ def parse_timetable_tables(
             transposed = _maybe_transpose_day_rows_table(tbl)
             if transposed is not None:
                 for r_i, row in enumerate(transposed[:4]):
-                    row_days = _detect_row_day_map(row)
+                    above = transposed[r_i - 1] if r_i > 0 else None
+                    row_days = _detect_row_day_map(row, above_row=above)
                     if len(row_days) >= 3:
                         candidate_tbl = transposed
                         found_days = row_days
@@ -1295,6 +1436,13 @@ def parse_timetable_tables(
 
         if not found_days and header_days:
             found_days, hdr_idx = _continuation_header(tbl, max(header_days) + 1)
+            if not found_days:
+                trans_cont = _maybe_transpose_day_rows_table(tbl, min_days=1)
+                if trans_cont is not None:
+                    c_days, c_hdr = _continuation_header(trans_cont, max(header_days) + 1)
+                    if c_days:
+                        candidate_tbl = trans_cont
+                        found_days, hdr_idx = c_days, c_hdr
 
         if found_days:
             if len(set(found_days.values())) != len(found_days):
@@ -1325,12 +1473,32 @@ def parse_timetable_tables(
     # for horizontal splits. A page boundary always ends a split cell.
     stitched_rows: list[tuple[int, str, dict[int, str]]] = []
     regular_periods: dict[str, str] = {}
+    conflicting_bell_periods: set[str] = set()
     last_period: dict[int, int] = {}
     for table, day_col_map, hdr_idx in main_grid_tables:
         first_day_col = min(day_col_map)
         next_p = max(last_period.get(d, 0) for d in day_col_map.values()) + 1
         last_raw_meta = ""
         can_stitch = False
+        # Pre-scan table to distinguish genuine free-period slots from unlabelled recess/lunch rows
+        table_has_explicit_periods = False
+        lesson_durs: list[int] = []
+        for probe_row in table[hdr_idx + 1:]:
+            if not probe_row or probe_row == table[hdr_idx]:
+                continue
+            pr_meta = "\n".join(str(c).strip() for c in probe_row[:first_day_col] if c)
+            pr_num, pr_time = parse_period_and_time(pr_meta)
+            if pr_num is not None:
+                table_has_explicit_periods = True
+            has_pr_cells = any(
+                col < len(probe_row) and probe_row[col] and str(probe_row[col]).strip()
+                for col in day_col_map
+            )
+            if has_pr_cells and pr_time:
+                pr_rng = _split_time_range_minutes(pr_time)
+                if pr_rng is not None:
+                    lesson_durs.append(pr_rng[1] - pr_rng[0])
+        typical_dur = sorted(lesson_durs)[len(lesson_durs) // 2] if lesson_durs else 0
         for row in table[hdr_idx + 1:]:
             if not row or not any(str(c or "").strip() for c in row):
                 continue
@@ -1338,7 +1506,13 @@ def parse_timetable_tables(
                 can_stitch = False
                 continue
             meta_text = "\n".join(str(c).strip() for c in row[:first_day_col] if c)
-            p_num, p_time = parse_period_and_time(meta_text)
+            p_num, p_end, p_time, bad_explicit_p = _parse_period_range_and_time(meta_text)
+            if bad_explicit_p:
+                if strict_periods:
+                    return invalid(f"PDF 課表出現無效節次編號（`{meta_text[:30]}`），僅支援 1–16 節。")
+                warnings.append(f"已略過無效節次編號行（`{meta_text[:30]}`），請核對課表。")
+                can_stitch = False
+                continue
             if p_num is None and NON_LESSON_RE.search(meta_text):
                 can_stitch = False
                 continue
@@ -1351,33 +1525,59 @@ def parse_timetable_tables(
                 continue
 
             if p_num is None and (p_time or first_day_col == 0):
+                # Skip unlabelled recess/lunch break rows without disturbing genuine free-period slots
+                if not cell_map:
+                    is_break_row = table_has_explicit_periods
+                    if not is_break_row and p_time:
+                        rng_m = _split_time_range_minutes(p_time)
+                        if rng_m is not None:
+                            dur_m = rng_m[1] - rng_m[0]
+                            if dur_m <= 25 or (
+                                typical_dur > 0 and (dur_m < typical_dur * 0.65 or dur_m > typical_dur * 1.45)
+                            ):
+                                is_break_row = True
+                    if is_break_row:
+                        can_stitch = False
+                        continue
                 # The same time range may reappear on a repeated or overlapping page.
                 p_num = next((int(p) for p, t in regular_periods.items() if p_time and t == p_time), next_p)
+                p_end = p_num
                 if p_num > 16:
                     return invalid("PDF 課表自動辨識超過 16 節，請核對分頁或節次標題。")
             if p_num is not None:
                 if p_time:
-                    regular_periods.setdefault(str(p_num), p_time)
+                    pk = str(p_num)
+                    if pk in regular_periods and regular_periods[pk] != p_time:
+                        conflicting_bell_periods.add(pk)
+                    elif pk not in conflicting_bell_periods:
+                        regular_periods[pk] = p_time
                 stitched_rows.append((p_num, p_time, cell_map))
-                next_p = max(next_p, p_num + 1)
+                next_p = max(next_p, (p_end or p_num) + 1)
                 last_raw_meta = meta_text if not p_time else ""
                 can_stitch = True
-            elif can_stitch and not cell_map and meta_text:
-                # The start and end times may occupy separate rows.
+            elif can_stitch and (meta_text or cell_map):
                 prev_p, prev_t, prev_cells = stitched_rows[-1]
-                if not prev_t:
+                stitched_time = False
+                if meta_text and not prev_t and last_raw_meta:
                     comb_t = normalize_time_range(f"{last_raw_meta} {meta_text}".strip())
                     if comb_t:
-                        regular_periods.setdefault(str(prev_p), comb_t)
+                        pk = str(prev_p)
+                        if pk in regular_periods and regular_periods[pk] != comb_t:
+                            conflicting_bell_periods.add(pk)
+                        elif pk not in conflicting_bell_periods:
+                            regular_periods[pk] = comb_t
                         stitched_rows[-1] = (prev_p, comb_t, prev_cells)
-                last_raw_meta = ""
-            elif can_stitch and not meta_text:
-                _, _, prev_cells = stitched_rows[-1]
-                for day_num, extra in cell_map.items():
-                    if not BREAK_BANNER_RE.search(extra):
-                        prev_cells[day_num] = (prev_cells.get(day_num, "") + "\n" + extra).strip()
+                        stitched_time = True
+                if cell_map and (not meta_text or stitched_time):
+                    for day_num, extra in cell_map.items():
+                        if not BREAK_BANNER_RE.search(extra):
+                            prev_cells[day_num] = (prev_cells.get(day_num, "") + "\n" + extra).strip()
+                if meta_text:
+                    last_raw_meta = ""
         for day in day_col_map.values():
             last_period[day] = next_p - 1
+    for pk in conflicting_bell_periods:
+        regular_periods.pop(pk, None)
 
     # 3. Parse every lesson cell (deduplicating repeated period numbers per day)
     elective_keys = {_normalize_group_key(k) for k in elective_groups.keys()}
@@ -1431,13 +1631,24 @@ def parse_timetable_tables(
             "template": {},
         }
 
-    # Build bell schedule directly from parsed PDF period times when available
+    # Build bell schedule directly from parsed PDF period times when complete up to max_period
     max_period = max((item["period"] for items in grid.values() for item in items), default=7)
     preset_key = "hk_9p" if max_period >= 9 else ("hk_8p" if max_period == 8 else "hk_7p")
-    bell = build_bell_schedule_from_periods(regular_periods) if regular_periods else {"regular": {}, "compressed": {}}
-    bell_from_source = bool((bell.get("regular") or {}).get("periods"))
-    if not bell_from_source:
+    covers_last_period = bool(regular_periods and str(max_period) in regular_periods)
+    if covers_last_period:
+        bell = build_bell_schedule_from_periods(regular_periods)
+        bell_from_source = bool((bell.get("regular") or {}).get("periods"))
+        if not bell_from_source:
+            bell = get_default_bell_schedule(preset_key)
+    else:
         bell = get_default_bell_schedule(preset_key)
+        if regular_periods:
+            # Keep preset dismissal_hm so partial times (e.g. only P1) never mark school dismissed at 08:45
+            bell_periods = dict((bell.get("regular") or {}).get("periods") or {})
+            bell_periods.update(regular_periods)
+            bell["regular"]["periods"] = bell_periods
+            warnings.append("PDF 僅辨識到部分節次鐘點（未涵蓋末節），已保留預設放學時間，建議稍後核對鐘點。")
+        bell_from_source = False
 
     cycle_length = max(header_days)
     complete = len(grid) == cycle_length and total_lessons >= cycle_length * 5
@@ -1650,7 +1861,16 @@ def match_elective_choices(
                     if len(matches) == 1:
                         picked = matches[0]["option_id"]
                         break
-            picked = picked or valid_ids.get(cand) or subj_map.get(cand.split("#", 1)[0], "")
+                if not picked and len(same_subject) == 1:
+                    picked = same_subject[0]["option_id"]
+                if not picked:
+                    cand_entry = next((e for e in entries if e["option_id"].upper() == cand), None)
+                    if cand_entry is not None and cand_entry["subject"] == old["subject"]:
+                        picked = cand_entry["option_id"]
+                    elif same_subject:
+                        picked = same_subject[0]["option_id"]
+            else:
+                picked = valid_ids.get(cand) or subj_map.get(cand.split("#", 1)[0], "")
         if not picked and g_idx < len(prior_tokens):
             tok = prior_tokens[g_idx]
             picked = valid_ids.get(tok) or subj_map.get(tok, "")
@@ -1775,6 +1995,12 @@ def resolve_template_with_electives(
 
 def _strip_code_fences(raw_text: str) -> str:
     s = (raw_text or "").strip().lstrip("\ufeff").strip()
+    if s.startswith(("{", "[")):
+        try:
+            json.loads(s)
+            return s
+        except Exception:
+            pass
     m_block = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, flags=re.I | re.S)
     if m_block:
         return m_block.group(1).strip()
@@ -1849,9 +2075,22 @@ def _parse_timetable_day_key(raw_key: str) -> int | None:
     if re.search(r"\b(?:week|wk)\s*[ab]\b|\b(?:odd|even)\b|[單雙单双][週周]|[ab][週周]", s, re.I):
         return None
 
-    hdr_day = _extract_header_day_num(s)
-    if hdr_day is not None:
-        return hdr_day
+    # Strict fullmatch for Chinese, Roman, and Letter cycle-day JSON keys (no partial search matches like 'Day 1-3' or 'Sports Day 2')
+    m_zh_full = DAY_ZH_HEADER_RE.fullmatch(s)
+    if m_zh_full:
+        tok = m_zh_full.group(1) or m_zh_full.group(2) or ""
+        if tok.isdigit():
+            d_num = int(tok)
+            if 1 <= d_num <= 14:
+                return d_num
+        elif tok in ZH_DAY_MAP:
+            return ZH_DAY_MAP[tok]
+    m_rom_full = DAY_ROMAN_HEADER_RE.fullmatch(s)
+    if m_rom_full:
+        return ROMAN_DAY_MAP.get(m_rom_full.group(1).upper())
+    m_alp_full = DAY_ALPHA_HEADER_RE.fullmatch(s)
+    if m_alp_full:
+        return ord(m_alp_full.group(1).upper()) - ord("A") + 1
 
     return _extract_exact_weekday_key(s)
 
@@ -2113,28 +2352,52 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
         else:
             reg_raw = raw_bell
             cmp_raw = None
-        if _normalize_periods_dict(reg_raw):
+        try:
+            norm_reg_bell = _normalize_periods_dict(reg_raw, strict=strict_periods)
+            if cmp_raw is not None:
+                _normalize_periods_dict(cmp_raw, strict=strict_periods)
+        except ValueError as bell_err:
+            return {"ok": False, "error": str(bell_err), "template": {}}
+        if norm_reg_bell:
             built_bell = build_bell_schedule_from_periods(reg_raw, cmp_raw)
             if (built_bell.get("regular") or {}).get("periods"):
                 bell = built_bell
                 bell_from_source = True
 
     if bell is None and isinstance(data.get("bell_schedule"), dict):
+        if strict_periods:
+            raw_bs = data["bell_schedule"]
+            try:
+                if isinstance(raw_bs.get("regular"), dict) and isinstance(raw_bs["regular"].get("periods"), dict):
+                    _normalize_periods_dict(raw_bs["regular"]["periods"], strict=True)
+                if isinstance(raw_bs.get("compressed"), dict) and isinstance(raw_bs["compressed"].get("periods"), dict):
+                    _normalize_periods_dict(raw_bs["compressed"]["periods"], strict=True)
+            except ValueError as bell_err:
+                return {"ok": False, "error": str(bell_err), "template": {}}
         bell = _import_bell_schedule(data["bell_schedule"])
         bell_from_source = bool(bell)
 
     if bell is None:
         inferred_reg: dict[str, str] = {}
+        conflicting_inf: set[str] = set()
         for items in normalized_grid.values():
             for it in items:
                 norm_t = normalize_time_range(str(it.get("time") or ""))
                 if norm_t and _split_time_range_minutes(norm_t) is not None:
-                    inferred_reg.setdefault(str(it["period"]), norm_t)
-        if inferred_reg:
+                    pk = str(it["period"])
+                    if pk in inferred_reg and inferred_reg[pk] != norm_t:
+                        conflicting_inf.add(pk)
+                    elif pk not in conflicting_inf:
+                        inferred_reg[pk] = norm_t
+        for pk in conflicting_inf:
+            inferred_reg.pop(pk, None)
+        if inferred_reg and str(max_p) in inferred_reg:
             built_inf = build_bell_schedule_from_periods(inferred_reg)
             if (built_inf.get("regular") or {}).get("periods"):
                 bell = built_inf
                 bell_from_source = True
+        elif inferred_reg:
+            warnings.append("JSON 課表僅包含部分節次時間（未涵蓋末節），已保留預設放學時間。")
 
     if bell is None:
         bell = get_default_bell_schedule(preset_key)

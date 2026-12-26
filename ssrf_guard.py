@@ -335,6 +335,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if self._is_excluded and self._is_excluded(absolute_next):
             raise FetchBlockedError("opt_out", "此網站已退出校曆目錄。")
         safe_next = validate_public_https_url(absolute_next, resolve_dns=True)
+        if self._is_excluded and safe_next != absolute_next and self._is_excluded(safe_next):
+            raise FetchBlockedError("opt_out", "此網站已退出校曆目錄。")
         return super().redirect_request(req, fp, code, msg, headers, safe_next)
 
     def http_error_302(self, req, fp, code, msg, headers):
@@ -464,6 +466,10 @@ def detect_blocked_page(body: str, status: int = 200, headers: dict[str, str] | 
 
 def _decode_response_bytes(raw_bytes: bytes, content_type: str = "") -> str:
     """Decode HTTP response bytes using declared charset (supporting HK Big5/GBK sites) with safe UTF-8 fallback."""
+    ct_low = (content_type or "").lower()
+    # RFC 5545 allows folding in the middle of a multi-byte UTF-8 sequence; unfold at byte level first for iCalendar
+    if "text/calendar" in ct_low or b"BEGIN:VCALENDAR" in raw_bytes[:512]:
+        raw_bytes = re.sub(rb"\r?\n[ \t]", b"", raw_bytes)
     charset = ""
     m_hdr = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", content_type or "", re.I)
     if m_hdr:
@@ -564,6 +570,8 @@ def _decompress_bounded(raw_bytes: bytes, content_encoding: str, max_bytes: int)
             )
         if not decomp.eof:
             raise FetchBlockedError("network_error", "回應 deflate 資料不完整。")
+        if decomp.unused_data:
+            raise FetchBlockedError("network_error", "回應 deflate 資料包含異常尾隨內容。")
         return out
 
     raise FetchBlockedError("network_error", f"不支援的回應壓縮格式：{enc[:24]}")
@@ -626,6 +634,8 @@ def safe_fetch_text(
     if is_excluded and is_excluded(url):
         raise FetchBlockedError("opt_out", "此網站已退出校曆目錄。")
     validated_url = validate_public_https_url(url, resolve_dns=True)
+    if is_excluded and validated_url != url and is_excluded(validated_url):
+        raise FetchBlockedError("opt_out", "此網站已退出校曆目錄。")
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _PinnedHTTPSHandler(deadline=deadline),

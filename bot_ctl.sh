@@ -185,12 +185,16 @@ case "$ACTION" in
   backup)
     lock_perms
     "$VENV_PY" - <<'PY'
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 from db import TimetableDB
 load_dotenv(Path(".env"))
 db = TimetableDB()
 try:
+    if not db._file_backed:
+        print("Error: standalone backup requires a file-backed DB_PATH (cannot back up an in-memory database).", file=sys.stderr)
+        raise SystemExit(2)
     p = db.backup_to()
     print("Backup created:", p)
 finally:

@@ -14,6 +14,7 @@ import secrets
 import traceback
 import urllib.parse
 from collections.abc import Callable, Iterator
+from collections import deque
 from contextlib import contextmanager
 from typing import Any
 
@@ -401,6 +402,27 @@ async def decode_json_attachment(interaction: discord.Interaction, data: bytes, 
         return None
 
 
+_HANDLED_INTERACTION_IDS: deque[int] = deque(maxlen=256)
+
+
+def mark_interaction_handled(interaction: Any) -> None:
+    """Record that a component interaction was already claimed by an active view callback."""
+    try:
+        setattr(interaction, "_hktt_handled", True)
+    except Exception:
+        pass
+    iid = getattr(interaction, "id", None)
+    if isinstance(iid, int):
+        _HANDLED_INTERACTION_IDS.append(iid)
+
+
+def is_interaction_handled(interaction: Any) -> bool:
+    if getattr(interaction, "_hktt_handled", False):
+        return True
+    iid = getattr(interaction, "id", None)
+    return isinstance(iid, int) and iid in _HANDLED_INTERACTION_IDS
+
+
 class _OneShotConfirmation(discord.ui.View):
     """Claim the first owner action before any response I/O, including cancellation."""
 
@@ -431,6 +453,7 @@ class _OneShotConfirmation(discord.ui.View):
             )
             return False
         self._claimed = True
+        mark_interaction_handled(interaction)
         self.stop()
         return True
 
@@ -471,9 +494,10 @@ class _OwnerScopedSubMenu(discord.ui.View):
     async def _go_home(self, interaction: discord.Interaction) -> None:
         from ui_setup import SetupDashboardView
 
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        lang_override = getattr(self, "lang", None)
+        embed, _ = _dashboard_for_user(self.db, self.user_id, lang_override=lang_override)
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+            view=SetupDashboardView(self.db, self.user_id, self.cooldowns, lang_override=lang_override),
         )

@@ -280,7 +280,7 @@ def _parse_range_list(
         end_d = parse_flexible_date(str(raw_end))
         if end_d < start_d:
             raise ValueError(f"`{section_name}[{idx}]` 的結束日期 `{end_d}` 早於開始日期 `{start_d}`。")
-        if (end_d - start_d).days > 120:
+        if (end_d - start_d).days + 1 > 120:
             raise ValueError(f"`{section_name}[{idx}]` 區間超過 120 天上限（請檢查日期是否寫錯）。")
         label = (str(entry.get("label") or "").strip() or str(entry.get("summary") or "").strip() or default_label)[:120]
         out.append({"start": start_d.isoformat(), "end": end_d.isoformat(), "label": label})
@@ -423,13 +423,15 @@ def validate_calendar_json_with_weekday_crosscheck(
                 d_obj = parse_flexible_date(str(raw_d))
             except ValueError as err:
                 return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
+            extra_week_field: Any = None
             if isinstance(val, dict):
                 raw_day_field = val.get("day")
-                raw_day_val = (
-                    raw_day_field
-                    if (raw_day_field is not None and str(raw_day_field).strip() != "")
-                    else val.get("week")
-                )
+                raw_week_field = val.get("week")
+                has_day_f = raw_day_field is not None and str(raw_day_field).strip() != ""
+                has_week_f = raw_week_field is not None and str(raw_week_field).strip() != ""
+                raw_day_val = raw_day_field if has_day_f else raw_week_field
+                if has_day_f and has_week_f:
+                    extra_week_field = raw_week_field
                 wd_obj_s = str(val.get("weekday") or "").strip()
                 if wd_obj_s:
                     weekday_claims.append((d_obj, wd_obj_s, f"cycle_days[{d_obj.isoformat()}]"))
@@ -482,6 +484,19 @@ def validate_calendar_json_with_weekday_crosscheck(
                     "mismatches": [],
                     "warnings": [],
                 }
+            if raw_mode == "odd_even" and extra_week_field is not None:
+                try:
+                    explicit_wk = normalize_week_parity(str(extra_week_field))
+                except (TypeError, ValueError) as err:
+                    return {"ok": False, "error": f"`cycle_days[{d_obj.isoformat()}].week` 無效：{err}", "mismatches": [], "warnings": []}
+                day_wk = "A" if day_num <= 5 else "B"
+                if explicit_wk != day_wk:
+                    return {
+                        "ok": False,
+                        "error": f"`cycle_days[{d_obj.isoformat()}]` 的 `day`（Week {day_wk}）與 `week`（Week {explicit_wk}）互相矛盾。",
+                        "mismatches": [],
+                        "warnings": [],
+                    }
             iso_k = d_obj.isoformat()
             if iso_k in norm_cycle_days and norm_cycle_days[iso_k] != day_num:
                 return {
@@ -513,23 +528,54 @@ def validate_calendar_json_with_weekday_crosscheck(
             return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
         if raw_mode == "odd_even":
             try:
-                raw_wk = str(data.get("anchor_week") or "")
-                if not raw_wk and data.get("anchor_day") is not None:
-                    parsed_ad = _parse_cycle_day_value(data["anchor_day"])
+                raw_wk = str(data.get("anchor_week") or "").strip()
+                derived_wk = ""
+                if data.get("anchor_day") is not None:
+                    raw_ad_val = data["anchor_day"]
+                    if isinstance(raw_ad_val, str) and re.match(r"^(?:cycle\s*day\s*|day\s*)[a-h]$", raw_ad_val.strip(), re.I):
+                        raise ValueError("單雙周模式請填寫 `anchor_week`（`A` 或 `B`）或 1–10 的數字槽位，不要填 `Day A/B`。")
+                    parsed_ad = _parse_cycle_day_value(raw_ad_val)
                     if parsed_ad is None or not (1 <= parsed_ad <= 10):
                         raise ValueError("`anchor_day` 在單雙周模式下必須介於 1 到 10。")
-                    raw_wk = "A" if parsed_ad <= 5 else "B"
-                elif not raw_wk and anchor_date_iso in norm_cycle_days:
-                    raw_wk = "A" if norm_cycle_days[anchor_date_iso] <= 5 else "B"
-                anchor_week = normalize_week_parity(raw_wk)
+                    if a_d.weekday() >= 5 or (parsed_ad - 1) % 5 != a_d.weekday():
+                        raise ValueError(
+                            f"`anchor_day`（{parsed_ad}）與基準日 `{anchor_date_iso}` 的星期（{WEEKDAY_ZH[a_d.weekday()]}）不符。"
+                        )
+                    derived_wk = "A" if parsed_ad <= 5 else "B"
+                if raw_wk:
+                    anchor_week = normalize_week_parity(raw_wk)
+                    if derived_wk and derived_wk != anchor_week:
+                        raise ValueError("`anchor_week` 與 `anchor_day` 所代表的單雙周不一致。")
+                elif derived_wk:
+                    anchor_week = derived_wk
+                elif anchor_date_iso in norm_cycle_days:
+                    anchor_week = "A" if norm_cycle_days[anchor_date_iso] <= 5 else "B"
+                else:
+                    anchor_week = normalize_week_parity("")
             except (TypeError, ValueError) as err:
                 return {"ok": False, "error": str(err), "mismatches": [], "warnings": []}
+            if anchor_date_iso in norm_cycle_days:
+                explicit_anc_wk = "A" if norm_cycle_days[anchor_date_iso] <= 5 else "B"
+                if explicit_anc_wk != anchor_week:
+                    return {
+                        "ok": False,
+                        "error": f"基準日 `{anchor_date_iso}` 的 `anchor_week`（{anchor_week}）與 `cycle_days`（Week {explicit_anc_wk}）互相矛盾。",
+                        "mismatches": [],
+                        "warnings": [],
+                    }
         elif raw_mode != "weekly":
             if data.get("anchor_day") is not None:
                 parsed_ad = _parse_cycle_day_value(data["anchor_day"])
                 if parsed_ad is None or not (1 <= parsed_ad <= cycle_len):
                     return {"ok": False, "error": f"`anchor_day` 必須介於 1 到 {cycle_len}（如 `1` 或 `Day 1`）。", "mismatches": [], "warnings": []}
                 anchor_day_int = parsed_ad
+                if anchor_date_iso in norm_cycle_days and norm_cycle_days[anchor_date_iso] != anchor_day_int:
+                    return {
+                        "ok": False,
+                        "error": f"基準日 `{anchor_date_iso}` 的 `anchor_day`（Day {anchor_day_int}）與 `cycle_days`（Day {norm_cycle_days[anchor_date_iso]}）互相矛盾。",
+                        "mismatches": [],
+                        "warnings": [],
+                    }
             elif anchor_date_iso in norm_cycle_days:
                 anchor_day_int = norm_cycle_days[anchor_date_iso]
             else:
@@ -539,6 +585,16 @@ def validate_calendar_json_with_weekday_crosscheck(
                     "mismatches": [],
                     "warnings": [],
                 }
+    elif (
+        (data.get("anchor_day") is not None and str(data.get("anchor_day")).strip() != "")
+        or (data.get("anchor_week") is not None and str(data.get("anchor_week")).strip() != "")
+    ):
+        return {
+            "ok": False,
+            "error": "已填寫 `anchor_day` 或 `anchor_week`，但缺少對應的 `anchor_date`（YYYY-MM-DD）。",
+            "mismatches": [],
+            "warnings": [],
+        }
     elif raw_mode == "odd_even" and norm_cycle_days:
         for iso_k in sorted(norm_cycle_days):
             d_cand = date.fromisoformat(iso_k)
@@ -567,7 +623,7 @@ def validate_calendar_json_with_weekday_crosscheck(
             weekday_claims.append((chk_d, str(chk["weekday"]), f"weekday_checks[{idx}]"))
 
     mismatches: list[str] = []
-    checked_weekdays = 0
+    checked_date_set: set[str] = set()
     for chk_d, raw_wd, src_label in weekday_claims:
         parsed_wd = parse_weekday_token(raw_wd)
         if parsed_wd is None:
@@ -577,12 +633,13 @@ def validate_calendar_json_with_weekday_crosscheck(
                 "mismatches": [],
                 "warnings": [],
             }
-        checked_weekdays += 1
+        checked_date_set.add(chk_d.isoformat())
         actual_wd = chk_d.weekday()
         if parsed_wd != actual_wd:
             mismatches.append(
                 f"`{chk_d.isoformat()}` 宣稱是 `{raw_wd[:40]}`，實際萬年曆是 `{WEEKDAY_ZH[actual_wd]}`（{src_label}）"
             )
+    checked_weekdays = len(checked_date_set)
 
     if mismatches:
         return {

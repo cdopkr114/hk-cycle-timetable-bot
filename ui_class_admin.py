@@ -144,8 +144,9 @@ class ClassPublishNoteModal(_OwnerScopedModal):
         user_id: str,
         *,
         class_id: str | None = None,
+        lang_override: str | None = None,
     ) -> None:
-        lang = _user_lang(db, user_id)
+        lang = _user_lang(db, user_id, fallback_lang=lang_override)
         title = (
             tr(lang, "📢 推送班別課表更新給全班", "📢 Push Class Timetable Update")
             if class_id
@@ -191,7 +192,7 @@ class ClassPublishNoteModal(_OwnerScopedModal):
             )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        lang = _user_lang(self.db, self.user_id)
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
         cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_publish", 8.0, lang)
         if cd_msg:
             await interaction.response.send_message(cd_msg, ephemeral=True)
@@ -322,7 +323,7 @@ class ClassCalibrationModal(_OwnerScopedModal):
             return publish_class_calibration(self.db, self.user_id, self.class_id, calibration)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        lang = _user_lang(self.db, self.user_id)
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
         cls = self.db.get_managed_class(self.class_id)
         if cls is None:
             await interaction.response.send_message(
@@ -770,10 +771,14 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         self.add_item(home_btn)
 
     async def _on_create_class(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(ClassPublishNoteModal(self.db, self.cooldowns, self.user_id, class_id=None))
+        await interaction.response.send_modal(
+            ClassPublishNoteModal(self.db, self.cooldowns, self.user_id, class_id=None, lang_override=self.lang)
+        )
 
     async def _on_push_update(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(ClassPublishNoteModal(self.db, self.cooldowns, self.user_id, class_id=self.class_id))
+        await interaction.response.send_modal(
+            ClassPublishNoteModal(self.db, self.cooldowns, self.user_id, class_id=self.class_id, lang_override=self.lang)
+        )
 
     async def _on_class_calibrate(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(ClassCalibrationModal(self.db, self.cooldowns, self.user_id, self.class_id))

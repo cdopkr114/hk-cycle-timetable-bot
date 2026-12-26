@@ -47,7 +47,7 @@ from ui_setup import (
 )
 from ui_setup_common import (
     _OwnerScopedModal, StaleProfileError, error_location, handle_ui_error, is_bot_dm,
-    resolve_locale_lang, timetable_revision,
+    is_interaction_handled, resolve_locale_lang, timetable_revision,
 )
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
@@ -196,14 +196,17 @@ async def _edit_or_followup_timetable(
     interaction: discord.Interaction,
     *,
     embed: discord.Embed,
-    view: discord.ui.View,
+    view: discord.ui.View | None,
     ephemeral: bool,
 ) -> None:
     """Update the timetable card in place, falling back to followup if the original token/message expired."""
     try:
         await interaction.edit_original_response(embed=embed, view=view)
     except discord.HTTPException:
-        await interaction.followup.send(embed=embed, view=view, ephemeral=ephemeral)
+        send_kwargs: dict[str, Any] = {"embed": embed, "ephemeral": ephemeral}
+        if view is not None:
+            send_kwargs["view"] = view
+        await interaction.followup.send(**send_kwargs)
 
 
 class PersistentTimetableSelect(discord.ui.Select):
@@ -294,10 +297,10 @@ class PersistentTimetableSelect(discord.ui.Select):
         is_ephemeral = _msg_is_ephemeral(select_interaction)
         cal_mode = payload.get("calendar_mode")
         user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
-        await _edit_or_followup_timetable(
-            select_interaction,
-            embed=embed,
-            view=PersistentTimetableView(
+        next_view: discord.ui.View | None = (
+            None
+            if payload.get("kind") == "unconfigured"
+            else PersistentTimetableView(
                 db=self.db,
                 cooldowns=self.cooldowns,
                 owner_id=uid,
@@ -308,7 +311,12 @@ class PersistentTimetableSelect(discord.ui.Select):
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
                 timeout=900,
-            ),
+            )
+        )
+        await _edit_or_followup_timetable(
+            select_interaction,
+            embed=embed,
+            view=next_view,
             ephemeral=is_ephemeral,
         )
 
@@ -391,13 +399,13 @@ class QuickLookupModal(_OwnerScopedModal):
             now_dt=get_local_now(),
         )
         embed = build_timetable_embed(payload, runtime_cfg)
-        is_ephemeral = bool(getattr(getattr(interaction.message, "flags", None), "ephemeral", False))
+        is_ephemeral = _msg_is_ephemeral(interaction)
         cal_mode = payload.get("calendar_mode")
         user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
-        await _edit_or_followup_timetable(
-            interaction,
-            embed=embed,
-            view=PersistentTimetableView(
+        next_view: discord.ui.View | None = (
+            None
+            if payload.get("kind") == "unconfigured"
+            else PersistentTimetableView(
                 db=self.db,
                 cooldowns=self.cooldowns,
                 owner_id=self.user_id,
@@ -408,7 +416,12 @@ class QuickLookupModal(_OwnerScopedModal):
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
                 timeout=900,
-            ),
+            )
+        )
+        await _edit_or_followup_timetable(
+            interaction,
+            embed=embed,
+            view=next_view,
             ephemeral=is_ephemeral,
         )
 
@@ -1069,7 +1082,7 @@ class TimetableBotClient(discord.Client):
 
         if interaction.type is not discord.InteractionType.component:
             return
-        if interaction.response.is_done():
+        if interaction.response.is_done() or is_interaction_handled(interaction):
             return
         data = getattr(interaction, "data", None) or {}
         custom_id = str(data.get("custom_id") or "")
@@ -1304,6 +1317,14 @@ class TimetableBotClient(discord.Client):
                     now_dt=push_now_dt,
                     track_metrics=False,
                 )
+                post_sync = await asyncio.to_thread(self.db.get_user, uid)
+                if (
+                    post_sync is not None
+                    and still_due(post_sync)
+                    and post_sync.get("managed_class_id") == fresh.get("managed_class_id")
+                    and int(post_sync.get("synced_class_version") or 0) > int(fresh.get("synced_class_version") or 0)
+                ):
+                    fresh = post_sync
                 info = payload.get("info") or {}
                 if (
                     payload.get("kind") != "single"

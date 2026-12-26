@@ -24,7 +24,7 @@ from hk_holidays import (
     merge_subject_metadata,
 )
 from json_import import load_import_json
-from schedule_engine import format_date_spans
+from schedule_engine import calibration_cycle_length, format_date_spans
 from ssrf_guard import SSRFBlockedError, validate_public_https_url
 from timetable_parser import (
     _normalize_group_key,
@@ -89,6 +89,7 @@ def _migrate_personal_lesson_edits(
         old_ent = next((e for e in old_entries if e["option_id"].upper() == old_opt_upper), None)
         if old_ent is None:
             return old_opt_upper
+        old_same_subject = [e for e in old_entries if e["subject"] == old_ent["subject"]]
         same_subject = [e for e in new_entries if e["subject"] == old_ent["subject"]]
         for keys in (("teacher", "room"), ("teacher",), ("room",)):
             if not any(old_ent[k] for k in keys):
@@ -96,10 +97,10 @@ def _migrate_personal_lesson_edits(
             matches = [e for e in same_subject if all(e[k] == old_ent[k] for k in keys)]
             if len(matches) == 1:
                 return matches[0]["option_id"].upper()
-        if len(same_subject) == 1:
+        if len(same_subject) == 1 and len(old_same_subject) == 1:
             return same_subject[0]["option_id"].upper()
         same_id = next((e for e in same_subject if e["option_id"].upper() == old_opt_upper), None)
-        return same_id["option_id"].upper() if same_id is not None else ""
+        return same_id["option_id"].upper() if same_id is not None and len(old_same_subject) == 1 else ""
 
     old_slot_group: dict[str, str] = {}
     old_grid = old_tpl.get("grid") or {}
@@ -176,6 +177,9 @@ def strip_personal_template_fields(user: dict[str, Any]) -> dict[str, Any]:
         # If template has no elective splits, reflect manager's latest visual edits from cycle_days
         if not tpl.get("elective_groups") and any((user.get("cycle_days") or {}).values()):
             tpl["grid"] = deepcopy(user["cycle_days"])
+            grid_day_nums = [int(k) for k in tpl["grid"].keys() if str(k).isdigit()]
+            if grid_day_nums:
+                tpl["cycle_length"] = max(int(tpl.get("cycle_length") or 0), max(grid_day_nums))
         if user.get("class_name"):
             tpl["class_name"] = str(user["class_name"]).strip()
         if user.get("homeroom"):
@@ -230,6 +234,7 @@ def sync_member_to_class(
     force_apply_calibration: bool = False,
     bump_join_count: bool = False,
     calibration_only: bool = False,
+    only_if_outdated: bool = False,
     default_language: str | None = None,
 ) -> dict[str, Any] | None:
     """
@@ -249,6 +254,19 @@ def sync_member_to_class(
     ):
         return None
     cls = current
+    if (
+        only_if_outdated
+        and not bump_join_count
+        and existing is not None
+        and int(existing.get("synced_class_version") or 0) >= int(cls["version"])
+    ):
+        return {
+            "user": existing,
+            "selected_electives": {},
+            "needs_picker": False,
+            "preserved_personal_cal": False,
+            "skipped": True,
+        }
 
     target_school = str(cls.get("school_key") or "").strip()
     existing_school = str((existing or {}).get("school_key") or "").strip()
@@ -267,6 +285,7 @@ def sync_member_to_class(
         and not class_changed
         and existing is not None
         and existing_src == "personal_cleared"
+        and cls_cal is not None
     ):
         preserved_personal_cal = True
         cal_kwargs = {"calibration": None, "clear_calibration": True, "calibration_source": "personal_cleared"}
@@ -297,6 +316,14 @@ def sync_member_to_class(
             db.update_user_calibration(uid, cls_cal, source=next_cal_source)
     else:
         tpl = deepcopy(cls.get("template") or {})
+        raw_grid = tpl.get("grid") if isinstance(tpl.get("grid"), dict) else tpl.get("cycle_days")
+        if not isinstance(raw_grid, dict) or not any(
+            isinstance(item, dict) and str(item.get("subject") or "").strip()
+            for lessons in raw_grid.values()
+            if isinstance(lessons, list)
+            for item in lessons
+        ):
+            raise ValueError("託管班別課表範本已損毀或為空，已中止同步以保護成員現有課表。")
         elective_groups = tpl.get("elective_groups") or {}
         selected = match_elective_choices(elective_groups, existing)
         personal_edits = (
@@ -487,7 +514,8 @@ def publish_class_calibration(
     cls_school = db.get_school(existing_cls["school_key"]) if existing_cls.get("school_key") else None
     cls_mode = (cls_school or {}).get("calendar_mode", "offline")
     cls_off = (cls_school or {}).get("offline_config") or {}
-    cls_len = int((cls_school or {}).get("cycle_length") or (existing_cls.get("template") or {}).get("cycle_length") or 6)
+    cls_tpl = existing_cls.get("template") or {}
+    cls_len = calibration_cycle_length(cls_school, cls_tpl.get("grid") or {}, cls_tpl)
     validated_cal = _validate_class_calibration(
         calibration,
         default_length=cls_len,
@@ -496,9 +524,17 @@ def publish_class_calibration(
     )
     stored_cal: dict[str, Any] | None = None
     if calibration is not None and validated_cal is not None:
-        stored_cal = deepcopy(calibration)
-        if "suspended_dates" in stored_cal:
+        stored_cal = {"cycle_length": validated_cal["cycle_length"]}
+        if "anchor_date" in calibration or validated_cal.get("anchor_date"):
+            stored_cal["anchor_date"] = validated_cal["anchor_date"]
+        if "anchor_day" in calibration or validated_cal.get("anchor_day") is not None:
+            stored_cal["anchor_day"] = validated_cal["anchor_day"]
+        if validated_cal.get("anchor_week"):
+            stored_cal["anchor_week"] = validated_cal["anchor_week"]
+        if "suspended_dates" in calibration or validated_cal.get("suspended_dates"):
             stored_cal["suspended_dates"] = list(validated_cal["suspended_dates"])
+        if "note" in calibration or validated_cal.get("note"):
+            stored_cal["note"] = validated_cal["note"]
 
     note = str(change_note or "").strip()[:160]
     if not note:
@@ -613,6 +649,7 @@ def get_class_deployment_metrics(db: TimetableDB, class_id: str) -> dict[str, An
     }
 
 
+@atomic
 def export_class_pack_json(
     db: TimetableDB,
     class_id: str,
@@ -626,16 +663,25 @@ def export_class_pack_json(
     if str(cls["manager_user_id"]) != uid:
         raise PermissionError("只有班別管理者可以匯出班別部署包。")
 
-    school = db.get_school(cls["school_key"]) if cls.get("school_key") else None
+    tpl = _public_template(cls.get("template") or {})
+    tpl["subjects"] = _minimal_custom_subjects(tpl.get("subjects"))
+
+    school_key = str(cls.get("school_key") or "").strip()
+    school = db.get_school(school_key) if school_key else None
+    if school_key and school is None:
+        raise ValueError("班別綁定的學校校曆已不存在，請重新連結校曆後再匯出部署包。")
     school_payload: dict[str, Any] = {}
     if school is not None:
         off_cfg = _validate_offline_config(school.get("offline_config") or {})
         s_mode = school.get("calendar_mode") or "offline"
+        eff_cycle_len = calibration_cycle_length(school, tpl.get("grid") or {}, tpl)
+        if "cycle_length" in off_cfg:
+            off_cfg["cycle_length"] = eff_cycle_len
         school_payload = {
             "name": school.get("name") or "",
             "short_name": school.get("short_name") or "",
             "calendar_mode": s_mode,
-            "cycle_length": int(school.get("cycle_length") or 6),
+            "cycle_length": eff_cycle_len,
             "calendar_page_url": school.get("calendar_page_url") or "",
             "cycle_ics_url": school.get("cycle_ics_url") or "",
             "events_ics_url": school.get("events_ics_url") or "",
@@ -653,9 +699,6 @@ def export_class_pack_json(
                 "cycle_days": {str(k): int(v) for k, v in list(raw_cd.items())[:1000] if str(v).isdigit()},
                 "event_ranges": deepcopy(list(raw_ev)[:1000]),
             }
-
-    tpl = _public_template(cls.get("template") or {})
-    tpl["subjects"] = _minimal_custom_subjects(tpl.get("subjects"))
 
     pack = {
         "schema_version": CLASS_PACK_SCHEMA_VERSION,
@@ -836,6 +879,14 @@ def _validate_offline_config(raw_off: Any) -> dict[str, Any]:
         out["term_start"] = _parse_iso_date_strict(raw_off["term_start"], "offline_config.term_start")
     if "term_end" in raw_off and raw_off["term_end"] not in (None, ""):
         out["term_end"] = _parse_iso_date_strict(raw_off["term_end"], "offline_config.term_end")
+    if out.get("term_start") and out.get("term_end") and out["term_start"] > out["term_end"]:
+        raise ValueError("`offline_config.term_start` 不可晚於 `term_end`。")
+    if (
+        out.get("anchor_day") is not None
+        and out.get("cycle_length") is not None
+        and out["anchor_day"] > out["cycle_length"]
+    ):
+        raise ValueError("`offline_config.anchor_day` 不可大於 `cycle_length`。")
     return out
 
 
@@ -977,6 +1028,8 @@ def import_class_pack_json(
             cycle_len = 10
             if "cycle_length" in off_cfg:
                 off_cfg["cycle_length"] = 10
+        if off_cfg.get("anchor_day") is not None and off_cfg["anchor_day"] > cycle_len:
+            raise ValueError(f"`offline_config.anchor_day`（{off_cfg['anchor_day']}）超出學校循環天數（{cycle_len}）。")
         snap_cache = (
             _validate_snapshot_cache(
                 raw_sch.get("snapshot_cache"),
@@ -1026,7 +1079,14 @@ def import_class_pack_json(
             raise ValueError("班別部署包正規化後超過 512 KB 上限，請精簡備註或欄位後再試。")
 
         slug = re.sub(r"[^a-z0-9]+", "-", (short_name or "pack").lower()).strip("-")[:18] or "school"
-        school_key = f"pack-{slug}-{secrets.token_hex(3)}"
+        school_key = ""
+        for _ in range(16):
+            cand_key = f"pack-{slug}-{secrets.token_hex(6)}"
+            if db.get_school(cand_key) is None:
+                school_key = cand_key
+                break
+        if not school_key:
+            raise RuntimeError("無法產生唯一部署包學校識別碼，請稍後再試。")
         db.upsert_school(
             school_key=school_key,
             name=school_name,

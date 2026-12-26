@@ -140,9 +140,11 @@ def _format_lesson_row(
     else:
         disp_subj = to_zh_hans(subj) if norm == "zh-Hans" else subj
         zh_part = f" {zh}" if zh and to_zh_hans(zh).upper() != to_zh_hans(disp_subj).upper() else ""
-    room = str(lesson.get("room") or "").strip()
-    teacher = str(lesson.get("teacher") or "").strip()
-    is_special_room = bool(room and homeroom and room.upper() != homeroom.upper())
+    room_raw = str(lesson.get("room") or "").strip()
+    teacher_raw = str(lesson.get("teacher") or "").strip()
+    is_special_room = bool(room_raw and homeroom and room_raw.upper() != homeroom.upper())
+    room = to_zh_hans(room_raw) if norm == "zh-Hans" else room_raw
+    teacher = to_zh_hans(teacher_raw) if norm == "zh-Hans" else teacher_raw
     room_badge = f"**`📍{room}`**" if is_special_room else (f"`{room}`" if room else "")
     room_part = f" · {room_badge}" if room_badge else ""
     teacher_part = f" · {teacher}" if teacher else ""
@@ -769,10 +771,12 @@ def build_setup_dashboard_embed(
 
     bell_part = _bell_summary_part(user) if has_timetable else ""
     lang_label = LANGUAGE_LABELS.get(lang, "繁體中文")
+    sch_name_raw = (school["name"] or school["short_name"]) if has_school else ""
+    sch_name_disp = to_zh_hans(sch_name_raw) if lang == "zh-Hans" else sch_name_raw
     lines = [
         f"{'✅' if has_school else '⬜'} **" + tr(lang, "1. 學校校曆", "1. School Calendar") + "**" + (": " if lang == "en" else "：")
         + (
-            (f"{_clamp(school['name'] or school['short_name'], 60)} ({_school_mode_desc(school)})" if lang == "en" else f"{_clamp(school['name'] or school['short_name'], 60)}（{_school_mode_desc(school)}）")
+            (f"{_clamp(sch_name_disp, 60)} ({_school_mode_desc(school)})" if lang == "en" else f"{_clamp(sch_name_disp, 60)}（{_school_mode_desc(school)}）")
             if has_school
             else tr(
                 lang,

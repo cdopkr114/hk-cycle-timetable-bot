@@ -27,6 +27,11 @@ from pathlib import Path
 from typing import Any, Concatenate, ParamSpec, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 from i18n import normalize_lang
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -99,6 +104,42 @@ def _json_loads(raw: str | None, default: Any) -> Any:
         return parsed
     except Exception:
         return copy.copy(default)
+
+
+def _decode_calibration(raw: str | None) -> dict[str, Any] | None:
+    """Strictly decode a stored calibration JSON dict, dropping malformed non-object payloads."""
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    cleaned = dict(parsed)
+    if "suspended_dates" in cleaned:
+        raw_susp = cleaned["suspended_dates"]
+        if isinstance(raw_susp, list):
+            cleaned["suspended_dates"] = [str(x).strip() for x in raw_susp if isinstance(x, str) and str(x).strip()]
+        else:
+            cleaned["suspended_dates"] = []
+    return cleaned
+
+
+def _template_has_lessons(tpl: Any) -> bool:
+    """Return True if *tpl* is a dict containing at least one valid lesson entry."""
+    if not isinstance(tpl, dict):
+        return False
+    grid = tpl.get("grid") if isinstance(tpl.get("grid"), dict) else tpl.get("cycle_days")
+    if not isinstance(grid, dict):
+        return False
+    for lessons in grid.values():
+        if not isinstance(lessons, list):
+            continue
+        for item in lessons:
+            if isinstance(item, dict) and str(item.get("subject") or "").strip():
+                return True
+    return False
 
 
 class CooldownManager:
@@ -312,20 +353,28 @@ class TimetableDB:
                 row["name"]
                 for row in cur.execute("PRAGMA table_info(users)").fetchall()
             }
-            if "dm_push_enabled" not in cols:
-                cur.execute("ALTER TABLE users ADD COLUMN dm_push_enabled INTEGER NOT NULL DEFAULT 0")
-            if "dm_push_time" not in cols:
-                cur.execute("ALTER TABLE users ADD COLUMN dm_push_time TEXT NOT NULL DEFAULT '21:00'")
-            if "dm_last_pushed_date" not in cols:
-                cur.execute("ALTER TABLE users ADD COLUMN dm_last_pushed_date TEXT NOT NULL DEFAULT ''")
-            if "language" not in cols:
-                cur.execute("ALTER TABLE users ADD COLUMN language TEXT NOT NULL DEFAULT 'zh-Hant'")
-            if "managed_class_id" not in cols:
-                cur.execute("ALTER TABLE users ADD COLUMN managed_class_id TEXT NOT NULL DEFAULT ''")
-            if "synced_class_version" not in cols:
-                cur.execute("ALTER TABLE users ADD COLUMN synced_class_version INTEGER NOT NULL DEFAULT 0")
-            if "calibration_source" not in cols:
-                cur.execute("ALTER TABLE users ADD COLUMN calibration_source TEXT NOT NULL DEFAULT 'personal'")
+            for col_name, col_def in (
+                ("class_name", "TEXT NOT NULL DEFAULT ''"),
+                ("homeroom", "TEXT NOT NULL DEFAULT ''"),
+                ("electives_summary", "TEXT NOT NULL DEFAULT ''"),
+                ("bell_schedule_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("subjects_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("cycle_days_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("raw_class_template_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("day_tips_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("calibration_json", "TEXT NOT NULL DEFAULT ''"),
+                ("dm_push_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("dm_push_time", "TEXT NOT NULL DEFAULT '21:00'"),
+                ("dm_last_pushed_date", "TEXT NOT NULL DEFAULT ''"),
+                ("language", "TEXT NOT NULL DEFAULT 'zh-Hant'"),
+                ("managed_class_id", "TEXT NOT NULL DEFAULT ''"),
+                ("synced_class_version", "INTEGER NOT NULL DEFAULT 0"),
+                ("calibration_source", "TEXT NOT NULL DEFAULT 'personal'"),
+                ("created_at", "TEXT NOT NULL DEFAULT ''"),
+                ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in cols:
+                    cur.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_users_managed_class ON users(managed_class_id)")
             # Clean up retired empty legacy table from pre-v2.2 paid AI API era
             if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'").fetchone():
@@ -409,7 +458,7 @@ class TimetableDB:
             "cycle_days": _json_loads(row["cycle_days_json"], {}),
             "raw_class_template": _json_loads(row["raw_class_template_json"], {}),
             "day_tips": _json_loads(row["day_tips_json"], {}),
-            "calibration": _json_loads(row["calibration_json"], None),
+            "calibration": _decode_calibration(row["calibration_json"]),
             "dm_push_enabled": bool(row["dm_push_enabled"]),
             "dm_push_time": row["dm_push_time"] or "21:00",
             "dm_last_pushed_date": row["dm_last_pushed_date"] or "",
@@ -434,7 +483,7 @@ class TimetableDB:
             "class_name": row["class_name"],
             "homeroom": row["homeroom"],
             "template": _json_loads(row["template_json"], {}),
-            "class_calibration": _json_loads(row["class_calibration_json"], None),
+            "class_calibration": _decode_calibration(row["class_calibration_json"]),
             "version": int(row["version"] or 1),
             "last_change_note": row["last_change_note"] or "",
             "join_count": int(row["join_count"] or 0),
@@ -758,7 +807,8 @@ class TimetableDB:
         "AND school_key NOT LIKE 'pack-%' "
         "AND school_key NOT LIKE 'usr-%' "
         "AND school_key != 'demo-example-school' "
-        "AND offline_config_json NOT LIKE '%\"user_submitted_ics\":true%'"
+        "AND json_valid(offline_config_json) "
+        "AND COALESCE(json_extract(offline_config_json, '$.user_submitted_ics'), 0) != 1"
     )
 
     def count_directory_schools(self) -> dict[str, int]:
@@ -1094,20 +1144,23 @@ class TimetableDB:
         uid = str(discord_user_id)
         if calibration is not None:
             cal_src = source if source in ("personal", "class") else "personal"
+            cal_json = _json_dumps(calibration)
         else:
             cal_src = "personal_cleared" if source == "personal_cleared" else "personal"
-        with self._lock:
-            existing = self.get_user(uid)
-            if existing is None:
+            cal_json = ""
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        with self.transaction() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET calibration_json = ?, calibration_source = ?, updated_at = ?
+                WHERE discord_user_id = ?
+                """,
+                (cal_json, cal_src, now_iso, uid),
+            )
+            if cur.rowcount == 0:
                 return None
-            with self.transaction():
-                self._upsert_user_unlocked(
-                    uid,
-                    calibration=calibration,
-                    clear_calibration=(calibration is None),
-                    calibration_source=cal_src,
-                )
-                return self.get_user(uid)
+            return self.get_user(uid)
 
     # ---------- Nightly DM Push ----------
 
@@ -1461,11 +1514,15 @@ class TimetableDB:
         payload: dict[str, Any],
         *,
         ttl_days: int = 180,
+        require_school_exists: bool = False,
     ) -> str:
         uid = str(creator_user_id)
         now_dt = datetime.now(timezone.utc).replace(microsecond=0)
         exp_dt = now_dt + timedelta(days=ttl_days)
+        clean_sk = str(school_key or "").strip()
         with self.transaction():
+            if require_school_exists and clean_sk and self.get_school(clean_sk) is None:
+                raise ValueError("綁定的學校校曆已不存在，請重新選擇校曆後再產生分享碼。")
             for _ in range(16):
                 suffix = "".join(secrets.choice(SHARE_ALPHABET) for _ in range(6))
                 code = f"HK-{suffix}"
@@ -1484,7 +1541,7 @@ class TimetableDB:
                         (
                             code,
                             uid,
-                            school_key,
+                            clean_sk,
                             _json_dumps(payload),
                             now_dt.isoformat(),
                             exp_dt.isoformat(),
@@ -1493,7 +1550,12 @@ class TimetableDB:
                     return code
         raise RuntimeError("無法產生唯一分享碼，請稍後再試。")
 
-    def redeem_share_code(self, raw_code: str) -> dict[str, Any] | None:
+    def redeem_share_code(
+        self,
+        raw_code: str,
+        *,
+        require_valid_template: bool = False,
+    ) -> dict[str, Any] | None:
         code = (raw_code or "").strip().upper()
         if not code:
             return None
@@ -1507,6 +1569,14 @@ class TimetableDB:
             expires_at = _parse_utc_dt(row["expires_at"])
             if expires_at is None or expires_at <= datetime.now(timezone.utc):
                 return None
+            try:
+                payload = json.loads(row["payload_json"])
+            except Exception as err:
+                raise ValueError("分享碼範本資料已損毀，無法套用。") from err
+            if not isinstance(payload, dict):
+                raise ValueError("分享碼範本資料已損毀，無法套用。")
+            if require_valid_template and not _template_has_lessons(payload.get("template")):
+                raise ValueError("分享碼課表範本不含有效課程，已取消套用以保護現有課表。")
             self._conn.execute(
                 "UPDATE share_codes SET use_count = use_count + 1 WHERE code = ?",
                 (code,),
@@ -1515,7 +1585,7 @@ class TimetableDB:
                 "code": row["code"],
                 "creator_user_id": row["creator_user_id"],
                 "school_key": row["school_key"],
-                "payload": _json_loads(row["payload_json"], {}),
+                "payload": payload,
                 "use_count": int(row["use_count"]) + 1,
                 "created_at": row["created_at"],
                 "expires_at": row["expires_at"],
@@ -1956,6 +2026,8 @@ class TimetableDB:
             if delete_created_share_codes:
                 cur.execute("DELETE FROM share_codes WHERE creator_user_id = ?", (uid,))
                 deleted_codes = cur.rowcount
+            else:
+                cur.execute("UPDATE share_codes SET creator_user_id = '' WHERE creator_user_id = ?", (uid,))
 
             # 2. Prune remaining expired / malformed share codes (other users) using Python UTC parsing
             sc_rows = cur.execute("SELECT code, school_key, expires_at FROM share_codes").fetchall()
@@ -2078,11 +2150,12 @@ class TimetableDB:
         target_dir = Path(dest_dir) if dest_dir is not None else (self.db_path.parent / "backups")
         if not target_dir.exists():
             return 0.0
+        max_reasonable = time.time() + 300.0
         latest = 0.0
         for p in self._backup_files(target_dir):
             try:
                 mt = p.stat().st_mtime
-                if mt > latest:
+                if mt <= max_reasonable and mt > latest:
                     latest = mt
             except OSError:
                 continue
@@ -2105,72 +2178,91 @@ class TimetableDB:
         if target_dir.is_symlink():
             raise ValueError("Backup directory cannot be a symbolic link")
         target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-        backup_path = target_dir / f"timetable-{stamp}.db"
-        suffix_idx = 1
-        while os.path.lexists(backup_path) or os.path.lexists(backup_path.with_suffix(".db.tmp")):
-            backup_path = target_dir / f"timetable-{stamp}-{suffix_idx}.db"
-            suffix_idx += 1
-        tmp_path = backup_path.with_suffix(".db.tmp")
+        lock_fd: int | None = None
+        if fcntl is not None:
+            lock_path = target_dir / ".backup.lock"
+            if lock_path.is_symlink():
+                raise ValueError("Backup lock file cannot be a symbolic link")
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-        # Create temp file with 0600 atomically before writing any bytes
-        fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        os.close(fd)
-
-        src_conn: sqlite3.Connection | None = None
-        dst_conn: sqlite3.Connection | None = None
         try:
-            dst_conn = sqlite3.connect(str(tmp_path))
-            if not self._is_special_uri:
-                # Separate read-only connection allows WAL snapshot copy without blocking main self._lock
-                src_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
-                src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0)
-                src_conn.backup(dst_conn, pages=64, sleep=0.01)
-            else:
-                with self._lock:
-                    self._conn.backup(dst_conn)
-            # A backup inherits WAL mode. Make the standalone snapshot readable
-            # without creating -wal/-shm files, leaving the live journal untouched.
-            mode = dst_conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
-            if mode != "delete":
-                raise sqlite3.OperationalError("Cannot finalize standalone backup")
-            dst_conn.close()
-            dst_conn = None
-            if src_conn is not None:
-                src_conn.close()
-                src_conn = None
-            os.replace(tmp_path, backup_path)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+            backup_path = target_dir / f"timetable-{stamp}.db"
+            suffix_idx = 1
+            while os.path.lexists(backup_path) or os.path.lexists(backup_path.with_suffix(".db.tmp")):
+                backup_path = target_dir / f"timetable-{stamp}-{suffix_idx}.db"
+                suffix_idx += 1
+            tmp_path = backup_path.with_suffix(".db.tmp")
+
+            # Create temp file with 0600 atomically before writing any bytes
+            fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            os.close(fd)
+
+            src_conn: sqlite3.Connection | None = None
+            dst_conn: sqlite3.Connection | None = None
             try:
-                os.chmod(backup_path, 0o600)
-            except OSError:
-                pass
-        except Exception:
-            if dst_conn is not None:
+                dst_conn = sqlite3.connect(str(tmp_path))
+                if not self._is_special_uri:
+                    # Separate read-only connection allows WAL snapshot copy without blocking main self._lock
+                    src_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+                    src_conn = sqlite3.connect(src_uri, uri=True, timeout=10.0)
+                    src_conn.backup(dst_conn, pages=64, sleep=0.01)
+                else:
+                    with self._lock:
+                        self._conn.backup(dst_conn)
+                # A backup inherits WAL mode. Make the standalone snapshot readable
+                # without creating -wal/-shm files, leaving the live journal untouched.
+                mode = dst_conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+                if mode != "delete":
+                    raise sqlite3.OperationalError("Cannot finalize standalone backup")
                 dst_conn.close()
-            if src_conn is not None:
-                src_conn.close()
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-
-        if keep_count > 0:
-            def _backup_sort_key(p: Path) -> tuple[float, str]:
+                dst_conn = None
+                if src_conn is not None:
+                    src_conn.close()
+                    src_conn = None
+                os.replace(tmp_path, backup_path)
                 try:
-                    return (p.stat().st_mtime, p.name)
-                except OSError:
-                    return (0.0, p.name)
-
-            # Always keep this snapshot even if an old file has a future mtime.
-            previous = (p for p in self._backup_files(target_dir) if p != backup_path)
-            existing = sorted(previous, key=_backup_sort_key, reverse=True)
-            for stale in existing[keep_count - 1:]:
-                try:
-                    # An opened/restored snapshot may still have uncheckpointed data.
-                    if any(os.path.lexists(f"{stale}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
-                        continue
-                    stale.unlink()
+                    os.chmod(backup_path, 0o600)
                 except OSError:
                     pass
-        return backup_path
+            except Exception:
+                if dst_conn is not None:
+                    dst_conn.close()
+                if src_conn is not None:
+                    src_conn.close()
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+            if keep_count > 0:
+                def _backup_sort_key(p: Path) -> tuple[float, str]:
+                    try:
+                        return (p.stat().st_mtime, p.name)
+                    except OSError:
+                        return (0.0, p.name)
+
+                # Always keep this snapshot even if an old file has a future mtime.
+                previous = (p for p in self._backup_files(target_dir) if p != backup_path)
+                existing = sorted(previous, key=_backup_sort_key, reverse=True)
+                for stale in existing[keep_count - 1:]:
+                    try:
+                        # An opened/restored snapshot may still have uncheckpointed data.
+                        if any(os.path.lexists(f"{stale}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
+                            continue
+                        stale.unlink()
+                    except OSError:
+                        pass
+            return backup_path
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)

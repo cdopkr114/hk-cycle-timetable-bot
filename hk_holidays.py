@@ -332,11 +332,18 @@ _ZH_EXACT_SUBJECT_MAP: dict[str, str] = {
     "英語口語": "ENGO",
     "英语口语": "ENGO",
 }
+_BUILTIN_ZH_NAMES_BY_CODE: dict[str, set[str]] = {}
 for _subj_code, _subj_meta in DEFAULT_SUBJECTS.items():
     _nm = str(_subj_meta.get("name") or "").strip()
     if _nm:
         _ZH_EXACT_SUBJECT_MAP.setdefault(_nm.upper(), _subj_code)
         _ZH_EXACT_SUBJECT_MAP.setdefault(to_zh_hans(_nm).upper(), _subj_code)
+        _BUILTIN_ZH_NAMES_BY_CODE.setdefault(_subj_code, set()).update({_nm, to_zh_hans(_nm)})
+for _kws, _fb_code, _ in _ZH_SUBJECT_FALLBACKS:
+    _bucket = _BUILTIN_ZH_NAMES_BY_CODE.setdefault(_fb_code, set())
+    for _kw in _kws:
+        _bucket.add(_kw)
+        _bucket.add(to_zh_hans(_kw))
 
 
 def normalize_subject_code_base(raw_subject: str) -> str:
@@ -381,8 +388,9 @@ def lookup_subject_meta(
     def _localize_meta(name_val: str, emoji_val: str, code_hint: str) -> dict[str, str]:
         if norm_lang == "en":
             default_meta = DEFAULT_SUBJECTS.get(code_hint) or DEFAULT_SUBJECTS.get(base)
-            # Only swap in built-in English name when name_val is still the unmodified default or a CJK alias
-            if default_meta is None or name_val == default_meta["name"] or re.search(r"[\u4e00-\u9fff]", name_val):
+            known_zh = _BUILTIN_ZH_NAMES_BY_CODE.get(code_hint, set()) | _BUILTIN_ZH_NAMES_BY_CODE.get(base, set())
+            # Only swap in built-in English name when name_val matches the built-in default or known synonym for this code
+            if default_meta is None or name_val in known_zh:
                 en_name = SUBJECT_EN_NAMES.get(code_hint) or SUBJECT_EN_NAMES.get(base)
                 return {"name": en_name or name_val, "emoji": emoji_val}
             return {"name": name_val, "emoji": emoji_val}
