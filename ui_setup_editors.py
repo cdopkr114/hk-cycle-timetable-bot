@@ -90,17 +90,18 @@ def _sync_raw_template_lesson(
             # the inherited special room, even before the next class publication.
             if special and new_entry.get("room") == room:
                 new_entry["note"] = f"特例課室 {room}"
-            # Missing means inherited. An empty string explicitly clears a value.
-            changes = {}
-            for field, inherited in (("teacher", teacher), ("room", room)):
-                value = new_entry.get(field) or ""
-                if value != inherited:
-                    changes[field] = value
+            # Keep both values for older readers. Only the marked field follows
+            # the class, so an explicitly cleared value can remain empty.
+            actual = {field: new_entry.get(field) or "" for field in ("teacher", "room")}
+            same_teacher = actual["teacher"] == teacher
+            same_room = actual["room"] == room
             key = f"{day_key}:{period_num}"
-            if changes:
-                edits[key] = {"option": matched_sel, **changes}
-            else:
+            if same_teacher and same_room:
                 edits.pop(key, None)
+            else:
+                edits[key] = {"option": matched_sel, **actual}
+                if same_teacher or same_room:
+                    edits[key]["inherit"] = "teacher" if same_teacher else "room"
             if edits:
                 tpl_copy["personal_lesson_edits"] = edits
             else:

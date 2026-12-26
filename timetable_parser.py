@@ -2010,8 +2010,9 @@ def resolve_template_with_electives(
                 teacher, room, special = elective_slot_defaults(item, chosen_tok, opt_meta)
                 personal = (template.get("personal_lesson_edits") or {}).get(f"{day_key}:{p}")
                 if isinstance(personal, dict) and personal.get("option") == chosen_tok:
-                    teacher = personal.get("teacher", teacher)
-                    if "room" in personal:
+                    if personal.get("inherit") != "teacher":
+                        teacher = personal["teacher"]
+                    if personal.get("inherit") != "room":
                         room = personal["room"]
                         special = False
                 if special:
@@ -2535,10 +2536,10 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
     edits = data.get("personal_lesson_edits")
     if isinstance(edits, dict) and normalized_groups:
         template["personal_lesson_edits"] = {
-            key: {field: item[field] for field in ("option", "teacher", "room") if field in item}
+            key: {field: item[field] for field in ("option", "teacher", "room", "inherit") if field in item}
             for key, item in edits.items()
             if re.fullmatch(r"(?:[1-9]|1[0-4]):(?:[1-9]|1[0-6])", key) and isinstance(item, dict)
-            and isinstance(item.get("option"), str) and ("teacher" in item or "room" in item)
-            and all(isinstance(item[field], str) for field in ("teacher", "room") if field in item)
+            and all(isinstance(item.get(field), str) for field in ("option", "teacher", "room"))
+            and ("inherit" not in item or item["inherit"] in ("teacher", "room"))
         }
     return {"ok": True, "error": "", "template": template, "warnings": warnings}

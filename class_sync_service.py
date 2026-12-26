@@ -29,6 +29,7 @@ from ssrf_guard import SSRFBlockedError, validate_public_https_url
 from timetable_parser import (
     _normalize_group_key,
     build_elective_option_entries,
+    elective_slot_defaults,
     match_elective_choices,
     parse_ai_json_timetable,
     resolve_template_with_electives,
@@ -112,12 +113,12 @@ def _migrate_personal_lesson_edits(
                 old_slot_group[f"{dk}:{int(item.get('period', -1))}"] = gk
 
     grid = tpl.get("grid") or tpl.get("cycle_days") or {}
-    slot_to_info: dict[str, tuple[str, str]] = {}
+    slot_to_info: dict[str, tuple[str, str, dict[str, Any]]] = {}
     for dk, items in grid.items():
         for item in items or []:
             gk = _normalize_group_key(str(item.get("subject") or ""))
             if gk in norm_selected:
-                slot_to_info[f"{dk}:{int(item.get('period', -1))}"] = (gk, norm_selected[gk])
+                slot_to_info[f"{dk}:{int(item.get('period', -1))}"] = (gk, norm_selected[gk], item)
 
     kept: dict[str, dict[str, str]] = {}
     for slot_key, edit in old_edits.items():
@@ -127,7 +128,7 @@ def _migrate_personal_lesson_edits(
         target_info = slot_to_info.get(sk)
         if not target_info:
             continue
-        target_gk, expected_opt = target_info
+        target_gk, expected_opt, slot = target_info
         prev_gk = old_slot_group.get(sk)
         if prev_gk is not None and prev_gk != target_gk:
             continue
@@ -136,8 +137,16 @@ def _migrate_personal_lesson_edits(
         if mapped_opt == expected_opt:
             kept[sk] = {
                 "option": expected_opt,
-                **{field: str(edit[field] or "") for field in ("teacher", "room") if field in edit},
+                "teacher": str(edit.get("teacher") or ""),
+                "room": str(edit.get("room") or ""),
             }
+            inherit = edit.get("inherit")
+            if inherit in ("teacher", "room"):
+                options = new_group_entries.get(target_gk, [])
+                option = next((e for e in options if e["option_id"].upper() == expected_opt), {})
+                teacher, room, _ = elective_slot_defaults(slot, expected_opt, option)
+                kept[sk]["inherit"] = inherit
+                kept[sk][inherit] = teacher if inherit == "teacher" else room
     return kept
 
 

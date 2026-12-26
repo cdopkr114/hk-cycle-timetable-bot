@@ -109,3 +109,18 @@ class PersonalElectiveFieldTests(unittest.IsolatedAsyncioTestCase):
         apply_template_to_user(self.db, "stu", parsed["template"])
         await self.pick("CHEM")
         self.assertEqual((self.lesson()["teacher"], self.lesson()["room"]), ("", "R801"))
+
+    async def test_backup_keeps_current_values_for_readers_without_inheritance_support(self):
+        self.join()
+        await self.edit(teacher="Tutor")
+        self.update_class()
+        data = json.loads(build_user_backup_json(self.db.get_user("stu")))
+        entry = data["personal_lesson_edits"]["1:1"]
+        self.assertEqual((entry["teacher"], entry["room"]), ("Tutor", "R909"))
+        parsed = parse_ai_json_timetable(json.dumps(data), strict_periods=True)
+        self.assertTrue(parsed["ok"], parsed["error"])
+        self.assertEqual(parsed["template"]["personal_lesson_edits"]["1:1"]["inherit"], "room")
+        del entry["inherit"]
+        legacy = parse_ai_json_timetable(json.dumps(data), strict_periods=True)
+        apply_template_to_user(self.db, "copy", legacy["template"])
+        self.assertEqual((self.lesson("copy")["teacher"], self.lesson("copy")["room"]), ("Tutor", "R909"))
