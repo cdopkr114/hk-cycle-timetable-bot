@@ -293,8 +293,10 @@ def apply_template_to_user(
     new_bell = resolved["bell_schedule"]
     if template.get("bell_from_source") or not existing_bell or school_changed:
         keep_bell = dict(new_bell)
-        if not school_changed and not ((keep_bell.get("compressed") or {}).get("periods")) and (
-            (existing_bell.get("compressed") or {}).get("periods")
+        if (
+            not school_changed and not template.get("clear_compressed")
+            and not (keep_bell.get("compressed") or {}).get("periods")
+            and (existing_bell.get("compressed") or {}).get("periods")
         ):
             keep_bell["compressed"] = existing_bell["compressed"]
     else:
@@ -1381,6 +1383,18 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
         await handle_ui_error(self.db, interaction, error, source="ShareCodeRedeemModal")
 
 
+def _json_clock_notice(parsed: dict[str, Any], lang: str) -> str:
+    # Interactive imports use strict_periods. The only non-fatal notices are
+    # incomplete or inconsistent clocks that need a manual check.
+    if not parsed.get("warnings"):
+        return ""
+    return tr(
+        lang,
+        "\n⚠️ 部分鐘點缺漏或不一致，請核對每節時間及放學時間。",
+        "\n⚠️ Some lesson times are missing or inconsistent. Check the bells and dismissal time.",
+    )
+
+
 class PasteAiJsonModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
@@ -1438,7 +1452,7 @@ class PasteAiJsonModal(_ProfileChangeModal):
                     lang,
                     "✅ **JSON 課表格式驗證成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
                     "✅ **Timetable JSON validated!**\n👇 Elective groups detected — pick your personal electives below:",
-                ),
+                ) + _json_clock_notice(parsed, lang),
                 embed=None,
                 view=ElectivePickerView(self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
             )
@@ -1450,7 +1464,7 @@ class PasteAiJsonModal(_ProfileChangeModal):
                     lang,
                     "✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
                     "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
-                ),
+                ) + _json_clock_notice(parsed, lang),
                 embed=embed,
                 view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
             )
@@ -1589,7 +1603,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         lang,
                         "✅ **JSON 課表匯入成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
                         "✅ **Timetable JSON imported!**\n👇 Elective groups detected — pick your personal electives below:",
-                    ),
+                    ) + _json_clock_notice(parsed, lang),
                     embed=None,
                     view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
                 )
@@ -1601,7 +1615,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         lang,
                         "✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
                         "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
-                    ),
+                    ) + _json_clock_notice(parsed, lang),
                     embed=embed,
                     view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
                 )

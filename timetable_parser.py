@@ -2418,6 +2418,7 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
 
     bell: dict[str, Any] | None = None
     bell_from_source = False
+    clear_compressed = False
 
     raw_bell = data.get("bell")
     if isinstance(raw_bell, dict) and raw_bell:
@@ -2438,6 +2439,7 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
             if (built_bell.get("regular") or {}).get("periods"):
                 bell = built_bell
                 bell_from_source = True
+                clear_compressed = cmp_raw == {}
 
     source_regular: dict[str, Any] = {}
     if bell is None and isinstance(data.get("bell_schedule"), dict):
@@ -2454,6 +2456,7 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
         bell_from_source = bool(bell)
         if bell:
             source_regular = data["bell_schedule"]["regular"]
+            clear_compressed = data["bell_schedule"].get("compressed") == {}
 
     if bell is not None:
         if guard_partial_regular_bell(bell["regular"], max_p, source=source_regular):
@@ -2523,6 +2526,10 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
         "day_tips": normalized_tips,
         "source_track": "ai_json",
     }
+    if clear_compressed:
+        # A backup can explicitly turn compression off. A missing block in
+        # an ordinary import should still preserve the user's existing bells.
+        template["clear_compressed"] = True
     if selected:
         template["selected_electives"] = selected
     edits = data.get("personal_lesson_edits")
