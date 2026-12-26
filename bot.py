@@ -1305,17 +1305,14 @@ class TimetableBotClient(discord.Client):
                     stats["skipped"] += 1
                     continue
 
-                # Anchor midnight-rollover pushes (e.g. 23:55 checked at 00:05) to target_date so 'tomorrow' stays exact
-                if target_date != local_date_iso:
-                    ref_d = date.fromisoformat(target_date)
-                    push_now_dt = datetime(ref_d.year, ref_d.month, ref_d.day, 23, 59, tzinfo=current.tzinfo)
-                else:
-                    push_now_dt = current
+                # The receipt belongs to the original slot, but after midnight
+                # the recipient sees today's date and today's classes.
+                late = target_date != local_date_iso
 
                 async def build_card() -> tuple[dict[str, Any], dict[str, Any] | None]:
                     return await asyncio.to_thread(
                         build_user_schedule_payload, self.db, uid,
-                        mode="tomorrow", now_dt=push_now_dt, track_metrics=False,
+                        mode="today" if late else "tomorrow", now_dt=current, track_metrics=False,
                     )
 
                 payload, runtime_cfg = await build_card()
@@ -1333,6 +1330,11 @@ class TimetableBotClient(discord.Client):
                     fresh = post_sync
                     payload, runtime_cfg = await build_card()
                 info = payload.get("info") or {}
+                if payload.get("has_live_ics") and info.get("live_ok") is False and not info.get("cycle_day"):
+                    # A failed refresh without a usable day is inconclusive.
+                    # Keep this slot eligible for the regular catch-up window.
+                    stats["skipped"] += 1
+                    continue
                 if (
                     payload.get("kind") != "single"
                     or payload.get("not_found")
@@ -1361,13 +1363,18 @@ class TimetableBotClient(discord.Client):
                 if self._stopping or self.is_closed() or not still_due(latest) or latest != fresh:
                     stats["skipped"] += 1
                     continue
+                if now_dt is None and get_local_now().date() != current.date():
+                    # A slow lookup crossed midnight. Rebuild on the next tick.
+                    stats["skipped"] += 1
+                    break
                 embed = build_timetable_embed(payload, runtime_cfg)
                 user_lang = normalize_lang((runtime_cfg or {}).get("language") or fresh.get("language"))
                 await discord_user.send(
                     content=tr(
                         user_lang,
-                        "🌙 **每晚課表小提醒：明天的課表來啦！**",
-                        "🌙 **Nightly Timetable Reminder: Tomorrow's classes are ready!**",
+                        "🌙 **每晚課表小提醒：今天的課表來啦！**" if late else "🌙 **每晚課表小提醒：明天的課表來啦！**",
+                        "🌙 **Nightly Timetable Reminder: Today's classes are ready!**" if late
+                        else "🌙 **Nightly Timetable Reminder: Tomorrow's classes are ready!**",
                     ),
                     embed=embed,
                 )
