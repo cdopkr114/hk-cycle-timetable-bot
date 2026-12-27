@@ -256,7 +256,7 @@ class EngineSyncPackTests(unittest.IsolatedAsyncioTestCase):
         oversized_pack = {
             "schema_version": "b2c2b_class_pack_v1",
             "school": {"calendar_mode": "weekly"},
-            "template": {"grid": {"1": [{"period": 1, "subject": "ENG", "note": "x" * 524000}]}},
+            "template": {"grid": {"1": [{"period": 1, "subject": "ENG", "teacher": "x" * 524000}]}},
         }
         with self.assertRaises(ValueError):
             import_class_pack_json(self.db, "u17_big", json.dumps(oversized_pack, separators=(",", ":")))

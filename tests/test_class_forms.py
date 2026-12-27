@@ -166,3 +166,31 @@ class ClassFormTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("0 位同學", modal.children[0].description)
         await modal.on_submit(_MockInter("mgr"))
         self.assertEqual(self.db.get_managed_class(cls["class_id"])["version"], 1)
+
+    async def test_append_and_confirm_clear_calibration(self):
+        cid = self.publish()["class_id"]
+        old = {"anchor_day": 3, "anchor_date": "2026-09-02", "cycle_length": 6,
+               "suspended_dates": ["2026-09-03"]}
+        publish_class_calibration(self.db, "mgr", cid, old)
+        form = ClassCalibrationModal(*self.args, cid)
+        self.assertEqual(form.actual_input.default, "3")
+        form.suspended_input._value = "2026-09-04"
+        event = _MockInter("mgr")
+        await form.on_submit(event)
+        current = self.db.get_managed_class(cid)["class_calibration"]
+        self.assertEqual(current["anchor_day"], 3)
+        self.assertEqual(current["suspended_dates"], ["2026-09-03", "2026-09-04"])
+        desc = event.response.edits[-1]["embed"].description
+        self.assertIn("Day 3", desc)
+        self.assertIn("2026-09-04", desc)
+        for action in ("cancel", "confirm"):
+            form = ClassCalibrationModal(self.db, CooldownManager(), "mgr", cid)
+            form.actual_input._value = ""
+            form.current_fields[0]._value = ""
+            x = _MockInter("mgr")
+            await form.on_submit(x)
+            self.assertEqual(self.db.get_managed_class(cid)["class_calibration"], current)
+            preview = x.response.edits[-1]
+            self.assertIn("Day 3", preview["embed"].description)
+            await getattr(preview["view"], action).callback(_MockInter("mgr"))
+        self.assertFalse(self.db.get_managed_class(cid)["class_calibration"])

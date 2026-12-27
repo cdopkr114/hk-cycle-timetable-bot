@@ -602,7 +602,7 @@ def publish_class_calibration(
     note = str(change_note or "").strip()[:160]
     if not note:
         if validated_cal is None:
-            note = "全班已恢復跟隨學校原校曆"
+            note = "已清除班別校準，個人設定仍然有效"
         elif validated_cal.get("anchor_week"):
             note = f"全班統一校準：{validated_cal.get('anchor_date')} 起為 Week {validated_cal.get('anchor_week')}"
         elif validated_cal.get("anchor_day"):
@@ -611,6 +611,10 @@ def publish_class_calibration(
             susp = list(validated_cal.get("suspended_dates") or [])
             span = format_date_spans(susp)
             note = f"全班特別停課標記：{span}" if span else "全班停課標記已更新"
+        if validated_cal and validated_cal.get("anchor_day") and validated_cal.get("suspended_dates"):
+            dates = validated_cal["suspended_dates"]
+            span = format_date_spans(dates)
+            note += " · 停課 " + (span if len(span) < 90 else str(len(dates)) + " 天")
 
     updated = db.update_managed_class(
         class_id,

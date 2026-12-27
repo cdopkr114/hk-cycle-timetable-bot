@@ -169,11 +169,13 @@ def _localize_class_note(raw_note: str, lang: str) -> str:
     if not s:
         return ""
     norm = normalize_lang(lang)
+    if s == "全班已恢復跟隨學校原校曆":
+        s = "已清除班別校準，個人設定仍然有效"
     if norm == "en":
         if s == "初始班別課表已發布":
             return "Initial class timetable published"
-        if s == "全班已恢復跟隨學校原校曆":
-            return "Reset to original school calendar"
+        if s == "已清除班別校準，個人設定仍然有效":
+            return "Class calibration cleared. Personal settings still apply."
         if s == "由班別部署包匯入建立":
             return "Deployed from class pack"
         if s == "全班停課標記已更新":
@@ -183,7 +185,9 @@ def _localize_class_note(raw_note: str, lang: str) -> str:
             return f"Class timetable updated to v{m_upd.group(1)}"
         m_cal = re.fullmatch(r"全班統一校準[：:]\s*(\d{4}-\d{2}-\d{2})\s*起為\s*(.+)", s)
         if m_cal:
-            return f"Class-wide calibration: {m_cal.group(2).strip()} from {m_cal.group(1)}"
+            anchor, _, dates = m_cal.group(2).partition(" · 停課 ")
+            extra = " · Suspended " + dates.replace(" 天", " days") if dates else ""
+            return f"Class-wide calibration: {anchor.strip()} from {m_cal.group(1)}{extra}"
         m_susp = re.fullmatch(r"全班特別停課標記[：:]\s*(.+)", s)
         if m_susp:
             return f"Class suspended date(s): {m_susp.group(1).strip()}"
@@ -1140,22 +1144,17 @@ def build_class_admin_embed(
 
     def _cal_summary(cal_obj: dict[str, Any] | None) -> str:
         if not cal_obj:
-            return tr(norm, "無（跟隨原校曆）", "None (following school calendar)")
-        if cal_obj.get("anchor_week"):
-            return tr(
-                norm,
-                f"自 `{cal_obj.get('anchor_date')}` 起為 `Week {cal_obj['anchor_week']}`",
-                f"`Week {cal_obj['anchor_week']}` from `{cal_obj.get('anchor_date')}`",
-            )
-        if cal_obj.get("anchor_day"):
-            return tr(
-                norm,
-                f"自 `{cal_obj.get('anchor_date')}` 起為 `Day {cal_obj['anchor_day']}`",
-                f"`Day {cal_obj['anchor_day']}` from `{cal_obj.get('anchor_date')}`",
-            )
-        susp = list(cal_obj.get("suspended_dates") or [])
-        span = format_date_spans(susp) or "—"
-        return tr(norm, f"停課標記 `{span}`", f"Suspended `{span}`")
+            return tr(norm, "未設定班別校準", "No class override")
+        parts: list[str] = []
+        if cal_obj.get("anchor_week") or cal_obj.get("anchor_day"):
+            slot = f"Week {cal_obj['anchor_week']}" if cal_obj.get("anchor_week") else f"Day {cal_obj['anchor_day']}"
+            date = cal_obj.get("anchor_date")
+            parts.append(tr(norm, f"自 `{date}` 起為 `{slot}`", f"`{slot}` from `{date}`"))
+        dates = list(cal_obj.get("suspended_dates") or [])
+        if dates:
+            span = _clamp(format_date_spans(dates), 450)
+            parts.append(tr(norm, f"停課 {len(dates)} 天 `{span}`", f"Suspended ({len(dates)} days) `{span}`"))
+        return " · ".join(parts) or "—"
 
     if role == "manager" and metrics is not None:
         cls_name = metrics.get("class_name") or metrics["class_id"]
@@ -1223,6 +1222,11 @@ def build_class_admin_embed(
         return _enforce_embed_budget(embed)
 
     if role == "member" and metrics is not None:
+        source = ""
+        if metrics.get("personal_calibration"):
+            source = tr(norm, "（目前以個人校準為準）", " (your personal override takes priority)")
+        elif metrics.get("opted_out"):
+            source = tr(norm, "（已停用班別校準）", " (class calibration disabled)")
         cls_name = metrics.get("class_name") or metrics["class_id"]
         sch_name = metrics.get("school_name") or tr(norm, "未綁定學校", "No School Bound")
         note_raw = str(metrics.get("last_change_note") or "").strip()
@@ -1238,12 +1242,12 @@ def build_class_admin_embed(
                     f"你的課表會隨班別管理者發布的更新自動同步，同時**完全保留你自己的選修科、自訂提醒與語言偏好**！\n\n"
                     f"• 班別編號（不能用於加入）：`{metrics['class_id']}`　｜　版本：`v{metrics['version']}`\n"
                     f"• 🏫 學校：**{_clamp(sch_name, 60)}**\n"
-                    f"• 🌀 全班校準：{_cal_summary(metrics.get('class_calibration'))}\n"
+                    f"• 🌀 全班校準：{_cal_summary(metrics.get('class_calibration'))}{source}\n"
                     f"• 📢 最新變更：{_clamp(note_loc, 160)}",
                     f"Your core timetable stays synced automatically with your class manager while **preserving your own electives, reminders, and language**!\n\n"
                     f"• Class ID (not a join code): `{metrics['class_id']}` | Version: `v{metrics['version']}`\n"
                     f"• 🏫 School: **{_clamp(sch_name, 60)}**\n"
-                    f"• 🌀 Class Calibration: {_cal_summary(metrics.get('class_calibration'))}\n"
+                    f"• 🌀 Class Calibration: {_cal_summary(metrics.get('class_calibration'))}{source}\n"
                     f"• 📢 Latest Update: {_clamp(note_loc, 160)}",
                 ),
                 3500,

@@ -29,6 +29,7 @@ from class_sync_service import (
     strip_personal_template_fields,
     sync_member_to_class,
 )
+from calendar_rules import format_date_spans
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, to_zh_hans, tr
 from profile_guard import STALE_FORM as _STALE_FORM
@@ -142,6 +143,8 @@ def resolve_class_console_state(
     if user and user.get("managed_class_id"):
         metrics = get_class_deployment_metrics(db, str(user["managed_class_id"]))
         if metrics is not None:
+            metrics["personal_calibration"] = bool(user.get("calibration") and user.get("calibration_source") != "class")
+            metrics["opted_out"] = user.get("calibration_source") == "personal_cleared"
             return "member", metrics
     return "none", None
 
@@ -354,61 +357,41 @@ class ClassCalibrationModal(_OwnerScopedModal):
         self.lang = lang
 
         cls = db.get_managed_class(class_id)
+        self.setup = DEFAULT_SETUP
         self._version = (cls or {}).get("version")
+        self._previous = (cls or {}).get("class_calibration") or {}
         school = db.get_school(cls["school_key"]) if (cls and cls.get("school_key")) else None
         self.cal_mode = (school or {}).get("calendar_mode", "offline")
         self.is_odd_even = (self.cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
-        today_iso = get_local_now().date().isoformat()
+        old = self._previous
+        anchor = old.get("anchor_week") if self.is_odd_even else old.get("anchor_day")
+        effective = old.get("anchor_date") or get_local_now().date().isoformat()
+        self.actual_input = discord.ui.TextInput(default=str(anchor or ""), required=False, max_length=12)
+        self.anchor_date = discord.ui.TextInput(default=effective, required=False, max_length=10)
+        if self.cal_mode != "weekly":
+            label = (tr(lang, "實際週次 Week A / B（留空取消基準）", "Week A/B (blank removes anchor)")
+                     if self.is_odd_even else tr(lang, "實際 Day X（留空取消基準）", "Day X (blank removes anchor)"))
+            self.add_item(discord.ui.Label(text=label, component=self.actual_input))
+            self.add_item(discord.ui.Label(text=tr(lang, "生效日期（YYYY-MM-DD）", "Effective Date (YYYY-MM-DD)"),
+                                           component=self.anchor_date))
 
-        if self.cal_mode == "weekly":
-            self.actual_input = discord.ui.TextInput(required=False, max_length=12)
-            self.anchor_date = discord.ui.TextInput(default=today_iso, required=False, max_length=10)
-            self.suspended_input = discord.ui.TextInput(
-                placeholder=tr(lang, "例如：2026-09-02（留空＝清除全班停課標記）", "e.g. 2026-09-02 (blank = clear)"),
-                required=False,
-                max_length=120,
-            )
-            self.add_item(
-                discord.ui.Label(
-                    text=tr(lang, "全班停課／八號風球日期（留空＝清除）", "Suspended Dates (Blank = Clear)")[:45],
-                    component=self.suspended_input,
-                )
-            )
-        else:
-            lbl = (
-                tr(lang, "實際週次 Week A / B（留空＝恢復原校曆）", "Actual Week A/B (Blank = Reset)")
-                if self.is_odd_even
-                else tr(lang, "實際 Day X（留空＝恢復原校曆）", "Actual Day X (Blank = Reset)")
-            )
-            self.actual_input = discord.ui.TextInput(
-                placeholder=tr(lang, "例如：Week A / B", "e.g. Week A or B") if self.is_odd_even else tr(lang, "例如：3 或 Day 3", "e.g. 3 or Day 3"),
-                required=False,
-                max_length=12,
-            )
-            self.anchor_date = discord.ui.TextInput(
-                default=today_iso,
-                placeholder="YYYY-MM-DD",
-                required=False,
-                max_length=10,
-            )
-            self.suspended_input = discord.ui.TextInput(
-                placeholder=tr(lang, "例如：2026-09-02（選填）", "e.g. 2026-09-02 (optional)"),
-                required=False,
-                max_length=120,
-            )
-            self.add_item(discord.ui.Label(text=lbl[:45], component=self.actual_input))
-            self.add_item(
-                discord.ui.Label(
-                    text=tr(lang, "生效日期（YYYY-MM-DD）", "Effective Date (YYYY-MM-DD)")[:45],
-                    component=self.anchor_date,
-                )
-            )
-            self.add_item(
-                discord.ui.Label(
-                    text=tr(lang, "停課日期（選填，支援區間）", "Suspended Dates (Optional)")[:45],
-                    component=self.suspended_input,
-                )
-            )
+        # In the worst case 366 disjoint dates do not fit a single Discord field.
+        dates = sorted(set(old.get("suspended_dates") or []))
+        self.current_fields: list[discord.ui.TextInput] = []
+        for offset in range(0, len(dates), 320):
+            field = discord.ui.TextInput(style=discord.TextStyle.paragraph, required=False, max_length=4000,
+                                         default=format_date_spans(dates[offset:offset + 320]))
+            self.current_fields.append(field)
+            part = f" ({offset // 320 + 1})" if len(dates) > 320 else ""
+            self.add_item(discord.ui.Label(
+                text=tr(lang, "已設停課日期（刪除需確認）", "Existing dates (confirm removals)") + part,
+                component=field))
+        self.suspended_input = discord.ui.TextInput(
+            placeholder=tr(lang, "例如 2026-09-02 或 2026-09-02..2026-09-04", "2026-09-02 or 2026-09-02..2026-09-04"),
+            required=False, max_length=1000, style=discord.TextStyle.paragraph)
+        self.add_item(discord.ui.Label(
+            text=tr(lang, "新增停課日期（留空不新增）", "Add suspended dates (optional)"),
+            component=self.suspended_input))
 
     def _publish(self, calibration: dict[str, Any] | None) -> dict[str, Any]:
         return publish_current_calibration(self.db, self.user_id, self.class_id, self._version, calibration)
@@ -429,8 +412,9 @@ class ClassCalibrationModal(_OwnerScopedModal):
 
         calibration: dict[str, Any] | None = None
         try:
+            raw_susp = ", ".join(field.value.strip() for field in [*self.current_fields, self.suspended_input]
+                                 if field.value.strip())
             if cal_mode == "weekly":
-                raw_susp = self.suspended_input.value.strip()
                 if raw_susp:
                     susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
                     if len(susp_dates) > 366:
@@ -445,7 +429,6 @@ class ClassCalibrationModal(_OwnerScopedModal):
                         }
             else:
                 raw_val = self.actual_input.value.strip()
-                raw_susp = self.suspended_input.value.strip()
                 if not raw_val and raw_susp:
                     susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
                     if len(susp_dates) > 366:
@@ -503,6 +486,33 @@ class ClassCalibrationModal(_OwnerScopedModal):
             )
             return
 
+        before = self._previous
+        after = calibration or {}
+        removed = sorted(set(before.get("suspended_dates") or []) - set(after.get("suspended_dates") or []))
+        cleared = bool(before.get("anchor_day") or before.get("anchor_week")) and not after.get("anchor_day")
+        if removed or cleared:
+            changes = [tr(lang, "⚠️ 請核對即將移除的全班設定", "⚠️ Review class settings to remove")]
+            if cleared:
+                anchor = ("Week " + str(before["anchor_week"]) if before.get("anchor_week")
+                          else "Day " + str(before["anchor_day"]))
+                changes.append(f"{before.get('anchor_date')} · {anchor}")
+            if removed:
+                span = format_date_spans(removed)
+                changes.append(tr(lang, f"取消停課（{len(removed)} 天）{span}",
+                                   f"Remove {len(removed)} suspended day(s) · {span}"))
+            preview = discord.Embed(title=changes[0], color=0xD97706)
+            summary = "\n".join(changes[1:])
+            preview.description = summary[:4000]
+            if len(summary) > 4000:
+                preview.add_field(name="…", value=summary[4000:], inline=False)
+            await edit_or_send_modal_response(
+                interaction, content=None, embed=preview,
+                view=_ActionConfirmation(self, tr(lang, "確認移除並發布", "Remove and publish"),
+                                         lambda click: self._broadcast(click, calibration, lang)))
+            return
+        await self._broadcast(interaction, calibration, lang)
+
+    async def _broadcast(self, interaction: discord.Interaction, calibration: dict[str, Any] | None, lang: str) -> None:
         cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_calibrate", 8.0, lang)
         if cd_msg:
             await interaction.response.send_message(cd_msg, ephemeral=True)
@@ -532,8 +542,8 @@ class ClassCalibrationModal(_OwnerScopedModal):
             if calibration is not None
             else tr(
                 lang,
-                f"🔄 **已清除全班校準（`v{updated_cls['version']}`），恢復跟隨學校原校曆！**",
-                f"🔄 **Cleared class calibration (`v{updated_cls['version']}`) — back to school calendar!**",
+                f"🔄 **已清除全班校準（`v{updated_cls['version']}`）。**{pres_note}",
+                f"🔄 **Cleared class calibration (`v{updated_cls['version']}`).**{pres_note}",
             )
         )
         role, metrics = resolve_class_console_state(self.db, self.user_id)
