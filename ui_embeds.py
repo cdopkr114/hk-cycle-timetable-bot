@@ -199,6 +199,35 @@ def _localize_bell_label(raw_label: str, fallback_zh: str, fallback_en: str, lan
     return to_zh_hans(txt) if norm == "zh-Hans" else txt
 
 
+def build_public_schedule(payload: dict[str, Any], lang: str) -> discord.Embed | None:
+    """Only numeric dates, periods and clock times may leave the personal card."""
+    if payload.get("not_found") or payload.get("kind") in ("error", "unconfigured"):
+        return None
+    days = payload.get("days") if payload.get("kind") == "week" else [payload.get("info") or payload]
+    card = discord.Embed(title=tr(lang, "📅 上課時間", "📅 Lesson times"), color=0x16877A)
+    for day in (days or [])[:7]:
+        date_label = str(day.get("date") or "")
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_label):
+            date_label = ""
+        n = day.get("cycle_day")
+        if not date_label and type(n) is int and 1 <= n <= 14:
+            date_label = f"Day {n}"
+        if not date_label:
+            continue
+        periods = []
+        for lesson in day.get("lessons") or []:
+            p = str(lesson.get("period", ""))
+            if not re.fullmatch("[0-9]{1,2}", p):
+                continue
+            t = str(lesson.get("time") or "")
+            if not re.fullmatch(r"[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?", t):
+                t = ""
+            periods.append(f"P{p} {t}".strip())
+        if periods:
+            card.add_field(name=date_label, value=" · ".join(periods[:25]), inline=False)
+    return card if card.fields else None
+
+
 def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None = None) -> discord.Embed:
     """Render structured schedule payload into a clean, mobile-friendly trilingual Discord Embed card."""
     cfg = config or {}

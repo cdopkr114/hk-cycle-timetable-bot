@@ -35,7 +35,7 @@ from schedule_engine import (
     sync_school_calendar,
 )
 from ui_class_admin import ClassAdminDashboardView, resolve_class_console_state
-from ui_embeds import build_class_admin_embed, build_setup_dashboard_embed, build_timetable_embed
+from ui_embeds import build_public_schedule, build_class_admin_embed, build_setup_dashboard_embed, build_timetable_embed
 from ui_setup import (
     CalibrationModal,
     CalibrationView,
@@ -47,7 +47,7 @@ from ui_setup import (
     resolve_interaction_client_id,
 )
 from ui_setup_common import (
-    _OwnerScopedModal, StaleProfileError, error_location, handle_ui_error, is_bot_dm,
+    _OneShotConfirmation, _OwnerScopedModal, StaleProfileError, error_location, handle_ui_error, is_bot_dm,
     is_interaction_handled, resolve_locale_lang, timetable_revision,
 )
 
@@ -74,7 +74,7 @@ SLASH_EN_TRANSLATIONS: dict[str, str] = {
     # /timetable parameter descriptions (<= 100 chars)
     "param_option_desc": "Select view (leave empty for Next School Day)",
     "param_custom_desc": "Optional: type Day 3, Mon, 12-07, or 2027-01-05",
-    "param_private_desc": "Private in servers by default; set False to post publicly",
+    "param_private_desc": "Private in servers by default; set False to preview public lesson times",
     # /timetable choice labels (<= 100 chars)
     "choice_next_school": "🎒 Next School Day (Default)",
     "choice_today": "📅 Today",
@@ -201,6 +201,10 @@ async def _edit_or_followup_timetable(
     ephemeral: bool,
 ) -> None:
     """Update the timetable card in place, falling back to followup if the original token/message expired."""
+    # Never replace an old public card with a newly rendered personal schedule.
+    if not ephemeral and not is_bot_dm(interaction):
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        return
     try:
         await interaction.edit_original_response(embed=embed, view=view)
     except discord.HTTPException:
@@ -308,6 +312,7 @@ class PersistentTimetableSelect(discord.ui.Select):
                 active_mode=next_active,
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
+                public_card=build_public_schedule(payload, user_lang),
                 show_publish=bool(is_ephemeral and not is_bot_dm(select_interaction)),
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
@@ -413,6 +418,7 @@ class QuickLookupModal(_OwnerScopedModal):
                 active_mode=("week" if payload.get("kind") == "week" else "custom"),
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
+                public_card=build_public_schedule(payload, user_lang),
                 show_publish=bool(is_ephemeral and not is_bot_dm(interaction)),
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
@@ -430,6 +436,68 @@ class QuickLookupModal(_OwnerScopedModal):
         await handle_ui_error(self.db, interaction, error, source="QuickLookupModal")
 
 
+class _PublishPreview(_OneShotConfirmation):
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, uid: str,
+                 card: discord.Embed, channel_id: int | None, lang: str) -> None:
+        super().__init__(db, cooldowns, uid)
+        self.lang = lang
+        self.card = card
+        self.channel_id = channel_id
+        self.revision = timetable_revision(db.get_user(uid))
+        self.cancel.label = tr(lang, "取消", "Cancel")
+        self.publish.label = tr(lang, "確認公開", "Confirm publish")
+
+    @discord.ui.button(style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if await self._claim(interaction):
+            await interaction.response.edit_message(
+                content=tr(self.lang, "已取消公開。", "Publication cancelled."), embed=None, view=None,
+            )
+
+    @discord.ui.button(style=discord.ButtonStyle.primary)
+    async def publish(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._claim(interaction):
+            return
+        if (getattr(interaction, "channel_id", None) != self.channel_id
+                or timetable_revision(self.db.get_user(self.user_id)) != self.revision):
+            await interaction.response.edit_message(
+                content=tr(self.lang, "預覽已過期，請重新輸入 /timetable。", "Preview expired. Run /timetable again."),
+                embed=None, view=None,
+            )
+            return
+        await interaction.response.send_message(embed=self.card, ephemeral=False)
+        if isinstance(getattr(interaction, "message", None), discord.InteractionMessage):
+            try:
+                await interaction.message.edit(content=tr(self.lang, "已送出。", "Sent."), embed=None, view=None)
+            except discord.HTTPException:
+                pass
+
+
+async def _preview_public_card(
+    interaction: discord.Interaction, db: TimetableDB, cooldowns: CooldownManager,
+    card: discord.Embed | None, lang: str, *, deferred: bool = False,
+) -> None:
+    send = interaction.followup.send if deferred else interaction.response.send_message
+    uid = str(interaction.user.id)
+    if card is None:
+        await send(embed=discord.Embed(description=tr(
+            lang, "沒有可公開的課節或卡片已過期。請用 /timetable 重新查課。",
+            "No lesson times to publish or the card expired. Run /timetable again.",
+        )), ephemeral=True)
+        return
+    wait = cooldowns.check_and_touch(uid, "publish_card", 15.0)
+    if wait:
+        await send(tr(lang, f"請等 {wait} 秒再試。", f"Please wait {wait}s."), ephemeral=True)
+        return
+    channel_id = getattr(interaction, "channel_id", None)
+    destination = f"<#{channel_id}>" if channel_id else tr(lang, "目前頻道", "this channel")
+    await send(
+        content=tr(lang, f"🔒 僅你可見的預覽。確認後只會向 {destination} 發送下方的日期與節次時間。",
+                   f"🔒 Private preview. Confirm to share only the dates and lesson times below in {destination}."),
+        embed=card, view=_PublishPreview(db, cooldowns, uid, card, channel_id, lang), ephemeral=True,
+    )
+
+
 class PersistentTimetableView(discord.ui.View):
     """Persistent timetable card view (fixed custom_ids; timeout=None on global fallback, 900s per-message)."""
 
@@ -442,6 +510,7 @@ class PersistentTimetableView(discord.ui.View):
         active_mode: str = "next_school",
         calendar_mode: str | None = None,
         has_live_ics: bool = False,
+        public_card: discord.Embed | None = None,
         show_publish: bool = True,
         show_calibrate: bool = True,
         lang: str = "zh-Hant",
@@ -465,7 +534,8 @@ class PersistentTimetableView(discord.ui.View):
         )
         self.quick_lookup_btn.label = tr(self.lang, "🔎 查日期", "🔎 Lookup")
         self.quick_calibrate_btn.label = tr(self.lang, "🌀 校準", "🌀 Calibrate")
-        self.publish_card_btn.label = tr(self.lang, "📢 公開", "📢 Publish")
+        self.public_card = public_card
+        self.publish_card_btn.label = tr(self.lang, "📢 公開預覽", "📢 Preview post")
         if calendar_mode == "unconfigured":
             self.remove_item(self.prev_day_btn)
             self.remove_item(self.next_day_btn)
@@ -546,6 +616,7 @@ class PersistentTimetableView(discord.ui.View):
                 active_mode=next_active_mode,
                 calendar_mode=cal_mode,
                 has_live_ics=bool(payload.get("has_live_ics")),
+                public_card=build_public_schedule(payload, user_lang),
                 show_publish=bool(is_ephemeral and not is_bot_dm(interaction)),
                 show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                 lang=user_lang,
@@ -629,32 +700,7 @@ class PersistentTimetableView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        wait_s = self.cooldowns.check_and_touch(uid, "publish_card", 15.0)
-        if wait_s > 0:
-            await interaction.response.send_message(
-                tr(lang, f"⏳ 剛公開過課表卡片啦，請 `{wait_s}` 秒後再發！", f"⏳ Recently published — please wait `{wait_s}`s!"),
-                ephemeral=True,
-            )
-            return
-        msg = getattr(interaction, "message", None)
-        embeds = getattr(msg, "embeds", None) or []
-        if not embeds:
-            await interaction.response.send_message(
-                tr(lang, "這張訊息沒有可分享的課表卡片哦。", "No timetable card found on this message."),
-                ephemeral=True,
-            )
-            return
-        pub_embed = embeds[0].copy()
-        raw_footer = str(getattr(getattr(pub_embed, "footer", None), "text", "") or "")
-        if raw_footer:
-            clean_footer = re.sub(
-                r"\s*·\s*(?:下方(?:拉表|下拉菜單|下拉菜单)可[隨随][時时]切[換换]|Use menu below to switch)\s*$",
-                "",
-                raw_footer,
-            ).strip()
-            if clean_footer:
-                pub_embed.set_footer(text=clean_footer)
-        await interaction.response.send_message(embed=pub_embed, ephemeral=False)
+        await _preview_public_card(interaction, self.db, self.cooldowns, self.public_card, lang)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
         await handle_ui_error(self.db, interaction, error, source="PersistentTimetableView")
@@ -803,6 +849,7 @@ class TimetableBotClient(discord.Client):
                     owner_id=self.owner_id,
                     active_mode="next_school",
                     calendar_mode="offline",
+                    public_card=build_public_schedule(payload, user_lang),
                     show_publish=bool(not is_bot_dm(interaction) and is_ephemeral),
                     show_calibrate=True,
                     lang=user_lang,
@@ -868,7 +915,7 @@ class TimetableBotClient(discord.Client):
         @app_commands.describe(
             option=app_commands.locale_str("下拉選擇視角（留空預設顯示「下一個上課天」）", key="param_option_desc"),
             custom=app_commands.locale_str("可選：手動輸入 Day 3、週一、12-07 或 2027-01-05", key="param_custom_desc"),
-            private=app_commands.locale_str("留空時於群組預設僅自己可見（社恐友善）；設為 False 則公開發送", key="param_private_desc"),
+            private=app_commands.locale_str("留空時於群組預設僅自己可見（社恐友善）；設為 False 可預覽要公開的上課時間", key="param_private_desc"),
         )
         @app_commands.choices(
             option=[
@@ -897,14 +944,8 @@ class TimetableBotClient(discord.Client):
 
             mode_val = option.value if option is not None else "next_school"
             in_non_dm = not is_bot_dm(interaction)
-            is_ephemeral = in_non_dm if private is None else private
-            if not is_ephemeral and in_non_dm:
-                user_pre = db.get_user(uid)
-                if user_pre is None or (
-                    not user_pre.get("school_key")
-                    and not any((user_pre.get("cycle_days") or {}).values())
-                ):
-                    is_ephemeral = True
+            # Even explicit publication starts with a private preview.
+            is_ephemeral = in_non_dm or private is True
 
             if mode_val == "refresh":
                 wait_s = cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
@@ -937,6 +978,10 @@ class TimetableBotClient(discord.Client):
 
             active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
             cal_mode = payload.get("calendar_mode")
+            if private is False and in_non_dm:
+                await _preview_public_card(interaction, db, cooldowns, build_public_schedule(payload, user_lang),
+                                           user_lang, deferred=True)
+                return
             await interaction.followup.send(
                 embed=embed,
                 view=PersistentTimetableView(
@@ -946,6 +991,7 @@ class TimetableBotClient(discord.Client):
                     active_mode=active,
                     calendar_mode=cal_mode,
                     has_live_ics=bool(payload.get("has_live_ics")),
+                    public_card=build_public_schedule(payload, user_lang),
                     show_publish=bool(is_ephemeral and not is_bot_dm(interaction)),
                     show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
                     lang=user_lang,
