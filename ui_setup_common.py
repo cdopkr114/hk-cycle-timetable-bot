@@ -516,16 +516,45 @@ class _ActionConfirmation(_OneShotConfirmation):
         await handle_ui_error(self.db, interaction, error, source="ActionConfirmation")
 
 
+def safe_label(value: Any) -> str:
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(
+        " ".join(str(value or "—").split())[:64]))
+
+
+def class_calendar_hint(user: dict[str, Any], lang: str) -> str:
+    if user.get("school_key"):
+        return ""
+    return tr(lang, "\n📅 班別未綁定校曆，請管理員綁定後推送。可先在 `/timetable` 查 `Day 1`。",
+              "\n📅 No calendar. Ask the manager to link one and push an update. Try `Day 1` in `/timetable`.")
+
+
 async def preview_class_invite(
     owner: Any, interaction: discord.Interaction, lang: str,
     join: Callable[[discord.Interaction, str, tuple[str, int] | None], Awaitable[None]],
+    *, class_only: bool = False,
 ) -> bool:
     """A forwarded invite cannot silently subscribe someone. Resolve the name locally."""
     text = owner.code_input.value.strip()
-    if not text.startswith("📅 HKTT CLASS"):
+    code = text.splitlines()[-1].strip().upper() if text else ""
+    if code.startswith("CAL-"):
+        await interaction.response.send_message(
+            tr(lang, "這是校曆編號，請到 `/setup` → 校曆設定 → 校曆庫 → 搜尋校曆庫。",
+               "Calendar ID. Use `/setup` → Calendar → Cal Lib → Search."), ephemeral=True)
+        return True
+    if class_only and code.startswith("HK-"):
+        await interaction.response.send_message(
+            tr(lang, "這是一次複製課表的分享碼。請到 `/setup` → 輸分享碼（已有課表先點「分享更多」）。",
+               "One-time timetable copy. Open `/setup` → Enter Code (under More if you have a timetable)."),
+            ephemeral=True)
+        return True
+    if not (text.startswith("📅 HKTT CLASS") or text.upper().startswith("CLS-")):
         return False
-    codes = re.findall(r"\b(?:HK|CLS)-[A-Z0-9]{6}\b", text.upper(), re.ASCII)
-    code = text.splitlines()[-1].strip().upper()
+    codes = re.findall(r"\b(?:HK|CLS|CAL)-[A-Z0-9]{6}\b", text.upper(), re.ASCII)
+    if len(codes) != 1 or (not text.startswith("📅 HKTT CLASS") and text.upper() != code):
+        await interaction.response.send_message(
+            tr(lang, "請只貼上一個班別加入碼或一段完整邀請。",
+               "Paste a single code or one complete HKTT invitation."), ephemeral=True)
+        return True
     cls = owner.db.get_managed_class_by_join_code(code) if codes == [code] and code.startswith("CLS-") else None
     if not cls:
         await interaction.response.send_message(
@@ -533,8 +562,17 @@ async def preview_class_invite(
             ephemeral=True,
         )
         return True
-    name = discord.utils.escape_markdown(discord.utils.escape_mentions(
-        str((cls.get("template") or {}).get("class_name") or "—")[:64]))
+    name = safe_label((cls.get("template") or {}).get("class_name"))
+    user = owner.db.get_user(owner.user_id) or {}
+    old = safe_label(user.get("class_name"))
+    school = owner.db.get_school(user["school_key"]) if user.get("school_key") else None
+    before = safe_label((school or {}).get("name"))
+    after = safe_label(cls.get("school_name")) if cls.get("school_key") else "—"
+    change = tr(lang, f"班別 {old} → {name}\n校曆 {before} → {after}",
+                f"Class {old} → {name}\nCalendar {before} → {after}")
+    if not cls.get("school_key"):
+        change += tr(lang, "\n⚠️ 班別沒有校曆。加入會解除原校曆，暫時無法按日期查課。",
+                     "\n⚠️ Joining removes any existing calendar. Date lookup will be unavailable.")
     expected = (cls["class_id"], cls["version"])
 
     async def accept(click: discord.Interaction) -> None:
@@ -544,7 +582,7 @@ async def preview_class_invite(
     view.cancel.label = tr(lang, "取消", "Cancel")
     await edit_or_send_modal_response(
         interaction,
-        content=tr(lang, f"🏫 加入 **{name}**（v{cls['version']}）？將取代現有課表和原班同步，持續接收課表及校準更新。",
+        content=change + "\n" + tr(lang, f"🏫 加入 **{name}**（v{cls['version']}）？將取代現有課表和原班同步，持續接收課表及校準更新。",
                    f"🏫 Join **{name}** (v{cls['version']})? This replaces your timetable and current class sync. Future timetable and calibration updates sync automatically."),
         embed=None, view=view,
     )

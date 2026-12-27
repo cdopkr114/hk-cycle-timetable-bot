@@ -50,3 +50,36 @@ class ClassInvite(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.db.get_managed_class_by_join_code(code))
         await prompt.confirm.callback(_MockInter("s"))
         self.assertIsNone(self.db.get_user("s"))
+
+    async def test_bare_code_warns_before_removing_calendar(self):
+        self.db.upsert_school(school_key="orig", name="School A", calendar_mode="offline")
+        for kind in (ShareCodeRedeemModal, JoinClassCodeModal):
+            uid = kind.__name__
+            self.db.upsert_user(uid, school_key="orig", class_name="4B", language="en")
+            before = self.db.get_user(uid)
+            for action in ("cancel", "confirm"):
+                form = kind(self.db, CooldownManager(), uid)
+                form.code_input._value = self.cls["join_code"].lower()
+                event = _MockInter(uid)
+                await form.on_submit(event)
+                preview = event.response.edits[-1]
+                for term in ("4A", "4B", "School A", "removes"):
+                    self.assertIn(term, preview["content"])
+                self.assertEqual(self.db.get_user(uid), before)
+                click = _MockInter(uid)
+                await getattr(preview["view"], action).callback(click)
+                if action == "cancel":
+                    self.assertEqual(self.db.get_user(uid), before)
+                else:
+                    self.assertIn("Day 1", click.response.edits[-1]["content"])
+                    self.assertFalse(self.db.get_user(uid)["school_key"])
+
+    async def test_wrong_code_gets_directions(self):
+        for kind, code, hint in ((JoinClassCodeModal, "HK-ABC123", "/setup"),
+                                 (ShareCodeRedeemModal, "CAL-ABC123", "Cal Lib")):
+            form = kind(self.db, CooldownManager(), "a", lang_override="en")
+            form.code_input._value = code
+            x = _MockInter("a")
+            await form.on_submit(x)
+            self.assertIn(hint, x.response.sent[-1]["content"])
+            self.assertIsNone(self.db.get_user("a"))

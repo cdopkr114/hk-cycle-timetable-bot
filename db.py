@@ -611,6 +611,7 @@ class TimetableDB(SQLiteStore, SchoolStore, ProfileStore, ClassStore):
         raw_code: str,
         *,
         require_valid_template: bool = False,
+        preview: bool = False,
     ) -> dict[str, Any] | None:
         code = (raw_code or "").strip().upper()
         if not code:
@@ -633,16 +634,17 @@ class TimetableDB(SQLiteStore, SchoolStore, ProfileStore, ClassStore):
                 raise ValueError("分享碼範本資料已損毀，無法套用。")
             if require_valid_template and not _template_has_lessons(payload.get("template")):
                 raise ValueError("分享碼課表範本不含有效課程，已取消套用以保護現有課表。")
-            self._conn.execute(
-                "UPDATE share_codes SET use_count = use_count + 1 WHERE code = ?",
-                (code,),
-            )
+            if not preview:
+                self._conn.execute(
+                    "UPDATE share_codes SET use_count = use_count + 1 WHERE code = ?",
+                    (code,),
+                )
             return {
                 "code": row["code"],
                 "creator_user_id": row["creator_user_id"],
                 "school_key": row["school_key"],
                 "payload": payload,
-                "use_count": int(row["use_count"]) + 1,
+                "use_count": int(row["use_count"]) + (0 if preview else 1),
                 "created_at": row["created_at"],
                 "expires_at": row["expires_at"],
             }

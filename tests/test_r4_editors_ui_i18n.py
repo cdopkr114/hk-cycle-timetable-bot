@@ -254,7 +254,9 @@ class EditorsUiI18nTests(unittest.IsolatedAsyncioTestCase):
         modal = JoinClassCodeModal(self.db, self.cooldowns, "new_en_user", lang_override="en")
         self.assertIn("Join", modal.title)
         modal.code_input._value = cls["join_code"]
-        await modal.on_submit(_MockInter("new_en_user"))
+        preview = _MockInter("new_en_user")
+        await modal.on_submit(preview)
+        await preview.response.edits[-1]["view"].confirm.callback(_MockInter("new_en_user"))
         self.assertEqual(self.db.get_user("new_en_user")["language"], "en")
 
         # C-16: English member /class embed title ('🏫 Synced Class — ...') recovers back to /class console

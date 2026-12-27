@@ -48,6 +48,8 @@ from ui_setup_common import (
     _ActionConfirmation,
     _finish_deferred_response,
     preview_class_invite,
+    class_calendar_hint,
+    safe_label,
     build_bot_share_links,
     resolve_interaction_client_id,
     _OwnerScopedModal,
@@ -534,7 +536,7 @@ class JoinClassCodeModal(_ProfileChangeModal):
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
         self.setup = DEFAULT_SETUP
-        if await preview_class_invite(self, interaction, lang, self._join_class):
+        if await preview_class_invite(self, interaction, lang, self._join_class, class_only=True):
             return
         await self._join_class(interaction, self.code_input.value, None)
 
@@ -569,7 +571,7 @@ class JoinClassCodeModal(_ProfileChangeModal):
                     lang,
                     f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！**\n👇 請點選你的個人選修科（日後管理者更新課表會自動保留你的選擇）：",
                     f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!**\n👇 Pick your own electives (preserved automatically across future updates):",
-                ),
+                ) + class_calendar_hint(res["user"], lang),
                 embed=None,
                 view=ElectivePickerView(
                     self.db,
@@ -585,9 +587,9 @@ class JoinClassCodeModal(_ProfileChangeModal):
             interaction,
             content=tr(
                 lang,
-                f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！** 隨時敲 `/timetable` 查看最新同步課表。",
-                f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!** Run `/timetable` anytime for synced schedules.",
-            ),
+                f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！** 課表會自動同步。",
+                f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!** Updates sync automatically.",
+            ) + class_calendar_hint(res["user"], lang),
             embed=build_class_admin_embed(metrics, role=role, lang=lang),
             view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id, lang_override=lang),
         )

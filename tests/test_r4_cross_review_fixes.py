@@ -541,16 +541,22 @@ class CrossReviewRegressionTests(unittest.TestCase):
             finally:
                 db2.close()
 
-        # Oversized note > 512 KiB is rejected by BOTH build_user_backup_json and export_class_pack_json
+        # A private note can exceed the personal limit but must never enter a class export.
         huge_tpl = _sample_elective_template()
         huge_tpl["grid"]["1"][0]["note"] = "A" * 530_000
         u_huge, _ = apply_template_to_user(self.db, "6003", huge_tpl, school_key="offline-rt")
         with self.assertRaises(ValueError):
             build_user_backup_json(u_huge)
 
-        pub_huge = publish_class_from_manager(self.db, "6003")
+        private = publish_class_from_manager(self.db, "6003")["class"]
+        pack = export_class_pack_json(self.db, private["class_id"], "6003")
+        self.assertNotIn("A" * 1000, pack)
+        # Keep the original size check for oversized public lesson content.
+        huge_tpl["grid"]["1"][0]["teacher"] = "B" * 530_000
+        apply_template_to_user(self.db, "6004", huge_tpl, school_key="offline-rt")
+        pub_huge = publish_class_from_manager(self.db, "6004")
         with self.assertRaises(ValueError):
-            export_class_pack_json(self.db, pub_huge["class"]["class_id"], "6003")
+            export_class_pack_json(self.db, pub_huge["class"]["class_id"], "6004")
 
         # MoreMenuView._on_export_backup catches ValueError and replies ephemerally
         async def _export_ui() -> None:
@@ -708,7 +714,9 @@ class CrossReviewRegressionTests(unittest.TestCase):
             self.assertEqual(modal.lang, "en")
 
             modal.code_input._value = cls["join_code"]
-            await modal.on_submit(_MockInter("8002"))
+            preview = _MockInter("8002")
+            await modal.on_submit(preview)
+            await preview.response.edits[-1]["view"].confirm.callback(_MockInter("8002"))
             new_user = self.db.get_user("8002")
             assert new_user is not None
             self.assertEqual(new_user["language"], "en")

@@ -22,6 +22,9 @@ from timetable_service import apply_template_to_user, elective_revision, save_el
 from ui_setup_common import (
     apply_or_confirm_exit,
     preview_class_invite,
+    safe_label,
+    class_calendar_hint,
+    _ActionConfirmation,
     _SetupNavigation,
     _finish_deferred_response,
     _ProfileChangeModal,
@@ -275,10 +278,14 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
             await self._join_class(interaction, raw_code, None)
             return
 
+        preview = None
+
         def redeem(db: TimetableDB, uid: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool] | None:
             code = db.redeem_share_code(raw_code, require_valid_template=True)
             if code is None:
                 return None
+            if preview and any(code[k] != preview[k] for k in ("created_at", "school_key", "payload")):
+                raise StaleProfileError
             tpl = shared_template(code["payload"].get("template") or {})
             user_rec, picker = apply_template_to_user(
                 db, uid, tpl, school_key=code["school_key"] or None, default_language=lang
@@ -338,7 +345,31 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                     view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                 )
 
-        await apply_or_confirm_exit(self, interaction, raw_code, apply)
+        user = self.db.get_user(self.user_id) or {}
+        if user.get("cycle_days") or user.get("managed_class_id"):
+            try:
+                preview = self.db.redeem_share_code(raw_code, require_valid_template=True, preview=True)
+            except ValueError:
+                preview = None  # The normal path reports invalid templates without consuming the code.
+            if preview:
+                current = safe_label(user.get("class_name"))
+                target = safe_label(preview["payload"]["template"].get("class_name"))
+                group = self.db.get_managed_class(user["managed_class_id"]) if user.get("managed_class_id") else None
+                leaving = bool(group and str(group["manager_user_id"]) != self.user_id)
+                text = tr(lang, f"個人課表 {current} → {target}。只複製一次，不會自動更新。",
+                          f"Replace {current} with {target}? One-time copy, no automatic updates.")
+                if leaving:
+                    text += tr(lang, "\n⚠️ 將退出原班同步，需有效加入碼才能重新加入。",
+                               "\n⚠️ You will leave your current class. A valid code is needed to rejoin.")
+                if preview["school_key"]:
+                    school = self.db.get_school(preview["school_key"])
+                    name = safe_label((school or {}).get("name"))
+                    text += tr(lang, f"\n套用校曆 {name}", f"\nApply calendar {name}")
+                await edit_or_send_modal_response(
+                    interaction, content=text, embed=None,
+                    view=_ActionConfirmation(self, tr(lang, "確認複製", "Confirm copy"), apply))
+                return
+        await apply(interaction)
 
     async def _join_class(self, interaction: discord.Interaction, raw_code: str,
                           expected: tuple[str, int] | None) -> None:
@@ -378,7 +409,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                     "👇 請點選**你自己的選修科目**，日後班別更新會自動保留你的選擇：",
                     f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!**\n"
                     "👇 Pick **your own electives** (preserved automatically across future updates):",
-                ),
+                ) + class_calendar_hint(joined["user"], lang),
                 embed=None,
                 view=self._open(ElectivePickerView,
                     self.db,
@@ -394,9 +425,9 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                 interaction,
                 content=tr(
                     lang,
-                    f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！** 日後課表與停課校準會自動同步，隨時敲 `/timetable` 查課表！",
+                    f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！** 日後課表與停課校準會自動同步。",
                     f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!** Future timetable & calibration updates sync automatically.",
-                ),
+                ) + class_calendar_hint(joined["user"], lang),
                 embed=embed,
                 view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )

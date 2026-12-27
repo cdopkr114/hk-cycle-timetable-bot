@@ -726,7 +726,10 @@ class TestUIAndBot(unittest.TestCase):
             self.db.update_user_calibration("u_mate", {"anchor_date": "2026-09-03", "anchor_day": 5, "cycle_length": 6})
             redeem_m = ShareCodeRedeemModal(self.db, CooldownManager(), "u_mate")
             redeem_m.code_input._value = share_code
-            await redeem_m.on_submit(_SimpleInter("u_mate"))
+            from tests.test_b2c2b_sync import _MockInter
+            preview = _MockInter("u_mate")
+            await redeem_m.on_submit(preview)
+            await preview.response.edits[-1]["view"].confirm.callback(_SimpleInter("u_mate"))
             mate = self.db.get_user("u_mate")
             self.assertIsNone(mate["calibration"])
             self.assertEqual(mate["bell_schedule"]["regular"]["periods"]["1"], "08:05-08:50")

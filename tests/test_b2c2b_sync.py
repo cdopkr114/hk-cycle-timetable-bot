@@ -184,7 +184,9 @@ class TestB2C2BSync(unittest.TestCase):
             modal = ShareCodeRedeemModal(self.db, self.cooldowns, "stu_a")
             modal.code_input._value = cls["join_code"]
             inter_a = _MockInter("stu_a")
-            await modal.on_submit(inter_a)
+            preview = _MockInter("stu_a")
+            await modal.on_submit(preview)
+            await preview.response.edits[-1]["view"].confirm.callback(inter_a)
             self.assertIsInstance(inter_a.response.edits[-1]["view"], ElectivePickerView)
             picker_a = inter_a.response.edits[-1]["view"]
             picker_a.selected["Elective 1"] = "CHEM"
@@ -415,7 +417,9 @@ class TestB2C2BSync(unittest.TestCase):
             self.db.upsert_user("mem_en", language="en")
             jm = JoinClassCodeModal(self.db, self.cooldowns, "mem_en")
             jm.code_input._value = met_m["join_code"]
-            await jm.on_submit(_MockInter("mem_en"))
+            preview = _MockInter("mem_en")
+            await jm.on_submit(preview)
+            await preview.response.edits[-1]["view"].confirm.callback(_MockInter("mem_en"))
             role_s, met_s = resolve_class_console_state(self.db, "mem_en")
             self.assertEqual(role_s, "member")
             emb_s = build_class_admin_embed(met_s, role=role_s, lang="en")
