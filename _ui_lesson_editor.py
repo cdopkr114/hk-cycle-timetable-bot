@@ -440,7 +440,7 @@ class EditLessonDetailModal(_OwnerScopedModal):
             interaction,
             content=msg,
             embed=embed,
-            view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=self.day_num),
+            view=self._open(EditTimetableView, self.db, self.cooldowns, self.user_id, day_num=self.day_num),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -596,7 +596,7 @@ class AddLessonModal(_OwnerScopedModal):
                 f"✅ **Added `{self.slot_label} P{p_num}`**: **{subj}**{detail_s}",
             ),
             embed=embed,
-            view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=self.day_num),
+            view=self._open(EditTimetableView, self.db, self.cooldowns, self.user_id, day_num=self.day_num),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -698,7 +698,7 @@ class EditDayTipModal(_OwnerScopedModal):
             interaction,
             content=msg,
             embed=embed,
-            view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=self.day_num),
+            view=self._open(EditTimetableView, self.db, self.cooldowns, self.user_id, day_num=self.day_num),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -903,7 +903,7 @@ class CustomBellModal(_OwnerScopedModal):
                 f"⏱️ **Bell schedule updated!** (`{len(sorted_reg)}` periods · Regular `{reg_span}`{cmp_span})",
             ) + notice,
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -1070,19 +1070,19 @@ class EditTimetableView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=chosen),
+            view=self._open(EditTimetableView, self.db, self.cooldowns, self.user_id, day_num=chosen),
         )
 
     async def _on_select_period(self, interaction: discord.Interaction) -> None:
         val = str(interaction.data["values"][0])  # type: ignore[index]
         if val == "add":
             await interaction.response.send_modal(
-                AddLessonModal(self.db, self.cooldowns, self.user_id, day_num=self.day_num)
+                self._open(AddLessonModal, self.db, self.cooldowns, self.user_id, day_num=self.day_num)
             )
             return
         p_num = int(val.split(":", 1)[1])
         await interaction.response.send_modal(
-            EditLessonDetailModal(
+            self._open(EditLessonDetailModal,
                 self.db,
                 self.cooldowns,
                 self.user_id,
@@ -1093,12 +1093,12 @@ class EditTimetableView(_OwnerScopedSubMenu):
 
     async def _on_edit_tip(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(
-            EditDayTipModal(self.db, self.cooldowns, self.user_id, day_num=self.day_num)
+            self._open(EditDayTipModal, self.db, self.cooldowns, self.user_id, day_num=self.day_num)
         )
 
     async def _on_add_lesson(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(
-            AddLessonModal(self.db, self.cooldowns, self.user_id, day_num=self.day_num)
+            self._open(AddLessonModal, self.db, self.cooldowns, self.user_id, day_num=self.day_num)
         )
 
     async def _on_back_timetable(self, interaction: discord.Interaction) -> None:
@@ -1115,7 +1115,7 @@ class EditTimetableView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=_timetable_hub_content(lang, has_timetable=has_timetable, has_school=has_school),
             embed=None,
-            view=self.timetable_view(self.db, self.cooldowns, self.user_id),
+            view=self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def _on_back_home(self, interaction: discord.Interaction) -> None:

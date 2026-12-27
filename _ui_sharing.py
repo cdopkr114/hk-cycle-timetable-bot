@@ -77,7 +77,7 @@ class ConfirmDeleteView(_OneShotConfirmation):
         await interaction.response.edit_message(
             content=tr(lang, "已取消刪除操作，你的資料完好無損。", "Deletion cancelled — your data is safe."),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
@@ -171,7 +171,7 @@ class ShareBotView(_SetupNavigation, discord.ui.View):
             return
         cid = self.client_id or resolve_interaction_client_id(interaction)
         _, pub_embed, _ = build_share_bot_payload(lang=lang, client_id=cid, public_card=True)
-        pub_view = ShareBotView(
+        pub_view = self._open(ShareBotView,
             self.db,
             self.cooldowns,
             self.user_id,
@@ -203,7 +203,7 @@ class ShareBotView(_SetupNavigation, discord.ui.View):
         await interaction.response.edit_message(
             content=content,
             embed=None,
-            view=MoreMenuView(self.db, self.cooldowns, self.user_id),
+            view=self._open(MoreMenuView, self.db, self.cooldowns, self.user_id),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
@@ -250,7 +250,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
     async def _on_redeem(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
         await interaction.response.send_modal(
-            ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id, lang_override=lang)
+            self._open(ShareCodeRedeemModal, self.db, self.cooldowns, self.user_id, lang_override=lang)
         )
 
     async def _on_share_bot(self, interaction: discord.Interaction) -> None:
@@ -260,7 +260,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=copy_text,
             embed=embed,
-            view=ShareBotView(
+            view=self._open(ShareBotView,
                 self.db,
                 self.cooldowns,
                 self.user_id,
@@ -396,7 +396,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
                 f"⚠️ **Permanently delete all your timetable, calibration, and share-code data?** (Cannot be undone){warn_en}",
             ),
             embed=None,
-            view=ConfirmDeleteView(self.db, self.cooldowns, self.user_id),
+            view=self._open(ConfirmDeleteView, self.db, self.cooldowns, self.user_id),
         )
 
     async def _on_back(self, interaction: discord.Interaction) -> None:

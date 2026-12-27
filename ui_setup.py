@@ -15,6 +15,7 @@ Mobile-first ephemeral Discord UI components for /setup and /calibrate:
 from __future__ import annotations
 
 import asyncio
+from types import MappingProxyType
 from typing import Any
 
 import discord
@@ -38,7 +39,7 @@ from timetable_service import (
 from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
 from ui_setup_common import (
     _OwnerScopedSubMenu,
-    _SetupNavigation,
+    SetupDependencies,
     _dashboard_for_user,
     _finish_deferred_response,
     _localize_modal_err,
@@ -51,56 +52,161 @@ from ui_setup_common import (
     resolve_interaction_client_id,
     timetable_revision,
 )
-from _ui_calendar_menu import CalendarMenuView, WebsiteIcsModal, _format_bound_school_banner
-from _ui_sharing import ConfirmDeleteView, MoreMenuView, ShareBotView
-from _ui_calendar_forms import OfflineCalendarModal, OddEvenCalendarModal, WeeklyCalendarModal
+import _ui_calendar_menu
+from _ui_calendar_menu import (
+    _format_bound_school_banner,
+)
+import _ui_sharing
+import _ui_calendar_forms
+import _ui_calibration
 from _ui_calibration import (
-    CalibrationModal,
-    CalibrationView,
-    EditOfflineEventsModal,
     format_date_ranges_text,
     _truncate_lines_to_limit,
 )
+import _ui_timetable_import
 from _ui_timetable_import import (
-    AiTrackBView,
-    ElectivePickerView,
     MAX_JSON_BYTES,
-    PasteAiJsonModal,
-    ShareCodeRedeemModal,
-    UploadTimetablePdfModal,
     _ElectiveGroupSelect,
     _json_clock_notice,
     _pdf_finished,
     _PDF_SLOT,
 )
+import _ui_lesson_editor
 from _ui_lesson_editor import (
-    AddLessonModal,
-    CustomBellModal,
-    EditDayTipModal,
-    EditLessonDetailModal,
-    EditTimetableView,
     _timetable_hub_content,
     _build_day_editor_embed,
     _editor_day_list_and_mode,
     _normalize_subject_code,
     build_user_backup_json,
 )
+import _ui_calendar_library
 from _ui_calendar_library import (
-    CalendarLibraryView,
-    CalendarSearchModal,
-    CalendarSnapshotPickerView,
-    PasteCalendarJsonModal,
-    SnapshotPreviewConfirmView,
-    UploadCalendarJsonModal,
     build_snapshot_preview_text,
 )
+
+
+class _SetupEntry:
+    """Supply defaults at public entry points, before any controls are created."""
+
+    def __init__(self, *args: Any, setup: SetupDependencies | None = None, **kwargs: Any) -> None:
+        self.setup = setup if setup is not None else DEFAULT_SETUP
+        super().__init__(*args, **kwargs)
+
+
+class OfflineCalendarModal(_SetupEntry, _ui_calendar_forms.OfflineCalendarModal):
+    pass
+
+
+class OddEvenCalendarModal(_SetupEntry, _ui_calendar_forms.OddEvenCalendarModal):
+    pass
+
+
+class WeeklyCalendarModal(_SetupEntry, _ui_calendar_forms.WeeklyCalendarModal):
+    pass
+
+
+class CalendarSearchModal(_SetupEntry, _ui_calendar_library.CalendarSearchModal):
+    pass
+
+
+class PasteCalendarJsonModal(_SetupEntry, _ui_calendar_library.PasteCalendarJsonModal):
+    pass
+
+
+class UploadCalendarJsonModal(_SetupEntry, _ui_calendar_library.UploadCalendarJsonModal):
+    pass
+
+
+class CalendarSnapshotPickerView(_SetupEntry, _ui_calendar_library.CalendarSnapshotPickerView):
+    pass
+
+
+class SnapshotPreviewConfirmView(_SetupEntry, _ui_calendar_library.SnapshotPreviewConfirmView):
+    pass
+
+
+class CalendarLibraryView(_SetupEntry, _ui_calendar_library.CalendarLibraryView):
+    pass
+
+
+class WebsiteIcsModal(_SetupEntry, _ui_calendar_menu.WebsiteIcsModal):
+    pass
+
+
+class CalendarMenuView(_SetupEntry, _ui_calendar_menu.CalendarMenuView):
+    pass
+
+
+class CalibrationModal(_SetupEntry, _ui_calibration.CalibrationModal):
+    pass
+
+
+class EditOfflineEventsModal(_SetupEntry, _ui_calibration.EditOfflineEventsModal):
+    pass
+
+
+class CalibrationView(_SetupEntry, _ui_calibration.CalibrationView):
+    pass
+
+
+class EditLessonDetailModal(_SetupEntry, _ui_lesson_editor.EditLessonDetailModal):
+    pass
+
+
+class AddLessonModal(_SetupEntry, _ui_lesson_editor.AddLessonModal):
+    pass
+
+
+class EditDayTipModal(_SetupEntry, _ui_lesson_editor.EditDayTipModal):
+    pass
+
+
+class CustomBellModal(_SetupEntry, _ui_lesson_editor.CustomBellModal):
+    pass
+
+
+class EditTimetableView(_SetupEntry, _ui_lesson_editor.EditTimetableView):
+    pass
+
+
+class ConfirmDeleteView(_SetupEntry, _ui_sharing.ConfirmDeleteView):
+    pass
+
+
+class ShareBotView(_SetupEntry, _ui_sharing.ShareBotView):
+    pass
+
+
+class MoreMenuView(_SetupEntry, _ui_sharing.MoreMenuView):
+    pass
+
+
+class ElectivePickerView(_SetupEntry, _ui_timetable_import.ElectivePickerView):
+    pass
+
+
+class ShareCodeRedeemModal(_SetupEntry, _ui_timetable_import.ShareCodeRedeemModal):
+    pass
+
+
+class PasteAiJsonModal(_SetupEntry, _ui_timetable_import.PasteAiJsonModal):
+    pass
+
+
+class UploadTimetablePdfModal(_SetupEntry, _ui_timetable_import.UploadTimetablePdfModal):
+    pass
+
+
+class AiTrackBView(_SetupEntry, _ui_timetable_import.AiTrackBView):
+    pass
 
 
 DM_TIME_PRESETS = ["20:00", "20:30", "21:00", "21:30", "22:00", "22:30"]
 
 
 class DmPushSettingsView(discord.ui.View):
-    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str, *, setup: SetupDependencies | None = None) -> None:
+        self.setup = setup if setup is not None else DEFAULT_SETUP
         super().__init__(timeout=300)
         self.db = db
         self.cooldowns = cooldowns
@@ -191,7 +297,7 @@ class DmPushSettingsView(discord.ui.View):
                 raise StaleProfileError
             skip_tonight = False
             if enabled:
-                now = get_local_now()
+                now = self.setup.local_now()
                 today = now.date().isoformat()
                 slot = updated["dm_push_time"]
                 skip_tonight = now.strftime("%H:%M") > slot or (
@@ -249,7 +355,7 @@ class DmPushSettingsView(discord.ui.View):
                 f"🔔 **Nightly Timetable DM: {state_txt}**{extra_note}",
             ),
             embed=None,
-            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
+            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def _on_select_time(self, interaction: discord.Interaction) -> None:
@@ -294,7 +400,7 @@ class DmPushSettingsView(discord.ui.View):
                 f"⏰ **Nightly DM time set to `{chosen}` HKT!**{note}",
             ),
             embed=None,
-            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
+            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def _on_test_dm(self, interaction: discord.Interaction) -> None:
@@ -315,7 +421,7 @@ class DmPushSettingsView(discord.ui.View):
             self.db,
             self.user_id,
             mode="next_school",
-            now_dt=get_local_now(),
+            now_dt=self.setup.local_now(),
             track_metrics=False,
         )
         if not self._matches(self.db.get_user(self.user_id)):
@@ -355,7 +461,7 @@ class DmPushSettingsView(discord.ui.View):
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
@@ -368,7 +474,8 @@ class DmPushSettingsView(discord.ui.View):
 class LanguagePickerView(_OwnerScopedSubMenu):
     """1-tap trilingual switcher (Traditional Chinese / Simplified Chinese / English)."""
 
-    def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str) -> None:
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str, *, setup: SetupDependencies | None = None) -> None:
+        self.setup = setup if setup is not None else DEFAULT_SETUP
         super().__init__(db, cooldowns, user_id)
         cur_lang = _user_lang(db, user_id)
         for code, lbl in (
@@ -392,7 +499,7 @@ class LanguagePickerView(_OwnerScopedSubMenu):
                         f"✅ **Interface language switched to `{LANGUAGE_LABELS[target_code]}`!**",
                     ),
                     embed=embed,
-                    view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                 )
 
             btn.callback = _make_cb  # type: ignore[method-assign]
@@ -413,7 +520,8 @@ class LanguagePickerView(_OwnerScopedSubMenu):
 class TimetableMenuView(_OwnerScopedSubMenu):
     """Focused context-aware mobile hub for importing a timetable or trying the demo."""
 
-    def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str) -> None:
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str, *, setup: SetupDependencies | None = None) -> None:
+        self.setup = setup if setup is not None else DEFAULT_SETUP
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
@@ -451,7 +559,7 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         self.add_item(back_btn)
 
     async def _on_upload_pdf(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(UploadTimetablePdfModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(UploadTimetablePdfModal(self.db, self.cooldowns, self.user_id, setup=self.setup))
 
     async def _on_ai_json(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
@@ -477,14 +585,14 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=get_ai_conversion_prompt(lang),
             embed=embed,
-            view=AiTrackBView(self.db, self.cooldowns, self.user_id),
+            view=AiTrackBView(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def _on_paste_json(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(PasteAiJsonModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(PasteAiJsonModal(self.db, self.cooldowns, self.user_id, setup=self.setup))
 
     async def _on_edit_bell(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(CustomBellModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(CustomBellModal(self.db, self.cooldowns, self.user_id, setup=self.setup))
 
     async def _on_edit_single_lesson(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)
@@ -494,7 +602,7 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=first_day),
+            view=EditTimetableView(self.db, self.cooldowns, self.user_id, day_num=first_day, setup=self.setup),
         )
 
     async def _on_demo(self, interaction: discord.Interaction) -> None:
@@ -512,7 +620,7 @@ class TimetableMenuView(_OwnerScopedSubMenu):
                 "✨ **Loaded sample school & Class 4A timetable!** Run `/timetable` now to preview interactive schedule cards!",
             ),
             embed=embed,
-            view=SetupDashboardView(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
@@ -522,7 +630,8 @@ class TimetableMenuView(_OwnerScopedSubMenu):
 class PersonalMenuView(_OwnerScopedSubMenu):
     """Focused context-aware mobile hub for electives and nightly DM push."""
 
-    def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str) -> None:
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager | None, user_id: str, *, setup: SetupDependencies | None = None) -> None:
+        self.setup = setup if setup is not None else DEFAULT_SETUP
         super().__init__(db, cooldowns, user_id)
         user = db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
@@ -565,7 +674,7 @@ class PersonalMenuView(_OwnerScopedSubMenu):
                 "🎯 Select your personal electives below (per-period special room overrides are preserved):",
             ),
             embed=None,
-            view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns, source_user=user),
+            view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns, source_user=user, setup=self.setup),
         )
 
     async def _on_dm_push(self, interaction: discord.Interaction) -> None:
@@ -587,7 +696,7 @@ class PersonalMenuView(_OwnerScopedSubMenu):
                 "When enabled, the bot DMs you **only on evenings before a school day** (automatically quiet before weekends & holidays)!",
             ),
             embed=None,
-            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
+            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
@@ -604,7 +713,9 @@ class SetupDashboardView(discord.ui.View):
         cooldowns: CooldownManager | None = None,
         *,
         lang_override: str | None = None,
+        setup: SetupDependencies | None = None,
     ) -> None:
+        self.setup = setup if setup is not None else DEFAULT_SETUP
         super().__init__(timeout=1800)
         self.db = db
         self.user_id = str(user_id)
@@ -714,7 +825,7 @@ class SetupDashboardView(discord.ui.View):
         await interaction.response.edit_message(
             content=content,
             embed=None,
-            view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=False),
+            view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=False, setup=self.setup),
         )
 
     async def _on_open_timetable_hub(self, interaction: discord.Interaction) -> None:
@@ -732,7 +843,7 @@ class SetupDashboardView(discord.ui.View):
         await interaction.response.edit_message(
             content=content,
             embed=None,
-            view=TimetableMenuView(self.db, self.cooldowns, self.user_id),
+            view=self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def _on_open_personal_hub(self, interaction: discord.Interaction) -> None:
@@ -744,7 +855,7 @@ class SetupDashboardView(discord.ui.View):
                 "⚙️ **Personal Settings & Reminders**: Change your electives or configure nightly next-day DM pushes:",
             ),
             embed=None,
-            view=PersonalMenuView(self.db, self.cooldowns, self.user_id),
+            view=PersonalMenuView(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def _on_open_dm_direct(self, interaction: discord.Interaction) -> None:
@@ -766,12 +877,12 @@ class SetupDashboardView(discord.ui.View):
                 "When enabled, the bot DMs you **only on evenings before a school day** (automatically quiet before weekends & holidays)!",
             ),
             embed=None,
-            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id),
+            view=DmPushSettingsView(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def _on_quick_redeem(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(
-            ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id, lang_override=self.lang)
+            ShareCodeRedeemModal(self.db, self.cooldowns, self.user_id, lang_override=self.lang, setup=self.setup)
         )
 
     async def _on_open_more_hub(self, interaction: discord.Interaction) -> None:
@@ -794,7 +905,7 @@ class SetupDashboardView(discord.ui.View):
         await interaction.response.edit_message(
             content=content,
             embed=None,
-            view=MoreMenuView(self.db, self.cooldowns, self.user_id),
+            view=MoreMenuView(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def _on_open_language(self, interaction: discord.Interaction) -> None:
@@ -806,18 +917,52 @@ class SetupDashboardView(discord.ui.View):
                 "🌐 **Switch Interface Language / 切換介面語言**:\nChoose your preferred language (繁體中文 / 简体中文 / English):",
             ),
             embed=None,
-            view=LanguagePickerView(self.db, self.cooldowns, self.user_id),
+            view=LanguagePickerView(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
         await handle_ui_error(self.db, interaction, error, source="SetupDashboardView")
 
 
-# Bind the destinations only after both menus have been defined. Entry points
-# import these same classes, so their buttons work even without starting bot.py.
-_SetupNavigation.local_now = staticmethod(lambda: get_local_now())
-_SetupNavigation.dashboard_view = SetupDashboardView
-_SetupNavigation.timetable_view = TimetableMenuView
-UploadTimetablePdfModal.pdf_parser = staticmethod(lambda data: parse_timetable_pdf(data))
-WebsiteIcsModal.discover = staticmethod(lambda url: discover_school_ics(url))
-CalendarMenuView.refresh = staticmethod(lambda db, key, **options: sync_school_calendar(db, key, **options))
+# Implementations refer to their sibling types without importing the public entry.
+_SCREEN_TYPES = MappingProxyType({
+    _ui_lesson_editor.AddLessonModal: AddLessonModal,
+    _ui_calendar_library.CalendarLibraryView: CalendarLibraryView,
+    _ui_calendar_menu.CalendarMenuView: CalendarMenuView,
+    _ui_calendar_library.CalendarSearchModal: CalendarSearchModal,
+    _ui_calendar_library.CalendarSnapshotPickerView: CalendarSnapshotPickerView,
+    _ui_calibration.CalibrationModal: CalibrationModal,
+    _ui_calibration.CalibrationView: CalibrationView,
+    _ui_sharing.ConfirmDeleteView: ConfirmDeleteView,
+    _ui_lesson_editor.EditDayTipModal: EditDayTipModal,
+    _ui_lesson_editor.EditLessonDetailModal: EditLessonDetailModal,
+    _ui_calibration.EditOfflineEventsModal: EditOfflineEventsModal,
+    _ui_lesson_editor.EditTimetableView: EditTimetableView,
+    _ui_timetable_import.ElectivePickerView: ElectivePickerView,
+    _ui_sharing.MoreMenuView: MoreMenuView,
+    _ui_calendar_forms.OddEvenCalendarModal: OddEvenCalendarModal,
+    _ui_calendar_forms.OfflineCalendarModal: OfflineCalendarModal,
+    _ui_timetable_import.PasteAiJsonModal: PasteAiJsonModal,
+    _ui_calendar_library.PasteCalendarJsonModal: PasteCalendarJsonModal,
+    _ui_sharing.ShareBotView: ShareBotView,
+    _ui_timetable_import.ShareCodeRedeemModal: ShareCodeRedeemModal,
+    _ui_calendar_library.SnapshotPreviewConfirmView: SnapshotPreviewConfirmView,
+    _ui_calendar_library.UploadCalendarJsonModal: UploadCalendarJsonModal,
+    _ui_calendar_menu.WebsiteIcsModal: WebsiteIcsModal,
+    _ui_calendar_forms.WeeklyCalendarModal: WeeklyCalendarModal,
+})
+
+
+def _make_view(view: type, *args: Any, **kwargs: Any) -> Any:
+    return _SCREEN_TYPES[view](*args, **kwargs)
+
+
+DEFAULT_SETUP = SetupDependencies(
+    make_view=_make_view,
+    dashboard_view=SetupDashboardView,
+    timetable_view=TimetableMenuView,
+    local_now=lambda: get_local_now(),
+    pdf_parser=lambda data: parse_timetable_pdf(data),
+    discover=lambda url: discover_school_ics(url),
+    refresh=lambda db, key, **options: sync_school_calendar(db, key, **options),
+)

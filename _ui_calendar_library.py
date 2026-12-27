@@ -153,7 +153,7 @@ class CalendarSearchModal(_OwnerScopedModal):
                         "👇 Tap below to browse all academic years, or upload this year's calendar JSON:",
                     ),
                     embed=None,
-                    view=CalendarLibraryView(
+                    view=self._open(CalendarLibraryView,
                         self.db,
                         self.cooldowns,
                         self.user_id,
@@ -171,7 +171,7 @@ class CalendarSearchModal(_OwnerScopedModal):
                     "👇 Tap **`📥 Paste Cal JSON`** or **`📋 Cal Prompt`** below to be the first to contribute your school!",
                 ),
                 embed=None,
-                view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+                view=self._open(CalendarLibraryView, self.db, self.cooldowns, self.user_id),
             )
             return
         year_note = (
@@ -193,7 +193,7 @@ class CalendarSearchModal(_OwnerScopedModal):
                 )
             ),
             embed=None,
-            view=CalendarSnapshotPickerView(
+            view=self._open(CalendarSnapshotPickerView,
                 self.db,
                 self.cooldowns,
                 self.user_id,
@@ -277,7 +277,7 @@ class PasteCalendarJsonModal(_OwnerScopedModal):
             interaction,
             content=preview,
             embed=None,
-            view=SnapshotPreviewConfirmView(
+            view=self._open(SnapshotPreviewConfirmView,
                 self.db,
                 self.cooldowns,
                 self.user_id,
@@ -357,7 +357,7 @@ class UploadCalendarJsonModal(_OwnerScopedModal):
                 await interaction.edit_original_response(
                     content=too_big,
                     embed=None,
-                    view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+                    view=self._open(CalendarLibraryView, self.db, self.cooldowns, self.user_id),
                 )
             except discord.HTTPException:
                 await interaction.followup.send(too_big, ephemeral=is_ephemeral)
@@ -376,7 +376,7 @@ class UploadCalendarJsonModal(_OwnerScopedModal):
                 await interaction.edit_original_response(
                     content=err_msg,
                     embed=None,
-                    view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+                    view=self._open(CalendarLibraryView, self.db, self.cooldowns, self.user_id),
                 )
             except discord.HTTPException:
                 await interaction.followup.send(err_msg, ephemeral=is_ephemeral)
@@ -395,7 +395,7 @@ class UploadCalendarJsonModal(_OwnerScopedModal):
             checked_weekdays=res["checked_weekdays"],
             lang=lang,
         )
-        confirm_view = SnapshotPreviewConfirmView(
+        confirm_view = self._open(SnapshotPreviewConfirmView,
             self.db,
             self.cooldowns,
             self.user_id,
@@ -608,7 +608,7 @@ class CalendarSnapshotPickerView(_SetupNavigation, discord.ui.View):
             await interaction.response.edit_message(
                 content=msg,
                 embed=embed,
-                view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
             return
         if adopted is None:
@@ -626,7 +626,7 @@ class CalendarSnapshotPickerView(_SetupNavigation, discord.ui.View):
                 f"✅ **Adopted calendar snapshot `{snap['snapshot_id']}`!** ({snap['school_name']} · {snap['academic_year']} · `{snap['adopt_count']}` user(s))",
             ),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     @discord.ui.button(label="⬅️ 返回校曆庫", style=discord.ButtonStyle.secondary, row=1)
@@ -642,7 +642,7 @@ class CalendarSnapshotPickerView(_SetupNavigation, discord.ui.View):
                 "🏫 **School Calendar Library (built once, shared by the whole school)**:",
             ),
             embed=None,
-            view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+            view=self._open(CalendarLibraryView, self.db, self.cooldowns, self.user_id),
         )
 
     @discord.ui.button(label="🏠 返回設定主頁", style=discord.ButtonStyle.secondary, row=1)
@@ -655,7 +655,7 @@ class CalendarSnapshotPickerView(_SetupNavigation, discord.ui.View):
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
@@ -731,7 +731,7 @@ class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
                 f"✅ **Adopted matching school snapshot `{snap['snapshot_id']}`!**",
             ),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     @discord.ui.button(label="✅ 核對無誤，存入本校資料庫並套用", style=discord.ButtonStyle.success, row=0)
@@ -774,7 +774,7 @@ class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
                 f"Your schoolmates can now search **{snap['school_name']}** or `{snap['snapshot_id']}` to apply it in 1 second!",
             ),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     @discord.ui.button(label="⬅️ 取消返回", style=discord.ButtonStyle.secondary, row=1)
@@ -790,7 +790,7 @@ class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
         await interaction.response.edit_message(
             content=tr(lang, "已取消儲存校曆草稿。", "Cancelled saving calendar draft."),
             embed=None,
-            view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+            view=self._open(CalendarLibraryView, self.db, self.cooldowns, self.user_id),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
@@ -857,7 +857,7 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
             await interaction.response.edit_message(
                 content=tr(lang, f"🔍 找不到符合「`{q}`」的校曆快照。", f"🔍 No snapshots found for `{q}`."),
                 embed=None,
-                view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+                view=self._open(CalendarLibraryView, self.db, self.cooldowns, self.user_id),
             )
             return
         await interaction.response.edit_message(
@@ -867,17 +867,17 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
                 f"🏫 Found `{len(snaps)}` snapshot(s) for `{q}` across all years — check the year before adopting:",
             ),
             embed=None,
-            view=CalendarSnapshotPickerView(self.db, self.cooldowns, self.user_id, snaps),
+            view=self._open(CalendarSnapshotPickerView, self.db, self.cooldowns, self.user_id, snaps),
         )
 
     async def _on_search(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(CalendarSearchModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(self._open(CalendarSearchModal, self.db, self.cooldowns, self.user_id))
 
     async def _on_paste_cal_json(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(PasteCalendarJsonModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(self._open(PasteCalendarJsonModal, self.db, self.cooldowns, self.user_id))
 
     async def _on_upload_cal_json(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(UploadCalendarJsonModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(self._open(UploadCalendarJsonModal, self.db, self.cooldowns, self.user_id))
 
     async def _on_prompt(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
@@ -905,7 +905,7 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=get_calendar_ai_conversion_prompt(lang),
             embed=embed,
-            view=CalendarLibraryView(self.db, self.cooldowns, self.user_id, show_prompt_btn=False),
+            view=self._open(CalendarLibraryView, self.db, self.cooldowns, self.user_id, show_prompt_btn=False),
         )
 
     async def _on_back(self, interaction: discord.Interaction) -> None:

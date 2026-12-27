@@ -60,7 +60,7 @@ class CalibrationModal(_OwnerScopedModal):
         self.cal_mode = cal_mode
         self.is_odd_even = is_odd_even
         self._source = calibration_revision(user)
-        today_iso = self.local_now().date().isoformat()
+        today_iso = self.setup.local_now().date().isoformat()
 
         if cal_mode == "weekly":
             self.title = tr(lang, "🌀 標記颱風 / 黑雨特別停課日", "🌀 Mark Typhoon / Suspended Days")[:45]
@@ -179,7 +179,7 @@ class CalibrationModal(_OwnerScopedModal):
                         f"🌀 **Marked `{span_s}` ({len(susp_dates)} day(s)) as suspended!** Fixed Mon–Fri weekdays will not shift.",
                     ),
                     embed=embed,
-                    view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                 )
                 return
             await interaction.response.send_message(
@@ -269,7 +269,7 @@ class CalibrationModal(_OwnerScopedModal):
                     f"🌀 **Calibration saved!** Counting from `{a_date}` as `{label_txt}`.",
                 ),
                 embed=embed,
-                view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
             return
         reset_label = (
@@ -456,7 +456,7 @@ class EditOfflineEventsModal(_OwnerScopedModal):
                 f"✅ **Special dates updated!** (`{len(holidays_list)}` holidays · `{len(exams_list)}` exams · `{len(compressed_list)}` compressed)",
             ),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     def _save_ranges(
@@ -624,12 +624,12 @@ class CalibrationView(_SetupNavigation, discord.ui.View):
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def _on_set_day(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(
-            CalibrationModal(self.db, self.user_id, cooldowns=self.cooldowns, from_setup=self.from_setup)
+            self._open(CalibrationModal, self.db, self.user_id, cooldowns=self.cooldowns, from_setup=self.from_setup)
         )
 
     async def _on_reset(self, interaction: discord.Interaction) -> None:
@@ -645,13 +645,13 @@ class CalibrationView(_SetupNavigation, discord.ui.View):
             await interaction.response.edit_message(
                 content=msg,
                 embed=embed,
-                view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
         else:
             await interaction.response.edit_message(
                 content=msg,
                 embed=None,
-                view=CalibrationView(self.db, self.user_id, self.cooldowns, from_setup=False),
+                view=self._open(CalibrationView, self.db, self.user_id, self.cooldowns, from_setup=False),
             )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable
 from typing import Any
 
 import discord
@@ -189,7 +188,7 @@ class ElectivePickerView(_SetupNavigation, discord.ui.View):
                 )
             ),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     @discord.ui.button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary, row=4)
@@ -205,7 +204,7 @@ class ElectivePickerView(_SetupNavigation, discord.ui.View):
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
@@ -279,7 +278,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                         "👇 Pick **your own electives** (preserved automatically across future updates):",
                     ),
                     embed=None,
-                    view=ElectivePickerView(
+                    view=self._open(ElectivePickerView,
                         self.db,
                         self.user_id,
                         joined["template"],
@@ -297,7 +296,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                         f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!** Future timetable & calibration updates sync automatically.",
                     ),
                     embed=embed,
-                    view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                 )
             return
 
@@ -346,7 +345,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                     "👇 Choose **your own electives** below and tap Confirm:",
                 ),
                 embed=None,
-                view=ElectivePickerView(self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
+                view=self._open(ElectivePickerView, self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
             )
         else:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -358,7 +357,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                     f"✅ **Share code `{redeemed['code']}` applied!** Run `/timetable` anytime to view your schedule!",
                 ),
                 embed=embed,
-                view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -436,7 +435,7 @@ class PasteAiJsonModal(_ProfileChangeModal):
                     "✅ **Timetable JSON validated!**\n👇 Elective groups detected — pick your personal electives below:",
                 ) + _json_clock_notice(parsed, lang),
                 embed=None,
-                view=ElectivePickerView(self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
+                view=self._open(ElectivePickerView, self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
             )
         else:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -448,7 +447,7 @@ class PasteAiJsonModal(_ProfileChangeModal):
                     "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
                 ) + _json_clock_notice(parsed, lang),
                 embed=embed,
-                view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -468,9 +467,6 @@ def _pdf_finished(worker: asyncio.Future[Any]) -> None:
 
 
 class UploadTimetablePdfModal(_ProfileChangeModal):
-    pdf_parser: Callable[[bytes], dict[str, Any]]
-
-
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
@@ -503,7 +499,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 interaction,
                 content=tr(self.lang, "⚠️ 課表已變更，請重新開啟 `/setup` 再匯入。",
                            "⚠️ Timetable changed. Reopen `/setup` before importing."),
-                view=self.timetable_view(self.db, self.cooldowns, self.user_id),
+                view=self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
             )
             return None
 
@@ -550,7 +546,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         "⚠️ JSON file exceeds the `512 KB` limit.",
                     ),
                     embed=None,
-                    view=self.timetable_view(self.db, self.cooldowns, self.user_id),
+                    view=self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
                 )
                 return
             raw_txt = await decode_json_attachment(interaction, raw_bytes, lang)
@@ -565,7 +561,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         "⚠️ No JSON timetable object (`{...}`) found in this `.txt` file.",
                     ),
                     embed=None,
-                    view=self.timetable_view(self.db, self.cooldowns, self.user_id),
+                    view=self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
                 )
                 return
             parsed = parse_ai_json_timetable(raw_txt, strict_periods=True)
@@ -575,7 +571,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                     interaction,
                     content=tr(lang, f"⚠️ **JSON 匯入失敗**：{err_s}", f"⚠️ **JSON import failed**: {err_s}"),
                     embed=None,
-                    view=self.timetable_view(self.db, self.cooldowns, self.user_id),
+                    view=self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
                 )
                 return
             tpl = parsed["template"]
@@ -592,7 +588,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         "✅ **Timetable JSON imported!**\n👇 Elective groups detected — pick your personal electives below:",
                     ) + _json_clock_notice(parsed, lang),
                     embed=None,
-                    view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
+                    view=self._open(ElectivePickerView, self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
                 )
             else:
                 embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -604,7 +600,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
                     ) + _json_clock_notice(parsed, lang),
                     embed=embed,
-                    view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                 )
             return
 
@@ -650,7 +646,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 interaction,
                 content=tr(lang, f"⚠️ **PDF 解析未完整**：\n{err_s}", f"⚠️ **PDF parsing incomplete**:\n{err_s}"),
                 embed=None,
-                view=self.timetable_view(self.db, self.cooldowns, self.user_id),
+                view=self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
             )
             return
 
@@ -672,7 +668,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                     "👇 Pick your personal electives below:",
                 ),
                 embed=None,
-                view=ElectivePickerView(self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
+                view=self._open(ElectivePickerView, self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
             )
         else:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -684,7 +680,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                     f"✅ **PDF timetable imported!** (Detected `{len(tpl['grid'])}` timetable days){warn_txt}",
                 ),
                 embed=embed,
-                view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
 
     async def _read_pdf(
@@ -711,7 +707,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
             await interaction.response.defer()
             raw_bytes = await read_attachment(
                 interaction, att, lang,
-                retry_view=lambda: self.timetable_view(self.db, self.cooldowns, self.user_id),
+                retry_view=lambda: self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
             )
             if raw_bytes is None:
                 return None
@@ -723,11 +719,11 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         "⚠️ PDF 檔案超過 `2 MB` 上限，請只匯出課表那一頁再上傳！",
                         "⚠️ PDF exceeds the `2 MB` limit. Please export only the timetable page.",
                     ),
-                    view=self.timetable_view(self.db, self.cooldowns, self.user_id),
+                    view=self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
                 )
                 return None
 
-            worker = asyncio.get_running_loop().run_in_executor(None, self.pdf_parser, raw_bytes)
+            worker = asyncio.get_running_loop().run_in_executor(None, self.setup.pdf_parser, raw_bytes)
             worker.add_done_callback(_pdf_finished)
             # Cancelling the interaction cannot interrupt a running parser thread.
             return await asyncio.shield(worker)
@@ -764,7 +760,7 @@ class AiTrackBView(_SetupNavigation, discord.ui.View):
 
     @discord.ui.button(label="📥 貼上 AI 轉好的 JSON 匯入", style=discord.ButtonStyle.success)
     async def paste_json_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.send_modal(PasteAiJsonModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(self._open(PasteAiJsonModal, self.db, self.cooldowns, self.user_id))
 
     @discord.ui.button(label="⬅️ 返回設定主頁", style=discord.ButtonStyle.secondary)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -772,7 +768,7 @@ class AiTrackBView(_SetupNavigation, discord.ui.View):
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:

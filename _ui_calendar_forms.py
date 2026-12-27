@@ -32,7 +32,7 @@ class OfflineCalendarModal(_ProfileChangeModal):
         )
         self.cooldowns = cooldowns
         self.lang = lang
-        today_iso = self.local_now().date().isoformat()
+        today_iso = self.setup.local_now().date().isoformat()
 
         self.school_name = discord.ui.TextInput(
             placeholder=tr(lang, "例如：My Secondary School / MSS", "e.g. My Secondary School / MSS"),
@@ -117,7 +117,7 @@ class OfflineCalendarModal(_ProfileChangeModal):
                 anchor_d = parse_flexible_date(m_full.group(1)).isoformat()
                 anchor_day = int(m_full.group(2))
             elif m_day_only:
-                anchor_d = self.local_now().date().isoformat()
+                anchor_d = self.setup.local_now().date().isoformat()
                 anchor_day = int(m_day_only.group(1))
             else:
                 raise ValueError(
@@ -183,7 +183,7 @@ class OfflineCalendarModal(_ProfileChangeModal):
                 f"✅ **Offline Cycle Calendar saved!** ({s_name} · Day 1–{c_len} · Anchor `{anchor_d} = Day {anchor_day}`)",
             ),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -199,7 +199,7 @@ class OddEvenCalendarModal(_ProfileChangeModal):
         )
         self.cooldowns = cooldowns
         self.lang = lang
-        today_iso = self.local_now().date().isoformat()
+        today_iso = self.setup.local_now().date().isoformat()
 
         self.school_name = discord.ui.TextInput(
             placeholder=tr(lang, "例如：Example Secondary School / ESS", "e.g. Example Secondary School / ESS"),
@@ -263,7 +263,7 @@ class OddEvenCalendarModal(_ProfileChangeModal):
                 anchor_d = parse_flexible_date(m_full.group(1)).isoformat()
                 anchor_week = normalize_week_parity(m_full.group(2))
             else:
-                anchor_d = self.local_now().date().isoformat()
+                anchor_d = self.setup.local_now().date().isoformat()
                 anchor_week = normalize_week_parity(raw_anchor)
 
             holidays_list = parse_date_ranges_text(
@@ -319,7 +319,7 @@ class OddEvenCalendarModal(_ProfileChangeModal):
                 "💡 When importing, map **Week A Mon–Fri to `1–5`** and **Week B Mon–Fri to `6–10`**.",
             ),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -422,7 +422,7 @@ class WeeklyCalendarModal(_ProfileChangeModal):
                 f"✅ **Fixed Weekly (Mon–Fri) calendar saved!** ({s_name} · Mon–Fri map to slots `1–5` · holidays never shift weekdays)",
             ),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:

@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import secrets
-from collections.abc import Callable
 from typing import Any
 
 import discord
@@ -35,8 +34,6 @@ _LOGGER = logging.getLogger("ui_setup")
 
 
 class WebsiteIcsModal(_ProfileChangeModal):
-    discover: Callable[[str], dict[str, Any]]
-
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
@@ -95,7 +92,7 @@ class WebsiteIcsModal(_ProfileChangeModal):
         raw_url = self.url_input.value.strip()
         custom_name = self.school_name_input.value.strip()
         try:
-            info = await asyncio.to_thread(self.discover, raw_url)
+            info = await asyncio.to_thread(self.setup.discover, raw_url)
         except (SSRFBlockedError, FetchBlockedError, ValueError) as err:
             err_txt = str(err)
             if err_txt.startswith("已找到貴校官網的 PDF 校曆"):
@@ -115,7 +112,7 @@ class WebsiteIcsModal(_ProfileChangeModal):
                     f"{header}:\n{disp_err}\n\n👇 Tap **`📆 Cycle Day`**, **`🏫 Weekly`**, **`🗓️ Odd/Even`**, or **`🏫 Cal Lib`** below to continue:",
                 ),
                 embed=None,
-                view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=True),
+                view=self._open(CalendarMenuView, self.db, self.cooldowns, self.user_id, force_bind=True),
             )
             return
         except Exception as err:
@@ -129,7 +126,7 @@ class WebsiteIcsModal(_ProfileChangeModal):
                     f"⚠️ **Temporary error probing calendar** (Ref `{err_id}`).\n👇 Try **`📆 Cycle Day`**, **`🏫 Weekly`**, or **`🏫 Cal Lib`** below:",
                 ),
                 embed=None,
-                view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=True),
+                view=self._open(CalendarMenuView, self.db, self.cooldowns, self.user_id, force_bind=True),
             )
             return
 
@@ -140,7 +137,7 @@ class WebsiteIcsModal(_ProfileChangeModal):
             await _finish_deferred_response(
                 interaction, content=tr(lang, "⚠️ 課表已變更，請重新開啟 `/setup` 再綁定。",
                                         "⚠️ Timetable changed. Reopen `/setup` to bind the calendar."),
-                view=CalendarMenuView(self.db, self.cooldowns, self.user_id),
+                view=self._open(CalendarMenuView, self.db, self.cooldowns, self.user_id),
             )
             return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -152,7 +149,7 @@ class WebsiteIcsModal(_ProfileChangeModal):
                 f"✅ **School `.ics` calendar bound!** Fetched `{info['cycle_days_count']}` cycle days (Day 1–{info['cycle_length']}) & `{info['events_count']}` events.",
             ),
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 
     def _bind_school(self, info: dict[str, Any], custom_name: str) -> None:
@@ -282,8 +279,8 @@ class WebsiteIcsModal(_ProfileChangeModal):
             target_key,
             cycle_days=info["cycle_days"] or (existing_sch.get("cache_cycle_days") if existing_sch else {}) or {},
             event_ranges=merged_events,
-            synced_at_ts=self.local_now().timestamp(),
-            synced_at_local=self.local_now().strftime("%Y-%m-%d %H:%M HKT"),
+            synced_at_ts=self.setup.local_now().timestamp(),
+            synced_at_local=self.setup.local_now().strftime("%Y-%m-%d %H:%M HKT"),
             last_error=last_err,
             external_events=next_ext_events,
         )
@@ -329,8 +326,6 @@ def _format_bound_school_banner(school: dict[str, Any], lang: str = "zh-Hant") -
 
 class CalendarMenuView(_OwnerScopedSubMenu):
     """Context-aware mobile calendar hub: shows bind options when unbound, or clean manage actions once bound."""
-
-    refresh: Callable[..., dict[str, Any]]
 
     def __init__(
         self,
@@ -416,16 +411,16 @@ class CalendarMenuView(_OwnerScopedSubMenu):
             self.add_item(back_btn)
 
     async def _on_web_ics(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(WebsiteIcsModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(self._open(WebsiteIcsModal, self.db, self.cooldowns, self.user_id))
 
     async def _on_offline(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(OfflineCalendarModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(self._open(OfflineCalendarModal, self.db, self.cooldowns, self.user_id))
 
     async def _on_weekly(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(WeeklyCalendarModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(self._open(WeeklyCalendarModal, self.db, self.cooldowns, self.user_id))
 
     async def _on_odd_even(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(OddEvenCalendarModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(self._open(OddEvenCalendarModal, self.db, self.cooldowns, self.user_id))
 
     async def _on_cal_library(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
@@ -446,7 +441,7 @@ class CalendarMenuView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=lib_content,
             embed=None,
-            view=CalendarLibraryView(self.db, self.cooldowns, self.user_id),
+            view=self._open(CalendarLibraryView, self.db, self.cooldowns, self.user_id),
         )
 
     async def _on_calibrate(self, interaction: discord.Interaction) -> None:
@@ -458,11 +453,11 @@ class CalendarMenuView(_OwnerScopedSubMenu):
                 "🌀 **Typhoon / Rainstorm Calibration**: Override what Day X (or Week A/B) applies from a given date, or reset to the original calendar.",
             ),
             embed=None,
-            view=CalibrationView(self.db, self.user_id, self.cooldowns, from_setup=True),
+            view=self._open(CalibrationView, self.db, self.user_id, self.cooldowns, from_setup=True),
         )
 
     async def _on_edit_offline_events(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(EditOfflineEventsModal(self.db, self.cooldowns, self.user_id))
+        await interaction.response.send_modal(self._open(EditOfflineEventsModal, self.db, self.cooldowns, self.user_id))
 
     async def _on_switch_calendar(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
@@ -473,7 +468,7 @@ class CalendarMenuView(_OwnerScopedSubMenu):
                 "🔀 **Switch School Calendar**: Choose a new calendar mode (replaces your current binding):",
             ),
             embed=None,
-            view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=True),
+            view=self._open(CalendarMenuView, self.db, self.cooldowns, self.user_id, force_bind=True),
         )
 
     async def _on_refresh(self, interaction: discord.Interaction) -> None:
@@ -504,11 +499,11 @@ class CalendarMenuView(_OwnerScopedSubMenu):
                     f"ℹ️ Your bound school calendar changed — panel updated:\n\n{banner}",
                 ),
                 embed=None,
-                view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=False),
+                view=self._open(CalendarMenuView, self.db, self.cooldowns, self.user_id, force_bind=False),
             )
             return
         await interaction.response.defer()
-        res = await asyncio.to_thread(self.refresh, self.db, cur_school["school_key"], force=True, lang=lang)
+        res = await asyncio.to_thread(self.setup.refresh, self.db, cur_school["school_key"], force=True, lang=lang)
         fresh_school = self.db.get_school(cur_school["school_key"]) or cur_school
         banner = _format_bound_school_banner(fresh_school, lang)
         if res.get("live_ok") and res.get("last_error"):
@@ -537,7 +532,7 @@ class CalendarMenuView(_OwnerScopedSubMenu):
             interaction,
             content=f"{status_line}\n\n{banner}",
             embed=None,
-            view=CalendarMenuView(self.db, self.cooldowns, self.user_id, force_bind=False),
+            view=self._open(CalendarMenuView, self.db, self.cooldowns, self.user_id, force_bind=False),
         )
 
     async def _on_back(self, interaction: discord.Interaction) -> None:

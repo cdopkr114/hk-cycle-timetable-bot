@@ -14,6 +14,7 @@ import traceback
 import urllib.parse
 from collections.abc import Callable
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -329,12 +330,27 @@ def _dashboard_for_user(
     return build_setup_dashboard_embed(user, school, lang_override=lang_override), user
 
 
-class _SetupNavigation:
-    """Destinations shared by setup callbacks, bound by the public ui_setup module."""
+@dataclass(frozen=True, slots=True)
+class SetupDependencies:
+    """Services and return destinations for a single setup flow."""
 
-    dashboard_view: type[discord.ui.View]
-    timetable_view: type[discord.ui.View]
+    make_view: Callable[..., Any]
+    dashboard_view: Callable[..., discord.ui.View]
+    timetable_view: Callable[..., discord.ui.View]
     local_now: Callable[[], datetime]
+    pdf_parser: Callable[[bytes], dict[str, Any]]
+    discover: Callable[[str], dict[str, Any]]
+    refresh: Callable[..., dict[str, Any]]
+
+
+class _SetupNavigation:
+    """Public views supply these dependencies before constructing controls."""
+
+    setup: SetupDependencies
+
+    def _open(self, view: type, *args: Any, **kwargs: Any) -> Any:
+        """Propagate the same dependencies to child forms and menus."""
+        return self.setup.make_view(view, *args, setup=self.setup, **kwargs)
 
 
 class _OwnerScopedModal(_SetupNavigation, discord.ui.Modal):
@@ -501,7 +517,7 @@ class _OwnerScopedSubMenu(_SetupNavigation, discord.ui.View):
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=self.dashboard_view(self.db, self.user_id, self.cooldowns, lang_override=lang_override),
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, lang_override=lang_override, setup=self.setup),
         )
 
 

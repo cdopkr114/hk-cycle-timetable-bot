@@ -40,7 +40,8 @@ from schedule_engine import (
     parse_flexible_date,
 )
 from ui_embeds import build_class_admin_embed
-from ui_setup import ElectivePickerView, _OwnerScopedSubMenu
+from ui_setup import DEFAULT_SETUP, ElectivePickerView, SetupDependencies
+from ui_setup_common import _OwnerScopedSubMenu
 from ui_setup_common import (
     _OneShotConfirmation,
     _OwnerScopedModal,
@@ -702,7 +703,9 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         user_id: str,
         *,
         lang_override: str | None = None,
+        setup: SetupDependencies | None = None,
     ) -> None:
+        self.setup = setup if setup is not None else DEFAULT_SETUP
         super().__init__(db, cooldowns, user_id)
         lang = _user_lang(db, self.user_id, fallback_lang=lang_override)
         self.lang = lang
