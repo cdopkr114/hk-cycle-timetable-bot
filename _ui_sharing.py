@@ -263,7 +263,7 @@ class MoreMenuView(_OwnerScopedSubMenu):
         self.add_item(redeem_btn)
 
         if has_timetable:
-            create_share_btn = discord.ui.Button(label=tr(lang, "📤 生分享碼", "📤 Create Code"), style=discord.ButtonStyle.success, row=0)
+            create_share_btn = discord.ui.Button(label=tr(lang, "📤 生分享碼", "📤 New Code"), style=discord.ButtonStyle.success, row=0)
             create_share_btn.callback = self._on_create_share  # type: ignore[method-assign]
             self.add_item(create_share_btn)
 

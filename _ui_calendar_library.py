@@ -87,8 +87,8 @@ def build_snapshot_preview_text(
     lines.append(
         tr(
             lang,
-            "\n確認無誤後點下方綠色按鈕，將建立**不可覆寫的校級校曆快照**並造福同校同學！",
-            "\nTap the green button below to publish an **immutable school snapshot** for your schoolmates!",
+            "\n⚠️ 存入共享庫後，其他用戶也可搜尋此校曆。請先移除個人資料和私人連結。快照不可覆寫。",
+            "\n⚠️ Other users can find this calendar in the shared library. Remove personal data and private links before publishing. Snapshots cannot be overwritten.",
         )
     )
     return clamp_content("\n".join(lines), 1950)
@@ -254,7 +254,7 @@ class PasteCalendarJsonModal(_OwnerScopedModal):
                     "\n\n⚠️ **偵測到貼入內容已達 Discord 彈窗 4000 字上限（極可能已被截斷）！**\n"
                     "👉 請二選一解決：\n"
                     "1️⃣ 請 AI 重新輸出成 **「單行緊湊 JSON（無換行無縮進）」** 再貼上；\n"
-                    "2️⃣ 存成 `.json` 檔改點 **「📄 傳校曆檔」** 直接上傳（無 4000 字上限）！",
+                    "2️⃣ 存成 `.json` 檔改點 **「📄 傳校曆 JSON」** 直接上傳（無 4000 字上限）！",
                     "\n\n⚠️ **Input reached Discord's 4000-character modal limit (likely truncated)!**\n"
                     "👉 Two fixes:\n"
                     "1️⃣ Ask the AI to output **minified single-line JSON** and paste again; or\n"
@@ -684,7 +684,7 @@ class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
         self._consumed = False
         lang = _user_lang(db, self.user_id)
         self.lang = lang
-        self.confirm_publish_btn.label = tr(lang, "✅ 核對無誤，存入本校資料庫並套用", "✅ Verified — Save & Apply")
+        self.confirm_publish_btn.label = tr(lang, "✅ 存入共享校曆庫並套用", "✅ Publish & Apply")
         self.cancel_btn.label = tr(lang, "⬅️ 取消返回", "⬅️ Cancel")
         if existing_match is not None:
             adopt_btn = discord.ui.Button(
@@ -740,7 +740,7 @@ class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
 
         await apply_or_confirm_exit(self, interaction, tr(lang, "現有校曆快照", "saved calendar"), apply)
 
-    @discord.ui.button(label="✅ 核對無誤，存入本校資料庫並套用", style=discord.ButtonStyle.success, row=0)
+    @discord.ui.button(label="✅ 存入共享校曆庫並套用", style=discord.ButtonStyle.success, row=0)
     async def confirm_publish_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         lang = _user_lang(self.db, self.user_id)
         if str(interaction.user.id) != self.user_id:
@@ -828,7 +828,7 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
         paste_btn.callback = self._on_paste_cal_json  # type: ignore[method-assign]
         self.add_item(paste_btn)
 
-        upload_btn = discord.ui.Button(label=tr(lang, "📄 傳校曆檔", "📄 Upload JSON"), style=discord.ButtonStyle.success, row=0)
+        upload_btn = discord.ui.Button(label=tr(lang, "📄 傳校曆 JSON", "📄 Upload JSON"), style=discord.ButtonStyle.success, row=0)
         upload_btn.callback = self._on_upload_cal_json  # type: ignore[method-assign]
         self.add_item(upload_btn)
 
@@ -878,12 +878,12 @@ class CalendarLibraryView(_OwnerScopedSubMenu):
         lang = _user_lang(self.db, self.user_id)
         desc = tr(
             lang,
-            "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt（不會夾帶這張說明卡），再連同校曆 PDF／截圖丟給任意免費 AI\n"
-            "2️⃣ 複製 AI 輸出的 JSON，點下方 **「📥 貼校曆 JSON」** 驗證並建檔！\n"
-            "💡 若切去問 AI 回來後此臨時訊息在群組內消失，重敲 `/setup` → `📅 校曆設定` → `🏫 校曆庫` → `📥 貼校曆 JSON` 即可貼回（或在機器人私訊 DM 用 `/setup` 就永不消失）。",
-            "1️⃣ **Long-press this message → Copy Text** (copies ONLY the pure prompt above), then send it with your school calendar PDF/image to any free AI\n"
-            "2️⃣ Copy the JSON output and tap **`📥 Paste Cal JSON`** below to verify & save!\n"
-            "💡 If this ephemeral message disappears in a server while switching apps, run `/setup` → `📅 Calendar` → `🏫 Cal Lib` → `📥 Paste Cal JSON` (or run `/setup` in bot DM so it never expires).",
+            "1️⃣ 先遮蓋姓名、學號、私人連結等資料，再把校曆 PDF 或截圖交給你信任的 AI。長按本訊息可複製提示詞。\n"
+            "2️⃣ 把產生的 JSON 貼到「貼校曆 JSON」，或上傳 JSON 檔案。保存前可先核對。\n"
+            "💡 按鈕閒置約 30 分鐘會失效，私訊也一樣。保留 JSON，重開 `/setup` → 校曆設定（或管理校曆 → 更換校曆）→ 校曆庫。",
+            "1️⃣ Hide names, student IDs and private links before sending the PDF or image to a trusted AI. Long-press to copy the prompt.\n"
+            "2️⃣ Paste or upload the resulting calendar JSON. Review before publishing.\n"
+            "💡 Buttons time out after about 30 idle minutes, even in DMs. Keep your JSON. Reopen `/setup` → Calendar (or Manage → Change) → Cal Lib.",
         )
         embed = discord.Embed(
             title=tr(lang, "📋 校曆轉 JSON 操作步驟", "📋 School Calendar JSON Import Steps"),

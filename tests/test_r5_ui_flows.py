@@ -93,6 +93,8 @@ class Round5UiFlowsTests(unittest.TestCase):
             }
             u_rec, _ = apply_template_to_user(self.db, "102", tpl)
             picker = ElectivePickerView(self.db, "102", tpl, self.cd, source_user=u_rec)
+            while not picker.next_btn.disabled:
+                await picker.next_btn.callback(_Inter("102"))
             inter = _Inter("102")
             await picker.confirm_btn.callback(inter)
             self.assertEqual(len(inter.response.edits), 1)

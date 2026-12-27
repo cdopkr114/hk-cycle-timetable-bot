@@ -649,7 +649,7 @@ class EditDayTipModal(_OwnerScopedModal):
         self.add_item(
             discord.ui.Label(
                 text=tr(lang, f"{slot_label} 課表小提醒", f"{slot_label} Custom Reminder")[:45],
-                description=tr(lang, "會顯示在該日課表卡片最下方；留空送出即清除提醒", "Shown at the bottom of that day's card; leave blank to clear")[:100],
+                description=tr(lang, f"每個 {slot_label} 都會重複顯示，留空送出即可清除。", f"Repeats on every {slot_label} until cleared. Submit blank to clear.")[:100],
                 component=self.tip_input,
             )
         )

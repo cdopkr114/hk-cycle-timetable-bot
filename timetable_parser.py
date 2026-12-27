@@ -2327,6 +2327,7 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
     )
     if looks_like_calendar_json:
         return {
+            "calendar_file": True,
             "ok": False,
             "error": (
                 "你貼上的看起來是「學校校曆 JSON」（含 `school_name` / `holidays`），不是「班別課表 JSON」喔！\n"
@@ -2388,7 +2389,7 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
             if period in day_by_period:
                 conflict = f"Day {day_num} 第 {period} 節重複，請檢查課堂編號。"
                 if strict_periods or "grid" in data:
-                    return {"ok": False, "error": conflict, "template": {}}
+                    return {"ok": False, "error": conflict, "duplicate_period": (day_num, period), "template": {}}
                 warnings.append(conflict)
             overrides: dict[str, str] = {}
             raw_overrides = item.get("room_override")

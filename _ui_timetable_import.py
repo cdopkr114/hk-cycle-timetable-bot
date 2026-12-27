@@ -94,7 +94,13 @@ class _ElectiveGroupSelect(discord.ui.Select):
             )
             return
         self.parent_view.selected[self.group_name] = self.values[0]
-        await interaction.response.defer()
+        picker = self.parent_view
+        picker.changed.add(self.group_name)
+        if len(picker.pages) > 1:
+            picker._show_page()
+            await interaction.response.edit_message(embed=picker._summary(), view=picker)
+        else:
+            await interaction.response.defer()
 
 
 class ElectivePickerView(_SetupNavigation, discord.ui.View):
@@ -129,6 +135,7 @@ class ElectivePickerView(_SetupNavigation, discord.ui.View):
                 if offset or len(self.pages[-1]) == 4:
                     self.pages.append([])
                 self.pages[-1].append((group_name, entries[offset:offset + 25]))
+        self.changed: set[str] = set()
         self.page = 0
         if len(self.pages) == 1:
             self.remove_item(self.prev_btn)
@@ -144,18 +151,33 @@ class ElectivePickerView(_SetupNavigation, discord.ui.View):
         self.prev_btn.disabled = self.page == 0
         self.next_btn.disabled = self.page == len(self.pages) - 1
         self.next_btn.label = f"{self.page + 1}/{len(self.pages)} ▶"
+        if len(self.pages) > 1:
+            self.confirm_btn.disabled = not self.next_btn.disabled
+            self.confirm_btn.label = (
+                tr(self.lang, "請先看下一頁", "Review next page first")
+                if self.confirm_btn.disabled else tr(self.lang, "✅ 確認全部選修", "✅ Save all electives")
+            )
+
+    def _summary(self) -> discord.Embed:
+        title = tr(self.lang, "核對全部選修", "Review all electives")
+        unchanged = tr(self.lang, "（沿用）", " (unchanged)")
+        lines = [f"{safe_label(group)} · {safe_label(choice)}{'' if group in self.changed else unchanged}"
+                 for group, choice in self.selected.items()]
+        hint = tr(self.lang, "未改的組別會沿用原選項或預設值，按 ◀ 可返回修改。",
+                  "Unchanged groups keep the previous or default choice. Use ◀ to review.")
+        return discord.Embed(title=title, description=clamp_content(hint + "\n" + "\n".join(lines), 4000))
 
     @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary, row=4)
     async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.page = max(0, self.page - 1)
         self._show_page()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=self._summary(), view=self)
 
     @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary, row=4)
     async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.page = min(len(self.pages) - 1, self.page + 1)
         self._show_page()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.edit_message(embed=self._summary(), view=self)
 
     _profile_state = staticmethod(elective_revision)
 
@@ -174,6 +196,12 @@ class ElectivePickerView(_SetupNavigation, discord.ui.View):
         if str(interaction.user.id) != self.user_id:
             await interaction.response.send_message(
                 tr(lang, "只有本人可以確認設定哦。", "Only the owner can confirm this."),
+                ephemeral=True,
+            )
+            return
+        if self.page != len(self.pages) - 1:
+            await interaction.response.send_message(
+                tr(lang, "請按 ▶ 核對餘下選修後再確認。", "Use ▶ to review the remaining electives first."),
                 ephemeral=True,
             )
             return
@@ -461,8 +489,14 @@ def _json_clock_notice(parsed: dict[str, Any], lang: str) -> str:
 
 
 def _json_error(parsed: dict[str, Any], lang: str) -> str:
+    if parsed.get("calendar_file"):
+        return tr(lang, str(parsed["error"]),
+                  "This is a school calendar. Use `/setup` → Calendar → Cal Lib → Paste Cal JSON.")
     location = parsed.get("error_position")
-    if location:
+    if parsed.get("duplicate_period"):
+        day, period = parsed["duplicate_period"]
+        reason = tr(lang, str(parsed["error"]), f"Day {day}, period {period} appears twice. Check the period numbers.")
+    elif location:
         line, column = location
         reason = tr(lang, f"第 {line} 行第 {column} 字附近格式有誤，請檢查引號、括號和逗號。",
                     f"Invalid JSON near line {line}, column {column}. Check quotes, brackets and commas.")
