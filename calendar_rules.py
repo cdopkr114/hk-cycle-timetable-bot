@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
@@ -29,8 +30,8 @@ def format_date_spans(iso_dates: list[str]) -> str:
 
 
 def calibration_cycle_length(
-    school: dict[str, Any] | None,
-    grid: dict[str, Any],
+    school: Mapping[str, Any] | None,
+    grid: Mapping[str, Any],
     template: dict[str, Any] | None = None,
 ) -> int:
     """Official cycle lengths take priority. Placeholder directory schools defer to the timetable template."""

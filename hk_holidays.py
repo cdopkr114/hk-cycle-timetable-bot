@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from i18n import normalize_lang, to_zh_hans, tr
@@ -418,7 +419,7 @@ def is_pe_subject(raw_subject: str) -> bool:
 
 
 def build_auto_day_reminders(
-    lessons: list[dict[str, Any]],
+    lessons: Sequence[Mapping[str, Any]],
     *,
     special_notes: list[str] | None = None,
     max_lines: int = 3,
@@ -538,7 +539,7 @@ def build_auto_day_reminders(
     return "\n".join(reminders[:max_lines])
 
 
-def matches_auto_tip(tip_text: str, lessons: list[dict[str, Any]]) -> bool:
+def matches_auto_tip(tip_text: str, lessons: Sequence[Mapping[str, Any]]) -> bool:
     clean = (tip_text or "").strip()
     if not clean:
         return False
@@ -550,7 +551,7 @@ def matches_auto_tip(tip_text: str, lessons: list[dict[str, Any]]) -> bool:
 
 def resolve_day_tip(
     saved_tip: str | None,
-    lessons: list[dict[str, Any]],
+    lessons: Sequence[Mapping[str, Any]],
     *,
     lang: str = "zh-Hant",
 ) -> str:

@@ -6,11 +6,12 @@ import re
 import secrets
 import threading
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
+from models import School
 from _db_core import (
     SHARE_ALPHABET,
     StoredRows,
@@ -63,7 +64,7 @@ class SchoolStore(StoredRows):
                     return sch
             return None
 
-    def get_school(self, school_key: str) -> dict[str, Any] | None:
+    def get_school(self, school_key: str) -> School | None:
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM schools WHERE school_key = ?",
@@ -195,7 +196,7 @@ class SchoolStore(StoredRows):
         school_key: str,
         *,
         cycle_days: dict[str, int],
-        event_ranges: list[dict[str, Any]],
+        event_ranges: Sequence[Mapping[str, Any]],
         synced_at_ts: float,
         synced_at_local: str,
         last_error: str = "",
@@ -235,7 +236,7 @@ class SchoolStore(StoredRows):
         school_key: str,
         *,
         cycle_days: dict[str, int],
-        event_ranges: list[dict[str, Any]],
+        event_ranges: Sequence[Mapping[str, Any]],
         synced_at_ts: float,
         synced_at_local: str,
         last_error: str = "",

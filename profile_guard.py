@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -13,7 +13,7 @@ from db import TimetableDB
 STALE_FORM = "班別或課表已變更，請重新開啟 `/class` 後再試。"
 
 
-def editor_context(user: dict[str, Any] | None) -> tuple[Any, ...]:
+def editor_context(user: Mapping[str, Any] | None) -> tuple[Any, ...]:
     """Identify the school, class version, and import generation from which a form was opened."""
     raw_tpl = (user or {}).get("raw_class_template") or {}
     return tuple((user or {}).get(key) for key in (
@@ -25,7 +25,7 @@ class StaleProfileError(ValueError):
     """The profile changed while a form or file was pending."""
 
 
-def timetable_revision(user: dict[str, Any] | None) -> bytes:
+def timetable_revision(user: Mapping[str, Any] | None) -> bytes:
     # Avoid keeping another full copy of the timetable for each abandoned form.
     # Notification and language changes do not conflict with timetable edits.
     state = editor_context(user) + tuple((user or {}).get(k) for k in (

@@ -17,6 +17,7 @@ import io
 import json
 import re
 from copy import deepcopy
+from collections.abc import Mapping
 from typing import Any
 
 from cycle_labels import ROMAN_DAY_MAP, ROMAN_PATTERN, ZH_DAY_MAP
@@ -1882,7 +1883,7 @@ def build_elective_option_entries(options_list: list[dict[str, str]]) -> list[di
 
 def match_elective_choices(
     elective_groups: dict[str, list[dict[str, str]]],
-    existing_user: dict[str, Any] | None,
+    existing_user: Mapping[str, Any] | None,
 ) -> dict[str, str]:
     """Preserve a student's chosen elective options across class template version updates."""
     if not elective_groups:

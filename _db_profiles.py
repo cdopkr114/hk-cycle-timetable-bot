@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from i18n import normalize_lang
+from models import UserProfile
 from _db_core import (
     PUSH_TIME_RE,
     StoredRows,
@@ -21,7 +22,7 @@ from _db_core import (
 class ProfileStore(StoredRows):
     # ---------- User operations ----------
 
-    def get_user(self, discord_user_id: str | int) -> dict[str, Any] | None:
+    def get_user(self, discord_user_id: str | int) -> UserProfile | None:
         uid = str(discord_user_id)
         with self._lock:
             row = self._conn.execute(
@@ -263,7 +264,7 @@ class ProfileStore(StoredRows):
         *,
         enabled: bool,
         push_time: str | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> UserProfile | None:
         uid = str(discord_user_id)
         if push_time is not None:
             cleaned_time = push_time.strip()

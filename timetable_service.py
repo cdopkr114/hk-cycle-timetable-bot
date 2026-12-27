@@ -6,6 +6,8 @@ import json
 import secrets
 from typing import Any
 
+from models import UserProfile
+
 from class_sync_service import _migrate_personal_lesson_edits
 from db import TimetableDB, atomic
 from hk_holidays import get_default_bell_schedule, matches_auto_tip
@@ -37,7 +39,7 @@ def load_example_template() -> dict[str, Any]:
     }
 
 
-def _user_has_timetable(user: dict[str, Any] | None) -> bool:
+def _user_has_timetable(user: UserProfile | None) -> bool:
     return bool(
         user
         and (
@@ -47,7 +49,7 @@ def _user_has_timetable(user: dict[str, Any] | None) -> bool:
     )
 
 
-def can_try_demo(user: dict[str, Any] | None) -> bool:
+def can_try_demo(user: UserProfile | None) -> bool:
     return not user or not (
         user.get("school_key") or user.get("managed_class_id") or user.get("calibration")
         or _user_has_timetable(user)
@@ -130,7 +132,7 @@ def apply_template_to_user(
         # A fresh personal import replaces a subscription. Managers keep their
         # membership so they can preview their draft and publish it separately.
         db.leave_managed_class(user_id)
-    existing_school = (existing or {}).get("school_key")
+    existing_school = existing.get("school_key") if existing else None
     target_school = school_key if school_key is not None else existing_school
     school_changed = (target_school or None) != existing_school
     elective_groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
@@ -166,7 +168,7 @@ def apply_template_to_user(
             if not matches_auto_tip(tip_clean, old_days.get(dk_s) or []):
                 merged_tips[dk_s] = tip_clean
 
-    existing_bell = (existing or {}).get("bell_schedule") or {}
+    existing_bell = (existing.get("bell_schedule") if existing else None) or {}
     new_bell = resolved["bell_schedule"]
     if template.get("bell_from_source") or not existing_bell or school_changed:
         keep_bell = dict(new_bell)
@@ -196,9 +198,9 @@ def apply_template_to_user(
     return user_rec, needs_picker
 
 
-def elective_revision(user: dict[str, Any] | None) -> tuple[Any, ...]:
+def elective_revision(user: UserProfile | None) -> tuple[Any, ...]:
     # Language, reminders and notification settings may safely change while the picker is open.
-    return tuple((user or {}).get(k) for k in (
+    return tuple((user.get(k) if user else None) for k in (
         "school_key", "managed_class_id", "synced_class_version", "raw_class_template", "cycle_days"
     ))
 
@@ -249,8 +251,8 @@ def save_electives(
     return resolved
 
 
-def calibration_revision(user: dict[str, Any] | None) -> tuple[Any, ...]:
-    return editor_context(user), (user or {}).get("calibration")
+def calibration_revision(user: UserProfile | None) -> tuple[Any, ...]:
+    return editor_context(user), user.get("calibration") if user else None
 
 
 @atomic

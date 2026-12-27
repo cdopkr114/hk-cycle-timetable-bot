@@ -22,6 +22,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cycle_labels import ROMAN_DAY_MAP, ROMAN_PATTERN, chinese_day_number
+from models import CalendarEvent
 from ssrf_guard import validate_public_https_url
 
 HOLIDAY_KEYWORDS = (
@@ -1554,8 +1555,8 @@ def _build_event_ranges(
     events: list[dict[str, str]],
     *,
     exclude_pure_cycle_markers: bool = False,
-) -> list[dict[str, Any]]:
-    event_ranges: list[dict[str, Any]] = []
+) -> list[CalendarEvent]:
+    event_ranges: list[CalendarEvent] = []
     seen: set[tuple[str, str, str]] = set()
     for ev in events:
         if exclude_pure_cycle_markers and _is_pure_cycle_marker_event(ev["summary"]):

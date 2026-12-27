@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+from collections.abc import Mapping
 from copy import deepcopy
 from datetime import date
 from typing import Any
@@ -59,7 +60,7 @@ def _minimal_custom_subjects(subjects: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _migrate_personal_lesson_edits(
-    existing: dict[str, Any] | None,
+    existing: Mapping[str, Any] | None,
     tpl: dict[str, Any],
     selected: dict[str, str],
 ) -> dict[str, dict[str, str]]:

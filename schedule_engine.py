@@ -20,14 +20,15 @@ import re
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from calendar_rules import calibration_cycle_length, format_date_spans
 from db import TimetableDB
+from models import CalendarEvent, ConfiguredSchedule, DayInfo, Lesson, SchedulePayload, School, UserProfile
 from hk_holidays import (
     HIGHLIGHT_CHAIN_CODES,
     HK_PUBLIC_HOLIDAYS,
@@ -69,6 +70,7 @@ from ics_utils import (
 )
 from ssrf_guard import (
     MAX_ICS_BYTES,
+    SafeFetchResult,
     FetchBlockedError,
     SSRFBlockedError,
     safe_fetch_text,
@@ -124,7 +126,7 @@ def discover_school_ics(
             return None
         return min(cap, rem)
 
-    def _fetch_page(page_url: str):
+    def _fetch_page(page_url: str) -> SafeFetchResult:
         if is_excluded and is_excluded(page_url):
             raise FetchBlockedError("opt_out", "此網站已退出校曆目錄。")
         # The fetcher validates DNS at request time and on each redirect.
@@ -360,7 +362,7 @@ def discover_school_ics(
     inline_ev_ranges = _build_event_ranges(cycle_raw_evs, exclude_pure_cycle_markers=True)
     other_entries = [item for item in probed if item[0] != cycle_ics_url]
     empty_probe_urls = [item[0] for item in other_entries if not item[1]]
-    external_ev_ranges: list[dict[str, Any]] = []
+    external_ev_ranges: list[CalendarEvent] = []
     non_empty_other = [item for item in other_entries if item[1]]
     # Only promote an empty secondary feed when no sibling candidate failed to probe
     pool_base = non_empty_other or (other_entries if not probe_failed else [])
@@ -515,7 +517,7 @@ def _fetch_calendar_events(
     )
 
 
-def _merge_calendar_events(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _merge_calendar_events(*groups: list[CalendarEvent]) -> list[CalendarEvent]:
     seen: set[tuple[str, str, str]] = set()
     merged = []
     for group in groups:
@@ -531,8 +533,8 @@ _PARTIAL_REFRESH = "events_feed_unavailable"
 _PARTIAL_RRULE = "partial_rrule_unsupported"
 
 
-def _calendar_result(school: dict[str, Any] | None, lang: str) -> dict[str, Any]:
-    row = school or {}
+def _calendar_result(school: School | None, lang: str) -> dict[str, Any]:
+    row: Mapping[str, Any] = school or {}
     mode = row.get("calendar_mode", "")
     days = row.get("cache_cycle_days") or {}
     events = row.get("cache_events") or []
@@ -606,7 +608,7 @@ def sync_school_calendar(
 
         # Activity-only refreshes must not erase a pack's explicit cycle dates.
         days = school["cache_cycle_days"] if not cycle_url else {}
-        events: list[dict[str, Any]] = []
+        events: list[CalendarEvent] = []
         next_ext_events: Any = None
         next_cycle_len: int | None = None
         rrule_warnings: list[str] = []
@@ -1181,7 +1183,7 @@ def sync_calendar(config: dict[str, Any], force: bool = False) -> dict[str, Any]
         }
 
 
-def _resolve_lessons(config: dict[str, Any], cycle_day: int, compressed: bool) -> list[dict[str, Any]]:
+def _resolve_lessons(config: dict[str, Any], cycle_day: int, compressed: bool) -> list[Lesson]:
     raw_items = (config.get("cycle_days") or {}).get(str(cycle_day)) or []
     bell = config.get("bell_schedule") or {}
     cmp_periods = ((bell.get("compressed") or {}).get("periods")) or {}
@@ -1189,7 +1191,7 @@ def _resolve_lessons(config: dict[str, Any], cycle_day: int, compressed: bool) -
     use_compressed_times = bool(compressed and cmp_periods)
     times = cmp_periods if use_compressed_times else reg_periods
 
-    resolved: list[dict[str, Any]] = []
+    resolved: list[Lesson] = []
     for item in raw_items:
         p = int(item["period"])
         time_val = (
@@ -1215,7 +1217,7 @@ def get_day_info(
     config: dict[str, Any],
     target: date | str,
     cal: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> DayInfo:
     if isinstance(target, datetime):
         d = _to_local_dt(target).date()
     elif isinstance(target, str):
@@ -1278,7 +1280,11 @@ def get_day_info(
                     break
         if not is_cal_suspended and not is_cal_active and (iso in cal_cycle_days or same_week_parity_offset is not None):
             school_days, events, tags = _prepare_calendar_context(d, offline_cfg, calibration=calibration, ics_events=event_ranges)
-            cycle_day = cal_cycle_days.get(iso) if iso in cal_cycle_days else (same_week_parity_offset + d.weekday() + 1)
+            if iso in cal_cycle_days:
+                cycle_day = cal_cycle_days.get(iso)
+            else:
+                # The outer guard requires a known peer offset when this date is missing.
+                cycle_day = cast(int, same_week_parity_offset) + d.weekday() + 1
             if not school_days(d) or d.weekday() >= 5:
                 cycle_day = None
         else:
@@ -1528,7 +1534,7 @@ def find_next_school_day(
 
 
 def compact_lesson_chain(
-    lessons: list[dict[str, Any]],
+    lessons: Sequence[Mapping[str, Any]],
     subjects_cfg: dict[str, Any],
     *,
     lang: str = "zh-Hant",
@@ -1605,7 +1611,7 @@ def _parse_time_span_minutes(raw: str) -> tuple[int, int] | None:
 
 
 def compute_live_lesson_status(
-    lessons: list[dict[str, Any]],
+    lessons: Sequence[Mapping[str, Any]],
     target_date_iso: str,
     now_dt: datetime,
     *,
@@ -1618,7 +1624,7 @@ def compute_live_lesson_status(
     if not lessons or target_date_iso != now_dt.date().isoformat():
         return None
 
-    timed: list[tuple[int, int, dict[str, Any]]] = []
+    timed: list[tuple[int, int, Mapping[str, Any]]] = []
     untimed: list[int] = []
     for item in lessons:
         span = _parse_time_span_minutes(str(item.get("time") or ""))
@@ -1642,7 +1648,7 @@ def compute_live_lesson_status(
 
     norm_lang = normalize_lang(lang)
 
-    def _brief(item: dict[str, Any]) -> str:
+    def _brief(item: Mapping[str, Any]) -> str:
         subj = str(item.get("subject") or "")
         meta = lookup_subject_meta(subj, subj_map, lang=norm_lang)
         zh = str(meta.get("name") or "")
@@ -1738,7 +1744,7 @@ def _build_payload_with_cal(
     custom: str = "",
     now_dt: datetime | None = None,
     sync_banner: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> ConfiguredSchedule:
     current = _to_local_dt(now_dt)
     today = current.date()
     custom_q = (custom or "").strip()
@@ -2052,7 +2058,7 @@ def build_schedule_payload(
     mode: str = "next_school",
     custom: str = "",
     now_dt: datetime | None = None,
-) -> dict[str, Any]:
+) -> ConfiguredSchedule:
     """Backward-compatible single-JSON schedule payload builder."""
     mode_key = (mode or "next_school").strip().lower()
     if mode_key == "refresh" and not (custom or "").strip():
@@ -2069,13 +2075,13 @@ def build_schedule_payload(
     return _build_payload_with_cal(config, cal, mode=mode, custom=custom, now_dt=now_dt, sync_banner=None)
 
 
-def build_runtime_user_config(user: dict[str, Any], school: dict[str, Any] | None) -> dict[str, Any]:
+def build_runtime_user_config(user: UserProfile, school: School | None) -> dict[str, Any]:
     """Combine SQLite user and school records into a unified schedule config dictionary."""
     lang = normalize_lang(user.get("language"))
     bell = user.get("bell_schedule") or get_default_bell_schedule("hk_7p")
     subjects = merge_subject_metadata(user.get("subjects"))
-    off_cfg = dict((school or {}).get("offline_config") or {})
-    eff_cycle_len = (school or {}).get("cycle_length", 6)
+    off_cfg = dict((school.get("offline_config") if school else None) or {})
+    eff_cycle_len = (school.get("cycle_length", 6) if school else 6)
     if school and (
         off_cfg.get("cycle_length_placeholder")
         or off_cfg.get("directory_source") in ("ics_events", "web_calendar", "ics_events_only", "web_calendar_only")
@@ -2084,10 +2090,10 @@ def build_runtime_user_config(user: dict[str, Any], school: dict[str, Any] | Non
         off_cfg["cycle_length"] = eff_cycle_len
     return {
         "school": {
-            "school_key": (school or {}).get("school_key", ""),
-            "name": (school or {}).get("name") or tr(lang, "未設定學校", "School Not Set"),
-            "short_name": (school or {}).get("short_name") or (school or {}).get("name") or tr(lang, "學校", "School"),
-            "calendar_mode": (school or {}).get("calendar_mode", "offline"),
+            "school_key": (school.get("school_key", "") if school else ""),
+            "name": (school.get("name") if school else None) or tr(lang, "未設定學校", "School Not Set"),
+            "short_name": (school.get("short_name") if school else None) or (school.get("name") if school else None) or tr(lang, "學校", "School"),
+            "calendar_mode": (school.get("calendar_mode", "offline") if school else "offline"),
             "cycle_length": eff_cycle_len,
         },
         "student": {
@@ -2113,7 +2119,7 @@ def build_user_schedule_payload(
     custom: str = "",
     now_dt: datetime | None = None,
     track_metrics: bool = True,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
+) -> tuple[SchedulePayload, dict[str, Any] | None]:
     """
     Build structured schedule payload + runtime user_config for a Discord user in SQLite.
     Returns (payload, runtime_config). runtime_config is None if user has no profile yet.
@@ -2140,13 +2146,15 @@ def build_user_schedule_payload(
     if not user.get("school_key") and not has_lessons:
         return {"kind": "unconfigured", "language": normalize_lang(user.get("language"))}, None
 
-    school = db.get_school(user["school_key"]) if user.get("school_key") else None
+    school_key = user.get("school_key")
+    school = db.get_school(school_key) if school_key else None
     lang = normalize_lang(user.get("language"))
     mode_key = (mode or "next_school").strip().lower()
     custom_q = (custom or "").strip()
 
     has_live_ics = bool(school and ((school.get("cycle_ics_url") or "").strip() or (school.get("events_ics_url") or "").strip()))
     sync_banner: dict[str, Any] | None = None
+    cal: dict[str, Any]
     if school is None:
         cal = {
             "synced_at_ts": 0,

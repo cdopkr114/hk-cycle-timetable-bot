@@ -202,7 +202,8 @@ def save_calendar_ranges(
 ) -> bool:
     """Keep edits private and reject stale edits before forking or updating any school."""
     user = db.get_user(user_id)
-    school = db.get_school(user["school_key"]) if user and user.get("school_key") else None
+    school_key = user.get("school_key") if user else None
+    school = db.get_school(school_key) if school_key else None
     if not school or source != (editor_context(user), school.get("offline_config") or {}):
         return False
     off_cfg = dict(school.get("offline_config") or {})
