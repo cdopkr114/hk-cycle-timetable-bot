@@ -210,6 +210,44 @@ class ShareBotView(_SetupNavigation, discord.ui.View):
         await handle_ui_error(self.db, interaction, error, source="ShareBotView")
 
 
+def _classmate_invite(lang: str, code: str, install_url: str) -> tuple[str, discord.Embed]:
+    """Keep the entire invitation in copyable text and sender tips in the embed."""
+    if install_url:
+        content = tr(
+            lang,
+            "📅 HKTT 同班課表\n"
+            "➕ 安裝到個人帳號（已安裝可跳過）\n{url}\n"
+            "在 Discord 輸入 /setup →「輸分享碼」。若看到「分享更多」，先點進去。\n"
+            "貼上整段邀請或以下分享碼\n{code}",
+            "📅 HKTT Class Timetable\n"
+            "➕ Add to My Apps (skip if already installed)\n{url}\n"
+            "In Discord, run /setup → Share Code. If you see More, choose More → Redeem.\n"
+            "Paste this whole invitation or just the code below\n{code}",
+        ).format(url=install_url, code=code)
+        guide = tr(
+            lang,
+            "長按本訊息 → **複製文字**，把安裝連結、操作步驟和分享碼一起傳給同學。",
+            "Long-press this message → **Copy Text** to share the install link, steps and code together.",
+        )
+    else:
+        content = code
+        guide = tr(
+            lang,
+            "暫時無法取得安裝連結。已安裝的同學可在 `/setup` →「輸分享碼」貼上上方代碼。",
+            "Install link unavailable. Classmates with HKTT can paste the code in `/setup` → Share Code.",
+        )
+    tips = tr(
+        lang,
+        "分享碼不含你的個人選修與備註。需要全班自動同步更新？請用 `/class` 建立託管班別。",
+        "Your electives and personal notes stay private. Use `/class` for automatic class updates.",
+    )
+    return content, discord.Embed(
+        title=tr(lang, "🔗 同班分享碼已產生", "🔗 Class Share Code Ready"),
+        description=f"{guide}\n{tips}",
+        color=0x22C55E,
+    )
+
+
 class MoreMenuView(_OwnerScopedSubMenu):
     """Focused context-aware mobile hub for class share codes, sharing the bot, and account data deletion."""
 
@@ -307,38 +345,11 @@ class MoreMenuView(_OwnerScopedSubMenu):
                 ephemeral=True,
             )
             return
-        embed = discord.Embed(
-            title=tr(lang, f"🔗 同班 10 秒分享碼已產生：{code}", f"🔗 Classmate Share Code Ready: {code}"),
-            description=tr(
-                lang,
-                "**長按本訊息 → 點「複製文字」**，即可只複製上方純分享碼傳給同班同學（**不含你個人的選修或隱私**）！\n"
-                f"同學收到後敲 `/setup` → 點 **「🔗 輸分享碼」** 貼上 `{code}` 即可 10 秒套用。\n"
-                "💡 想之後改課表或颱風校準自動同步給全班？改用 **`/class`** 發布託管班別加入碼（`CLS-XXXXXX`）！",
-                "**Long-press this message → Copy Text** to copy ONLY the code above for your classmates (**never includes your personal electives or private info**).\n"
-                f"They can run `/setup` → **`🔗 Share Code`** and paste `{code}` to apply in 10 seconds!\n"
-                "💡 Want future timetable or typhoon calibration updates to auto-sync? Use **`/class`** to publish a managed class (`CLS-XXXXXX`)!",
-            ),
-            color=0x22C55E,
+        links = build_bot_share_links(resolve_interaction_client_id(interaction))
+        content, embed = _classmate_invite(lang, code, links["user_install_url"])
+        await interaction.response.send_message(
+            content=content, embed=embed, ephemeral=not is_bot_dm(interaction),
         )
-        install_links = build_bot_share_links(resolve_interaction_client_id(interaction))
-        install_view: discord.ui.View | None = None
-        if install_links["user_install_url"]:
-            install_view = discord.ui.View(timeout=None)
-            install_view.add_item(
-                discord.ui.Button(
-                    label=tr(lang, "➕ 同學未裝機器人？點此 1 秒安裝", "➕ Classmate new? Install Bot"),
-                    style=discord.ButtonStyle.link,
-                    url=install_links["user_install_url"],
-                )
-            )
-        send_kwargs: dict[str, Any] = {
-            "content": code,
-            "embed": embed,
-            "ephemeral": (not is_bot_dm(interaction)),
-        }
-        if install_view is not None:
-            send_kwargs["view"] = install_view
-        await interaction.response.send_message(**send_kwargs)
 
     async def _on_export_backup(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)

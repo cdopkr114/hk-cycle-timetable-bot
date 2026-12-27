@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from typing import Any
 
@@ -211,6 +212,21 @@ class ElectivePickerView(_SetupNavigation, discord.ui.View):
         await handle_ui_error(self.db, interaction, error, source="ElectivePickerView")
 
 
+def _read_share_code(value: str) -> str | None:
+    """Accept bare codes or one HKTT invitation, never guess from arbitrary text."""
+    text = value.strip()
+    lines = text.splitlines()
+    if len(lines) <= 1:
+        return text
+    # Invitations end with a standalone HK code. Never join a managed class
+    # from a forwarded message or pick one of several pasted codes.
+    code = lines[-1].strip().upper()
+    codes = re.findall(r"\b(?:HK|CLS)-[A-Z0-9]{6}\b", text.upper(), re.ASCII)
+    if lines[0].startswith("📅 HKTT ") and code.startswith("HK-") and codes == [code]:
+        return code
+    return None
+
+
 class ShareCodeRedeemModal(_ProfileChangeModal):
     def __init__(
         self,
@@ -227,19 +243,27 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
 
         self.code_input = discord.ui.TextInput(
             placeholder=tr(lang, "例如：HK-7F3K9A 或 CLS-7F3K9A", "e.g. HK-7F3K9A or CLS-7F3K9A"),
+            style=discord.TextStyle.paragraph,
             required=True,
-            max_length=20,
+            max_length=2000,
         )
         self.add_item(
             discord.ui.Label(
-                text=tr(lang, "貼上同班同學分享給你的代碼", "Paste the share code from your classmate")[:45],
+                text=tr(lang, "貼上分享碼、班別加入碼或整段 HKTT 邀請", "Paste a code or the full HKTT invitation"),
                 component=self.code_input,
             )
         )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
-        raw_code = self.code_input.value.strip()
+        raw_code = _read_share_code(self.code_input.value)
+        if raw_code is None:
+            await interaction.response.send_message(
+                tr(lang, "請只貼上一個分享碼、班別加入碼或一段完整的 HKTT 邀請。",
+                   "Paste a single code or one complete HKTT invitation."),
+                ephemeral=True,
+            )
+            return
         if raw_code.upper().startswith("CLS-"):
             from class_sync_service import join_managed_class
 
