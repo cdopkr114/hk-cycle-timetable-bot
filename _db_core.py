@@ -176,6 +176,7 @@ class StoredRows:
             "day_tips": _json_loads(row["day_tips_json"], {}),
             "calibration": _decode_calibration(row["calibration_json"]),
             "dm_push_enabled": bool(row["dm_push_enabled"]),
+            "dm_delivery_paused": bool(row["dm_delivery_paused"]),
             "dm_push_time": row["dm_push_time"] or "21:00",
             "dm_last_pushed_date": row["dm_last_pushed_date"] or "",
             "language": normalize_lang(row["language"]) if "language" in row.keys() else "zh-Hant",

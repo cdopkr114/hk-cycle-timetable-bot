@@ -37,7 +37,7 @@ from timetable_service import (
     can_try_demo,
     load_example_template,
 )
-from ui_embeds import build_setup_dashboard_embed, build_timetable_embed
+from ui_embeds import build_setup_dashboard_embed, build_timetable_embed, reminder_status, static_dm_card
 from ui_setup_common import (
     _OwnerScopedSubMenu,
     SetupDependencies,
@@ -300,8 +300,8 @@ class DmPushSettingsView(discord.ui.View):
             if skip_tonight:
                 extra_note = tr(
                     lang,
-                    f"\n💡 今晚 `{updated['dm_push_time']}` 時段已過，將自明晚起自動推送；如需立即預覽可點「🧪 立即試發一次私訊」。",
-                    f"\n💡 Tonight's `{updated['dm_push_time']}` slot has passed — pushes start tomorrow night (tap `🧪 Send Test DM` to preview now).",
+                    f"\n💡 今晚 `{updated['dm_push_time']}` 時段已過，下一個可推送時段從明晚起算；如需立即預覽可點「🧪 立即試發一次私訊」。",
+                    f"\n💡 Tonight's `{updated['dm_push_time']}` slot has passed — next eligible slot is tomorrow night (tap `🧪 Send Test DM` to preview now).",
                 )
             if not updated.get("school_key") or self.db.get_school(updated["school_key"]) is None:
                 extra_note += tr(
@@ -309,11 +309,7 @@ class DmPushSettingsView(discord.ui.View):
                     "\n⚠️ 你目前尚未綁定學校校曆，請返回主頁點「📅 校曆設定」，每晚推送才能辨識明天是 Day 幾哦！",
                     "\n⚠️ No school calendar bound yet — tap Home → `📅 Calendar` so nightly pushes know tomorrow's Day!",
                 )
-        state_txt = (
-            tr(lang, f"已開啟（每晚 `{updated['dm_push_time']}` HKT）", f"Enabled (nightly at `{updated['dm_push_time']}` HKT)")
-            if next_state
-            else tr(lang, "已關閉", "Disabled")
-        )
+        state_txt = reminder_status(updated, lang)
         await interaction.response.edit_message(
             content=tr(
                 lang,
@@ -350,14 +346,14 @@ class DmPushSettingsView(discord.ui.View):
         if skip_tonight:
             note = tr(
                 lang,
-                f"（今晚 `{chosen}` 時段已過，將自明晚起自動推送；如需立即查看可點「🧪 立即試發一次私訊」）",
-                f" (tonight's `{chosen}` slot has passed — starts tomorrow night; tap `🧪 Send Test DM` to preview)",
+                f"（今晚 `{chosen}` 時段已過，下一個可推送時段從明晚起算；如需立即查看可點「🧪 立即試發一次私訊」）",
+                f" (tonight's `{chosen}` slot has passed — next eligible slot is tomorrow night; tap `🧪 Send Test DM` to preview)",
             )
         else:
             note = tr(
                 lang,
-                "（今晚就會按新時間推送；建議先點「🧪 立即試發一次私訊」確認 Discord 隱私允許收信）",
-                " (will push tonight at the new time; tap `🧪 Send Test DM` to verify your Discord DM settings)",
+                "（已綁定校曆且明天上課時才會推送；建議先點「🧪 立即試發一次私訊」確認 Discord 隱私允許收信）",
+                " (sent only with a calendar before school days; tap `🧪 Send Test DM` to verify your Discord DM settings)",
             )
         await interaction.response.edit_message(
             content=tr(
@@ -399,7 +395,7 @@ class DmPushSettingsView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        embed = build_timetable_embed(payload, runtime_cfg)
+        embed = static_dm_card(build_timetable_embed(payload, runtime_cfg), payload, lang)
         try:
             await interaction.user.send(
                 content=tr(lang, "🔔 **試發測試：次日課表自動提醒**", "🔔 **Test DM: Next School Day Timetable**"),
@@ -646,13 +642,7 @@ class PersonalMenuView(_OwnerScopedSubMenu):
     async def _on_dm_push(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
-        cur_time = (user or {}).get("dm_push_time") or "21:00"
-        enabled = bool(user and user.get("dm_push_enabled"))
-        status_s = (
-            tr(lang, f"開啟（{cur_time} HKT）", f"Enabled ({cur_time} HKT)")
-            if enabled
-            else tr(lang, "關閉", "Off")
-        )
+        status_s = reminder_status(user, lang)
         await interaction.response.edit_message(
             content=tr(
                 lang,
@@ -833,13 +823,7 @@ class SetupDashboardView(discord.ui.View):
     async def _on_open_dm_direct(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
-        cur_time = (user or {}).get("dm_push_time") or "21:00"
-        enabled = bool(user and user.get("dm_push_enabled"))
-        status_s = (
-            tr(lang, f"開啟（{cur_time} HKT）", f"Enabled ({cur_time} HKT)")
-            if enabled
-            else tr(lang, "關閉", "Off")
-        )
+        status_s = reminder_status(user, lang)
         await interaction.response.edit_message(
             content=tr(
                 lang,

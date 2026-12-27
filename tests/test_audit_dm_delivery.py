@@ -44,6 +44,20 @@ class TimetableDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.db.update_user_dm_push("701", enabled=True)
         result = await self.client.dispatch_due_dm_pushes(NOW)
         self.assertEqual(result["sent"], 1)
+        message = self.receiver.send.await_args.kwargs
+        self.assertIn("/setup", message["embed"].description)
+        self.assertIn("/timetable", message["embed"].footer.text)
+        self.assertNotIn("明天的課表來啦", message["content"])
+
+    async def test_paused_reason_survives_reload_until_reenabled(self):
+        from notification_service import record_unsent_dm
+        from ui_embeds import build_setup_dashboard_embed
+        self.db.upsert_user(701, language="en")
+        user = self.db.update_user_dm_push(701, enabled=True)
+        self.assertIn("Waiting for calendar", build_setup_dashboard_embed(user, None).description)
+        self.assertTrue(record_unsent_dm(self.db, user, "2026-12-07", disable=True))
+        self.assertIn("Paused", build_setup_dashboard_embed(self.db.get_user(701), None).description)
+        self.assertFalse(self.db.update_user_dm_push(701, enabled=True)["dm_delivery_paused"])
 
     async def test_empty_local_copy_can_lazy_sync_before_dispatch(self):
         cls = self.publish(2, "NEWCLASS")

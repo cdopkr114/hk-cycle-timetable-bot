@@ -117,7 +117,7 @@ def record_unsent_dm(
         if db.get_user(uid) != profile:
             return False
         if disable:
-            db.update_user_dm_push(uid, enabled=False)
+            db.update_user_dm_push(uid, enabled=False, delivery_failed=True)
         else:
             db.mark_dm_pushed(uid, target_date)
         return True

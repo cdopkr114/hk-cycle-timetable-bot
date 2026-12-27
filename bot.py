@@ -35,7 +35,7 @@ from schedule_engine import (
     sync_school_calendar,
 )
 from ui_class_admin import ClassAdminDashboardView, resolve_class_console_state
-from ui_embeds import build_public_schedule, build_class_admin_embed, build_setup_dashboard_embed, build_timetable_embed
+from ui_embeds import static_dm_card, build_public_schedule, build_class_admin_embed, build_setup_dashboard_embed, build_timetable_embed
 from ui_setup import (
     CalibrationModal,
     CalibrationView,
@@ -1388,8 +1388,11 @@ class TimetableBotClient(discord.Client):
                     break
                 embed = build_timetable_embed(payload, runtime_cfg)
                 user_lang = normalize_lang((runtime_cfg or {}).get("language") or fresh.get("language"))
+                info = payload.get("info") or {}
+                embed = static_dm_card(embed, payload, user_lang)
                 await discord_user.send(
-                    content=tr(
+                    content=tr(user_lang, "🌙 **上課提醒：尚缺課表資料**", "🌙 **School reminder: lessons missing**")
+                    if info.get("cycle_day") and not info.get("lessons") else tr(
                         user_lang,
                         "🌙 **每晚課表小提醒：今天的課表來啦！**" if late else "🌙 **每晚課表小提醒：明天的課表來啦！**",
                         "🌙 **Nightly Timetable Reminder: Today's classes are ready!**" if late

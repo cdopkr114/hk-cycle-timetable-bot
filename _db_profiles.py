@@ -264,6 +264,7 @@ class ProfileStore(StoredRows):
         *,
         enabled: bool,
         push_time: str | None = None,
+        delivery_failed: bool = False,
     ) -> UserProfile | None:
         uid = str(discord_user_id)
         if push_time is not None:
@@ -281,12 +282,12 @@ class ProfileStore(StoredRows):
             self._conn.execute(
                 """
                 UPDATE users
-                SET dm_push_enabled = ?,
+                SET dm_push_enabled = ?, dm_delivery_paused = ?,
                     dm_push_time = ?,
                     updated_at = ?
                 WHERE discord_user_id = ?
                 """,
-                (1 if enabled else 0, next_time, _utc_now_iso(), uid),
+                (int(enabled), int(not enabled and delivery_failed), next_time, _utc_now_iso(), uid),
             )
             return self.get_user(uid)
 

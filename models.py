@@ -57,6 +57,7 @@ class UserProfile(TypedDict):
     day_tips: dict[str, str]
     calibration: dict[str, Any] | None
     dm_push_enabled: bool
+    dm_delivery_paused: bool
     dm_push_time: str
     dm_last_pushed_date: str
     language: str

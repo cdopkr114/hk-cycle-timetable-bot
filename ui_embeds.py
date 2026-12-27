@@ -264,6 +264,42 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
     return card
 
 
+def static_dm_card(embed: discord.Embed, payload: dict[str, Any], lang: str) -> discord.Embed:
+    """DMs have no buttons. Never imply that an incomplete timetable is a day off."""
+    info = payload.get("info") or {}
+    day = info.get("cycle_label") or f"Day {info.get('cycle_day')}"
+    if info.get("cycle_day") and not info.get("lessons"):
+        embed = discord.Embed(
+            title=tr(lang, f"📚 {day} 是上課日", f"📚 {day} is a school day"),
+            description=tr(lang, "尚未匯入這天的課表，請到 `/setup` → 更新課表補齊，或向班別管理員查詢。",
+                           "This day's lessons are missing. Use `/setup` → Update TT or ask your class manager."),
+            color=0xEAB308,
+        )
+    elif payload.get("calendar_mode") == "timetable_only":
+        embed.description = tr(lang, "請先用 `/setup` 綁定校曆，才能接收每晚提醒。",
+                              "Add a calendar in `/setup` to receive nightly reminders.")
+    elif not info.get("lessons") and payload.get("kind") == "single":
+        embed.clear_fields()
+        embed.description = tr(lang, "暫無可顯示的課節，請用 `/timetable` 查看校曆。",
+                              "No lessons to display. Check your calendar with `/timetable`.")
+    date = info.get("date")
+    embed.set_footer(text=(f"📅 {date} · " if date else "") +
+                     tr(lang, "輸入 /timetable 切換日期", "Use /timetable to change dates"))
+    return _enforce_embed_budget(embed)
+
+
+def reminder_status(user: dict[str, Any] | None, lang: str) -> str:
+    if user and user.get("dm_delivery_paused"):
+        return tr(lang, "私訊無法送達，已暫停。請檢查 Discord 私訊權限，再開啟並試發。",
+                  "Paused after DM delivery failed. Check Discord permissions, re-enable and send a test DM.")
+    if not user or not user.get("dm_push_enabled"):
+        return tr(lang, "未開啟", "Off")
+    time = user.get("dm_push_time") or "21:00"
+    if not user.get("school_key"):
+        return tr(lang, f"待綁定校曆（{time} HKT）", f"Waiting for calendar ({time} HKT)")
+    return tr(lang, f"已開啟（上課前一晚 {time} HKT）", f"On ({time} HKT before school days)")
+
+
 def _welcome_card(lang: str) -> discord.Embed:
     embed = discord.Embed(
         title=tr(lang, "📅 歡迎使用香港中小學課表機器人！", "📅 Welcome to HK Primary & Secondary Timetable Bot!"),
@@ -942,15 +978,7 @@ def build_setup_dashboard_embed(
             )
         ),
         f"{'🔔' if has_dm else '🔕'} **" + tr(lang, "4. 每晚私訊推送", "4. Nightly DM Reminder") + "**" + (": " if lang == "en" else "：")
-        + (
-            tr(
-                lang,
-                f"已開啟（每晚 `{_clamp(user.get('dm_push_time', '21:00'), 10)}` HKT 提醒，週末假期自動靜音）",
-                f"ON (`{_clamp(user.get('dm_push_time', '21:00'), 10)}` HKT · quiet on weekends/holidays)",
-            )
-            if (user and has_dm)
-            else tr(lang, "未開啟（可一鍵啟用次日課表自動提醒）", "OFF (auto-DM next school day's timetable)")
-        ),
+        + reminder_status(user, lang),
         f"🌐 **" + tr(lang, "介面語言", "Language") + "**" + (": " if lang == "en" else "：") + f"`{lang_label}`",
     ]
 
