@@ -35,12 +35,14 @@ bot → ui_setup → _ui_calendar_menu → _ui_calendar_forms
 ui_setup_editors、ui_setup_library → ui_setup
 设置视图 → ui_setup_common → profile_guard → db
 设置视图 → timetable_service → class_sync_service → calendar_rules
+校历表单 → calendar_service → profile_guard
+提醒设置、bot → notification_service → profile_guard
 schedule_engine → class_sync_service
                 → calendar_rules
 db → _db_schools、_db_profiles、_db_classes → _db_core
 ```
 
-这张图只列出主要导入。设置视图由 `ui_setup` 统一绑定主页、课表菜单和外部调用。业务代码从 `ui_setup` 引用完整视图，原来的编辑器和校历库导入路径仍可用。`_ui_*` 文件是内部实现，不能单独用作应用入口。
+这张图只列出主要导入。`ui_setup` 在创建公开视图时提供冻结的 `SetupDependencies` 实例，子视图沿用同一组导航目标、时钟、PDF 解析器和校历接口。业务代码从 `ui_setup` 引用完整视图，原来的编辑器和校历库导入路径仍可用。`_ui_*` 文件是内部实现，不能单独用作应用入口。
 
 数据库调用方继续构造 `db.TimetableDB`。连接、建表、事务及备份由 `SQLiteStore` 管理，学校、档案、班别操作共享同一个连接。跨表的校历采用、分享码与删档保留在 `TimetableDB`。独立备份继续使用 `bot_ctl.sh backup`，脚本调用 `db.py backup` 后仅加载连接与备份所需的代码。
 
@@ -50,3 +52,17 @@ db → _db_schools、_db_profiles、_db_classes → _db_core
 - `tests/test_setup_navigation.py` 检查主页返回、课表菜单、语言和用户上下文。
 - `tests/test_storage_composition.py` 在一次事务中写入学校、用户和班别，主动中断，确认所有写入一起回滚且下一次写入正常。
 - 使用 `python -m unittest discover -s tests` 在 Python 3.11、3.12 分别验收。覆盖率属于主进程语句覆盖率，独立备份子进程由运维脚本测试直接验证。
+
+## 设置与服务边界
+
+- 使用原有公开构造函数即可获得默认依赖。测试可用 `dataclasses.replace(DEFAULT_SETUP, local_now=...)` 替换单个会话的时钟，再通过 `setup=` 传给视图。新增子视图时在 `ui_setup._SCREEN_TYPES` 中登记对应的公开类型。
+- 官网探测在数据库事务外完成。`calendar_service` 在同一事务中复核表单版本并保存校历，负责共享校历的私有副本、快照发布与采用。发布后无法采用时会回滚。
+- `notification_service` 负责提醒版本、推送时段和回执规则。官网刷新失败且没有可用循环日时保留重试机会，明确空课日跳过并记账。Discord 的发送、限流和取消处理留在 Bot 中。
+
+## 渐进式类型检查
+
+在开发虚拟环境中安装 `python -m pip install -r requirements.txt -r requirements-dev.txt`，然后运行 `python -m mypy`。CI 会按 Python 版本分别运行检查。生产环境继续只安装 `requirements.txt`。
+
+`models.py` 描述数据库解码结果、课节、校历事件和排课输出。通过 `kind` 区分未配置、错误、整周、循环日和单日结果。类型声明不改变运行时的字典，也不替代外部输入校验。
+
+首次纳入检查的模块列在 `mypy.ini`。检查器读取其余模块的接口，暂不报告那些文件内部的诊断。新增检查范围时应先解决对应模块的类型问题。运行 `tests/test_models.py` 对应的单元测试可以核对实际输出键与模型声明。

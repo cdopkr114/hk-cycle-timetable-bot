@@ -1,5 +1,7 @@
 """An injected clock and navigation targets stay local to one settings flow."""
 
+import ast
+from pathlib import Path
 import unittest
 from dataclasses import replace
 from datetime import datetime
@@ -7,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from db import CooldownManager, TimetableDB
+import ui_setup
 from ui_setup import DEFAULT_SETUP, CalendarMenuView, OfflineCalendarModal, SetupDashboardView
 
 
@@ -34,3 +37,18 @@ class SetupDependencyTests(unittest.IsolatedAsyncioTestCase):
         await other._go_home(inter)
         self.assertIs(response.edit_message.await_args.kwargs["view"].setup, DEFAULT_SETUP)
         destination.assert_called_once()
+
+
+class SetupRouteTests(unittest.TestCase):
+    def test_child_destinations_are_wired_to_their_public_types(self):
+        for path in Path(ui_setup.__file__).parent.glob("_ui_*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                if node.func.attr == "_open":
+                    with self.subTest(module=path.name, line=node.lineno):
+                        self.assertIsInstance(node.args[0], ast.Name)
+                        name = node.args[0].id
+                        implementation = getattr(getattr(ui_setup, path.stem), name)
+                        self.assertIs(ui_setup._SCREEN_TYPES[implementation], getattr(ui_setup, name))

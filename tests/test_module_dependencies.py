@@ -27,7 +27,8 @@ class ModuleDependencies(unittest.TestCase):
 
     def test_rendering_and_services_keep_their_boundaries(self):
         self.assertNotIn("db", self.dependencies["ui_embeds"])
-        core = {"schedule_engine", "class_sync_service", "profile_guard", "timetable_service", "db"}
+        core = {"schedule_engine", "profile_guard", "calendar_rules", "models", "db"}
+        core.update(name for name in self.dependencies if name.endswith("_service"))
         core.update(name for name in self.dependencies if name.startswith("_db_"))
         for name in sorted(core):
             with self.subTest(module=name):

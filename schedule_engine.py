@@ -2081,7 +2081,9 @@ def build_runtime_user_config(user: UserProfile, school: School | None) -> dict[
     bell = user.get("bell_schedule") or get_default_bell_schedule("hk_7p")
     subjects = merge_subject_metadata(user.get("subjects"))
     off_cfg = dict((school.get("offline_config") if school else None) or {})
-    eff_cycle_len = (school.get("cycle_length", 6) if school else 6)
+    eff_cycle_len = school.get("cycle_length", 6) if school else 6
+    school_name = school.get("name") if school else None
+    short_name = school.get("short_name") if school else None
     if school and (
         off_cfg.get("cycle_length_placeholder")
         or off_cfg.get("directory_source") in ("ics_events", "web_calendar", "ics_events_only", "web_calendar_only")
@@ -2091,8 +2093,8 @@ def build_runtime_user_config(user: UserProfile, school: School | None) -> dict[
     return {
         "school": {
             "school_key": (school.get("school_key", "") if school else ""),
-            "name": (school.get("name") if school else None) or tr(lang, "未設定學校", "School Not Set"),
-            "short_name": (school.get("short_name") if school else None) or (school.get("name") if school else None) or tr(lang, "學校", "School"),
+            "name": school_name or tr(lang, "未設定學校", "School Not Set"),
+            "short_name": short_name or school_name or tr(lang, "學校", "School"),
             "calendar_mode": (school.get("calendar_mode", "offline") if school else "offline"),
             "cycle_length": eff_cycle_len,
         },
