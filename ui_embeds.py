@@ -751,23 +751,23 @@ def _add_empty_day(
     embed: discord.Embed, info: dict[str, Any], cfg: dict[str, Any], needs_calibration: bool, lang: str,
 ) -> None:
     if info["is_holiday"]:
-        rest_msg = tr(lang, "🛏️ 今天是假期，無需按課表上課。", "🛏️ It's a holiday — no classes today!")
+        rest_msg = tr(lang, "🛏️ 當天是假期，無需按課表上課。", "🛏️ It's a holiday — no classes scheduled.")
     elif info["is_exam"]:
-        rest_msg = tr(lang, "📝 今天是考試日程，請按考卷時間表應考。", "📝 Exam schedule today — please follow your exam timetable.")
+        rest_msg = tr(lang, "📝 當天是考試日程，請按考卷時間表應考。", "📝 Exam day — please follow your exam timetable.")
     elif info["is_weekend"] and info["events"]:
         rest_msg = tr(
             lang,
-            "🟢 今天是週末無常規課表（上方為公開校曆活動記錄，請依學校通告為準）。",
+            "🟢 當天是週末無常規課表（上方為公開校曆活動記錄，請依學校通告為準）。",
             "🟢 Weekend — no regular classes (see school event notes above).",
         )
     elif info["events"]:
         rest_msg = tr(
             lang,
-            "🎒 今天是校園特別活動日，無常規課表，請留意班主任通知。",
+            "🎒 當天是校園特別活動日，無常規課表，請留意班主任通知。",
             "🎒 Special school event day — no regular classes. Check teacher notices.",
         )
     elif info["is_weekend"]:
-        rest_msg = tr(lang, "🟢 今天是週末，好好休息！", "🟢 Happy weekend — enjoy your rest!")
+        rest_msg = tr(lang, "🟢 當天是週末，好好休息！", "🟢 Happy weekend — enjoy your rest!")
     elif info["cycle_day"] and not (cfg.get("cycle_days")):
         rest_msg = tr(
             lang,
@@ -794,7 +794,7 @@ def _add_empty_day(
                 "暫無常規課表，可點 `🔎 查日期` 查固定課表，或用 `🌀 校準` 設定基準日。",
                 "No regular lessons listed. Tap `🔎 Lookup` or `🌀 Calibrate` below.",
             )
-    _add_clamped_field(embed, name=tr(lang, "🗓️ 今日安排", "🗓️ Today's Schedule"), value=rest_msg, inline=False)
+    _add_clamped_field(embed, name=tr(lang, "🗓️ 當日安排", "🗓️ Schedule"), value=rest_msg, inline=False)
 
 
 def build_setup_dashboard_embed(

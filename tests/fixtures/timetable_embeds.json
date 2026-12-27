@@ -154,7 +154,7 @@
     "fields": [
       {
         "inline": false,
-        "name": "🗓️ 今日安排",
+        "name": "🗓️ 當日安排",
         "value": "請點下方 **「🌀 校準」** 設定今天是 Day 幾（或 Week A/B），馬上開始自動推算；也可點 `🔎 查日期` 輸入 `Day 1` 先預覽課表。"
       }
     ],
@@ -319,7 +319,7 @@
     "fields": [
       {
         "inline": false,
-        "name": "🗓️ 今日安排",
+        "name": "🗓️ 当日安排",
         "value": "请点下方 **「🌀 校准」** 设置今天是 Day 几（或 Week A/B），马上开始自动推算；也可点 `🔎 查日期` 输入 `Day 1` 先预览课表。"
       }
     ],
@@ -484,7 +484,7 @@
     "fields": [
       {
         "inline": false,
-        "name": "🗓️ Today's Schedule",
+        "name": "🗓️ Schedule",
         "value": "Tap **`🌀 Calibrate`** below to set today's Day X (or Week A/B), or tap `🔎 Lookup` and enter `Day 1` to preview."
       }
     ],
@@ -504,8 +504,8 @@
     "fields": [
       {
         "inline": false,
-        "name": "🗓️ 今日安排",
-        "value": "🛏️ 今天是假期，無需按課表上課。"
+        "name": "🗓️ 當日安排",
+        "value": "🛏️ 當天是假期，無需按課表上課。"
       }
     ],
     "flags": 0,
@@ -524,8 +524,8 @@
     "fields": [
       {
         "inline": false,
-        "name": "🗓️ 今日安排",
-        "value": "📝 今天是考試日程，請按考卷時間表應考。"
+        "name": "🗓️ 當日安排",
+        "value": "📝 當天是考試日程，請按考卷時間表應考。"
       }
     ],
     "flags": 0,
@@ -544,8 +544,8 @@
     "fields": [
       {
         "inline": false,
-        "name": "🗓️ 今日安排",
-        "value": "🟢 今天是週末無常規課表（上方為公開校曆活動記錄，請依學校通告為準）。"
+        "name": "🗓️ 當日安排",
+        "value": "🟢 當天是週末無常規課表（上方為公開校曆活動記錄，請依學校通告為準）。"
       }
     ],
     "flags": 0,
@@ -594,7 +594,7 @@
     "fields": [
       {
         "inline": false,
-        "name": "🗓️ 今日安排",
+        "name": "🗓️ 當日安排",
         "value": "📄 尚未匯入個人課表，請輸入 `/setup` 點「📄 上傳 PDF」或「📋 AI Prompt」匯入！"
       },
       {

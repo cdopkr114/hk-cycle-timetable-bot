@@ -22,6 +22,28 @@ from ui_setup_common import (
 from ui_setup_common import _localize_modal_err
 
 
+def _calendar_options(
+    value: str, dates: str, lang: str,
+) -> tuple[bool, list[dict[str, str]], list[dict[str, str]]]:
+    choice = value.strip().casefold()
+    use_hk = choice in {"是", "y", "yes", "true", "1", "對", "对"}
+    if not use_hk and choice not in {"否", "不", "n", "no", "false", "0"}:
+        raise ValueError(tr(lang, "公眾假期請填「是」或「否」。", "Enter Yes or No for public holidays."))
+    holidays, exams = [], []
+    for entry in parse_date_ranges_text(dates, default_label=tr(lang, "學校假期", "School Holiday"), strict=True):
+        label = entry["label"].strip()
+        if re.fullmatch(r"(?:考[試试][日周週期]?|exams?|exam (?:day|week|period))", label, re.I):
+            exams.append(entry)
+        elif re.search(r"考[試试]|測驗|测验|\bexams?\b", label, re.I):
+            raise ValueError(tr(lang, "請在考試日期後只填「考試」，其他假期請分開填。",
+                                "Use just 'Exam' after an exam date. Enter holidays separately."))
+        else:
+            holidays.append(entry)
+    if any(h["start"] <= e["end"] and e["start"] <= h["end"] for h in holidays for e in exams):
+        raise ValueError(tr(lang, "考試與假期日期重疊，請分開填寫。", "Exam and holiday dates overlap."))
+    return use_hk, holidays, exams
+
+
 class OfflineCalendarModal(_ProfileChangeModal):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
@@ -60,8 +82,8 @@ class OfflineCalendarModal(_ProfileChangeModal):
         self.custom_holidays = discord.ui.TextInput(
             placeholder=tr(
                 lang,
-                "例如：2026-12-21..2027-01-01 聖誕假期, 2027-02-02 旅行日",
-                "e.g. 2026-12-21..2027-01-01 Christmas, 2027-02-02 School Picnic",
+                "例如：2026-12-10..2026-12-15 考試, 2026-12-25 假期",
+                "e.g. 2026-12-10..2026-12-15 Exam, 2026-12-25 Holiday",
             ),
             style=discord.TextStyle.paragraph,
             required=False,
@@ -88,7 +110,7 @@ class OfflineCalendarModal(_ProfileChangeModal):
         )
         self.add_item(
             discord.ui.Label(
-                text=tr(lang, "額外學校假期／考試日（選填，逗號分隔）", "Extra School Holidays (Optional)")[:45],
+                text=tr(lang, "假期／考試（考試日期後加「考試」）", "Holidays / exams (append Exam for exams)")[:45],
                 component=self.custom_holidays,
             )
         )
@@ -132,10 +154,8 @@ class OfflineCalendarModal(_ProfileChangeModal):
                     tr(lang, f"基準 Day 必須介於 1 到 {c_len} 之間。", f"Anchor Day must be between 1 and {c_len}.")
                 )
 
-            holidays_list = parse_date_ranges_text(
-                self.custom_holidays.value,
-                default_label=tr(lang, "學校假期", "School Holiday"),
-                strict=True,
+            use_hk, holidays_list, exams = _calendar_options(
+                self.hk_holidays.value, self.custom_holidays.value, lang,
             )
         except ValueError as err:
             err_l = _localize_modal_err(str(err), lang)
@@ -145,12 +165,11 @@ class OfflineCalendarModal(_ProfileChangeModal):
             )
             return
 
-        use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
         try:
             bind_local_calendar(
                 self.db, self.user_id, self._revision,
-                name=s_name, mode="offline", use_hk_holidays=use_hk, holidays=holidays_list,
+                name=s_name, mode="offline", use_hk_holidays=use_hk, holidays=holidays_list, exams=exams,
                 cycle_length=c_len, anchor_date=anchor_d, anchor_day=anchor_day,
             )
         except StaleProfileError:
@@ -163,7 +182,8 @@ class OfflineCalendarModal(_ProfileChangeModal):
                 lang,
                 f"✅ **離線循環周已設定完成！**（{s_name} · Day 1–{c_len} · 基準 `{anchor_d} = Day {anchor_day}`）",
                 f"✅ **Offline Cycle Calendar saved!** ({s_name} · Day 1–{c_len} · Anchor `{anchor_d} = Day {anchor_day}`)",
-            ),
+            ) + tr(lang, f"\n公眾假期 {'✓' if use_hk else '✗'} · 額外假期 {len(holidays_list)} 段 · 考試 {len(exams)} 段",
+                   f"\nPublic holidays {'on' if use_hk else 'off'} · {len(holidays_list)} extra holiday ranges · {len(exams)} exam ranges"),
             embed=embed,
             view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
@@ -205,8 +225,8 @@ class OddEvenCalendarModal(_ProfileChangeModal):
         self.custom_holidays = discord.ui.TextInput(
             placeholder=tr(
                 lang,
-                "例如：2026-12-21..2027-01-01 聖誕假期",
-                "e.g. 2026-12-21..2027-01-01 Christmas Holiday",
+                "例如：2026-12-10..2026-12-15 考試, 2026-12-25 假期",
+                "e.g. 2026-12-10..2026-12-15 Exam, 2026-12-25 Holiday",
             ),
             style=discord.TextStyle.paragraph,
             required=False,
@@ -227,7 +247,7 @@ class OddEvenCalendarModal(_ProfileChangeModal):
         )
         self.add_item(
             discord.ui.Label(
-                text=tr(lang, "額外學校假期／考試日（選填，逗號分隔）", "Extra School Holidays (Optional)")[:45],
+                text=tr(lang, "假期／考試（考試日期後加「考試」）", "Holidays / exams (append Exam for exams)")[:45],
                 component=self.custom_holidays,
             )
         )
@@ -248,10 +268,8 @@ class OddEvenCalendarModal(_ProfileChangeModal):
                 anchor_d = self.setup.local_now().date().isoformat()
                 anchor_week = normalize_week_parity(raw_anchor)
 
-            holidays_list = parse_date_ranges_text(
-                self.custom_holidays.value,
-                default_label=tr(lang, "學校假期", "School Holiday"),
-                strict=True,
+            use_hk, holidays_list, exams = _calendar_options(
+                self.hk_holidays.value, self.custom_holidays.value, lang,
             )
         except ValueError as err:
             err_l = _localize_modal_err(str(err), lang)
@@ -261,12 +279,11 @@ class OddEvenCalendarModal(_ProfileChangeModal):
             )
             return
 
-        use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
         try:
             bind_local_calendar(
                 self.db, self.user_id, self._revision,
-                name=s_name, mode="odd_even", use_hk_holidays=use_hk, holidays=holidays_list,
+                name=s_name, mode="odd_even", use_hk_holidays=use_hk, holidays=holidays_list, exams=exams,
                 cycle_length=10, anchor_date=anchor_d, anchor_week=anchor_week,
             )
         except StaleProfileError:
@@ -281,7 +298,8 @@ class OddEvenCalendarModal(_ProfileChangeModal):
                 "💡 匯入課表時請以 **Week A = `1–5`（週一至五）**、**Week B = `6–10`（週一至五）** 填寫節次即可。",
                 f"✅ **Fixed Odd/Even Week saved!** ({s_name} · Anchor `{anchor_d} = Week {anchor_week}` · holidays do not shift)\n"
                 "💡 When importing, map **Week A Mon–Fri to `1–5`** and **Week B Mon–Fri to `6–10`**.",
-            ),
+            ) + tr(lang, f"\n公眾假期 {'✓' if use_hk else '✗'} · 額外假期 {len(holidays_list)} 段 · 考試 {len(exams)} 段",
+                   f"\nPublic holidays {'on' if use_hk else 'off'} · {len(holidays_list)} extra holiday ranges · {len(exams)} exam ranges"),
             embed=embed,
             view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
@@ -314,8 +332,8 @@ class WeeklyCalendarModal(_ProfileChangeModal):
             style=discord.TextStyle.paragraph,
             placeholder=tr(
                 lang,
-                "例如：2026-12-21..2027-01-01 聖誕假期, 2027-02-02 學校旅行",
-                "e.g. 2026-12-21..2027-01-01 Christmas, 2027-02-02 School Picnic",
+                "例如：2026-12-10..2026-12-15 考試, 2026-12-25 假期",
+                "e.g. 2026-12-10..2026-12-15 Exam, 2026-12-25 Holiday",
             ),
             required=False,
             max_length=500,
@@ -329,7 +347,7 @@ class WeeklyCalendarModal(_ProfileChangeModal):
         )
         self.add_item(
             discord.ui.Label(
-                text=tr(lang, "額外學校假期／旅行日（選填，逗號分隔）", "Extra School Holidays (Optional)"),
+                text=tr(lang, "假期／考試（考試日期後加「考試」）", "Holidays / exams (append Exam for exams)"),
                 component=self.custom_holidays,
             )
         )
@@ -337,10 +355,8 @@ class WeeklyCalendarModal(_ProfileChangeModal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         try:
-            holidays_list = parse_date_ranges_text(
-                self.custom_holidays.value,
-                default_label=tr(lang, "學校假期", "School Holiday"),
-                strict=True,
+            use_hk, holidays_list, exams = _calendar_options(
+                self.hk_holidays.value, self.custom_holidays.value, lang,
             )
         except ValueError as err:
             err_l = _localize_modal_err(str(err), lang)
@@ -350,12 +366,11 @@ class WeeklyCalendarModal(_ProfileChangeModal):
             )
             return
 
-        use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
         try:
             bind_local_calendar(
                 self.db, self.user_id, self._revision,
-                name=s_name, mode="weekly", use_hk_holidays=use_hk, holidays=holidays_list,
+                name=s_name, mode="weekly", use_hk_holidays=use_hk, holidays=holidays_list, exams=exams,
                 cycle_length=5,
             )
         except StaleProfileError:
@@ -368,7 +383,8 @@ class WeeklyCalendarModal(_ProfileChangeModal):
                 lang,
                 f"✅ **固定星期一至五校曆已設定完成！**（{s_name} · 週一至週五固定對應 `1–5` · 假期不順延）",
                 f"✅ **Fixed Weekly (Mon–Fri) calendar saved!** ({s_name} · Mon–Fri map to slots `1–5` · holidays never shift weekdays)",
-            ),
+            ) + tr(lang, f"\n公眾假期 {'✓' if use_hk else '✗'} · 額外假期 {len(holidays_list)} 段 · 考試 {len(exams)} 段",
+                   f"\nPublic holidays {'on' if use_hk else 'off'} · {len(holidays_list)} extra holiday ranges · {len(exams)} exam ranges"),
             embed=embed,
             view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )

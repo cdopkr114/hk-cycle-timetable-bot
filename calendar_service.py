@@ -17,6 +17,7 @@ def bind_local_calendar(
     db: TimetableDB, user_id: str, revision: bytes, *,
     name: str, mode: Literal["offline", "odd_even", "weekly"],
     use_hk_holidays: bool, holidays: list[dict[str, str]],
+    exams: list[dict[str, str]] | None = None,
     cycle_length: int, anchor_date: str | None = None,
     anchor_day: int | None = None, anchor_week: str | None = None,
 ) -> None:
@@ -36,7 +37,7 @@ def bind_local_calendar(
             use_hk_holidays=use_hk_holidays,
             school_weekdays=[0, 1, 2, 3, 4],
             holidays=holidays,
-            exams=[],
+            exams=exams or [],
             compressed=[],
         )
         db.upsert_school(
