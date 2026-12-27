@@ -764,8 +764,6 @@ def build_user_backup_json(user: dict[str, Any]) -> str:
 
 
 class CustomBellModal(_OwnerScopedModal):
-    dashboard_view: type[discord.ui.View]
-
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         lang = _user_lang(db, user_id)
         super().__init__(
@@ -948,8 +946,6 @@ def _timetable_hub_content(lang: str, *, has_timetable: bool, has_school: bool) 
 
 class EditTimetableView(_OwnerScopedSubMenu):
     """Visual interactive day/period editor with pre-filled modals and live in-place preview."""
-
-    timetable_view: type[discord.ui.View]
 
     def __init__(
         self,

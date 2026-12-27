@@ -328,7 +328,14 @@ def _dashboard_for_user(
     return build_setup_dashboard_embed(user, school, lang_override=lang_override), user
 
 
-class _OwnerScopedModal(discord.ui.Modal):
+class _SetupNavigation:
+    """Destinations shared by setup callbacks, bound by the public ui_setup module."""
+
+    dashboard_view: type[discord.ui.View]
+    timetable_view: type[discord.ui.View]
+
+
+class _OwnerScopedModal(_SetupNavigation, discord.ui.Modal):
     """Expire abandoned forms and check ownership before dispatching on_submit."""
     user_id: str
 
@@ -418,7 +425,7 @@ def is_interaction_handled(interaction: Any) -> bool:
     return isinstance(iid, int) and iid in _HANDLED_INTERACTION_IDS
 
 
-class _OneShotConfirmation(discord.ui.View):
+class _OneShotConfirmation(_SetupNavigation, discord.ui.View):
     """Claim the first owner action before any response I/O, including cancellation."""
 
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
@@ -453,10 +460,7 @@ class _OneShotConfirmation(discord.ui.View):
         return True
 
 
-class _OwnerScopedSubMenu(discord.ui.View):
-    # The concrete setup menu supplies this factory when composing its views.
-    dashboard_view: type[discord.ui.View]
-
+class _OwnerScopedSubMenu(_SetupNavigation, discord.ui.View):
     def __init__(
         self,
         db: TimetableDB,
@@ -497,3 +501,26 @@ class _OwnerScopedSubMenu(discord.ui.View):
             embed=embed,
             view=self.dashboard_view(self.db, self.user_id, self.cooldowns, lang_override=lang_override),
         )
+
+
+async def _finish_deferred_response(
+    interaction: discord.Interaction,
+    *,
+    content: str | None = None,
+    embed: discord.Embed | None = None,
+    view: discord.ui.View | None = None,
+) -> None:
+    """Complete a deferred interaction in-place, falling back to followup on HTTPException."""
+    safe_content = clamp_content(content) if content is not None else None
+    try:
+        await interaction.edit_original_response(content=safe_content, embed=embed, view=view)
+    except discord.HTTPException:
+        kwargs: dict[str, Any] = {
+            "content": safe_content or "",
+            "ephemeral": not is_bot_dm(interaction),
+        }
+        if embed is not None:
+            kwargs["embed"] = embed
+        if view is not None:
+            kwargs["view"] = view
+        await interaction.followup.send(**kwargs)

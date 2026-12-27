@@ -22,6 +22,7 @@ from db import CooldownManager, TimetableDB, infer_academic_year
 from i18n import to_zh_hans, tr
 from ui_setup_common import (
     _OwnerScopedModal,
+    _SetupNavigation,
     StaleProfileError,
     current_profile,
     reject_stale_edit,
@@ -410,9 +411,7 @@ class UploadCalendarJsonModal(_OwnerScopedModal):
         await handle_ui_error(self.db, interaction, error, source="UploadCalendarJsonModal")
 
 
-class CalendarSnapshotPickerView(discord.ui.View):
-    dashboard_view: type[discord.ui.View]
-
+class CalendarSnapshotPickerView(_SetupNavigation, discord.ui.View):
     def __init__(
         self,
         db: TimetableDB,
@@ -663,9 +662,7 @@ class CalendarSnapshotPickerView(discord.ui.View):
         await handle_ui_error(self.db, interaction, error, source="CalendarSnapshotPickerView")
 
 
-class SnapshotPreviewConfirmView(discord.ui.View):
-    dashboard_view: type[discord.ui.View]
-
+class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
     def __init__(
         self,
         db: TimetableDB,
