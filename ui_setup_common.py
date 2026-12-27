@@ -14,6 +14,7 @@ import traceback
 import urllib.parse
 from collections.abc import Callable
 from collections import deque
+from datetime import datetime
 from typing import Any
 
 import aiohttp
@@ -21,7 +22,7 @@ import discord
 
 from db import CooldownManager, TimetableDB
 from profile_guard import StaleProfileError, current_profile, editor_context, timetable_revision
-from i18n import normalize_lang, tr
+from i18n import normalize_lang, to_zh_hans, tr
 from ui_embeds import build_setup_dashboard_embed
 
 _UI_LOGGER = logging.getLogger(__name__)
@@ -333,6 +334,7 @@ class _SetupNavigation:
 
     dashboard_view: type[discord.ui.View]
     timetable_view: type[discord.ui.View]
+    local_now: Callable[[], datetime]
 
 
 class _OwnerScopedModal(_SetupNavigation, discord.ui.Modal):
@@ -524,3 +526,23 @@ async def _finish_deferred_response(
         if view is not None:
             kwargs["view"] = view
         await interaction.followup.send(**kwargs)
+
+
+def _localize_modal_err(err_msg: str, lang: str) -> str:
+    s = str(err_msg or "")
+    norm = normalize_lang(lang)
+    if norm == "en":
+        if "超過 180 天" in s:
+            return "Date range exceeds 180 days — please check the year."
+        if "日期區間" in s:
+            return "Invalid date range (use `YYYY-MM-DD..YYYY-MM-DD`)."
+        if "未能識別日期格式" in s:
+            return "Unrecognized date format (use `YYYY-MM-DD` or `YYYY-MM-DD..YYYY-MM-DD`)."
+        if "單雙周" in s or "Week A" in s and any("\u4e00" <= ch <= "\u9fff" for ch in s):
+            return "Please enter `Week A`, `Week B`, `Odd`, or `Even`."
+        if any("\u4e00" <= ch <= "\u9fff" for ch in s):
+            return "Invalid input format. Please use `YYYY-MM-DD` (or `YYYY-MM-DD..YYYY-MM-DD`) and valid day numbers."
+        return s
+    if norm == "zh-Hans":
+        return to_zh_hans(s)
+    return s
