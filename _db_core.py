@@ -12,6 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from i18n import normalize_lang
+from models import School, UserProfile
 
 try:
     import fcntl
@@ -131,7 +132,7 @@ class StoredRows:
     """Convert storage records and clean up private schools shared across domains."""
 
     @staticmethod
-    def _row_to_school(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    def _row_to_school(row: sqlite3.Row | None) -> School | None:
         if row is None:
             return None
         return {
@@ -159,7 +160,7 @@ class StoredRows:
         }
 
     @staticmethod
-    def _row_to_user(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    def _row_to_user(row: sqlite3.Row | None) -> UserProfile | None:
         if row is None:
             return None
         return {
