@@ -28,7 +28,7 @@ from schedule_engine import build_user_schedule_payload
 from ui_class_admin import (
     ClassAdminDashboardView,
     ClassCalibrationModal,
-    ClassPublishNoteModal,
+    ConfirmPublishClassView,
     ConfirmDisbandClassView,
     ImportClassPackModal,
     JoinClassCodeModal,
@@ -383,11 +383,15 @@ class TestB2C2BSync(unittest.TestCase):
             for c in v_n.children:
                 _assert_no_cjk(getattr(c, "label", ""), "none.btn")
 
-            # Publish via ClassPublishNoteModal -> Manager EN UI
-            pub_m = ClassPublishNoteModal(self.db, self.cooldowns, "mgr_en", class_id=None)
-            pub_m.note_input._value = "Initial English class timetable"
+            # Confirm the first publication without a text form -> Manager EN UI
+            preview = _MockInter("mgr_en")
+            await v_n._on_create_class(preview)
+            pub_m = preview.response.edits[-1]["view"]
+            self.assertIsInstance(pub_m, ConfirmPublishClassView)
+            self.assertIn("Publish", preview.response.edits[-1]["embed"].title)
+            self.assertEqual(resolve_class_console_state(self.db, "mgr_en")[0], "none")
             inter_pub = _MockInter("mgr_en")
-            await pub_m.on_submit(inter_pub)
+            await pub_m.confirm_btn.callback(inter_pub)
             role_m, met_m = resolve_class_console_state(self.db, "mgr_en")
             self.assertEqual(role_m, "manager")
             emb_m = build_class_admin_embed(met_m, role=role_m, lang="en")

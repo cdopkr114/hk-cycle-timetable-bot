@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from db import CooldownManager, TimetableDB
-from ui_class_admin import ClassAdminDashboardView, ClassPublishNoteModal
+from ui_class_admin import ClassAdminDashboardView
 from ui_setup import (
     CalendarMenuView,
     CalibrationModal,
@@ -178,18 +178,18 @@ class Round5UiFlowsTests(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_ufc08_first_time_english_class_modal_and_home_preserve_locale(self) -> None:
+    def test_ufc08_first_time_english_class_setup_hint_and_home_preserve_locale(self) -> None:
         async def _run() -> None:
             dash = ClassAdminDashboardView(self.db, self.cd, "108", lang_override="en")
             inter_create = _Inter("108")
             await dash._on_create_class(inter_create)
-            modal = inter_create.response.modals[-1]
-            self.assertIsInstance(modal, ClassPublishNoteModal)
-            self.assertIn("Publish", modal.title)
-
-            inter_sub = _Inter("108")
-            await modal.on_submit(inter_sub)
-            self.assertNotIn("尚未建立", str(inter_sub.response.sent[-1]["content"]))
+            self.assertFalse(inter_create.response.modals)
+            self.assertTrue(inter_create.response.sent[-1]["ephemeral"])
+            hint = inter_create.response.sent[-1]["content"]
+            self.assertIn("/setup", hint)
+            self.assertIn("timetable", hint)
+            self.assertNotIn("尚未建立", hint)
+            self.assertIsNone(self.db.get_user("108"))
 
             inter_home = _Inter("108")
             await dash._on_home(inter_home)

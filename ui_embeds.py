@@ -1061,6 +1061,37 @@ def build_setup_dashboard_embed(
     return _enforce_embed_budget(embed)
 
 
+def build_class_publish_preview(
+    class_name: str | None, school: dict[str, Any] | None, *, lang: str,
+) -> discord.Embed:
+    """Preview only the identity and scope of a new class before issuing a code."""
+    def display(value: str) -> str:
+        plain = " ".join(value.split())
+        return discord.utils.escape_markdown(discord.utils.escape_mentions(_clamp(plain, 100)))
+
+    embed = discord.Embed(
+        title=tr(lang, "🏫 確認發布班別同步", "🏫 Publish Managed Class"),
+        description=tr(
+            lang,
+            "確認後會產生加入碼。同學用碼加入後會同步班別課表，並保留各自的選修和提醒。",
+            "Publishing creates a join code. Classmates who join sync the class timetable and keep their own electives and reminders.",
+        ),
+        color=0x5865F2,
+    )
+    embed.add_field(
+        name=tr(lang, "班別", "Class"),
+        value=display(class_name or "") or tr(lang, "未命名班別", "Unnamed class"),
+        inline=False,
+    )
+    if school:
+        calendar = display(school.get("name") or school.get("short_name") or "") or tr(lang, "已綁定", "Linked")
+    else:
+        calendar = tr(lang, "尚未綁定。可先發布課表，綁定校曆後才能按日期查課。",
+                      "No calendar yet. You can publish now. Date lookup needs a calendar.")
+    embed.add_field(name=tr(lang, "學校校曆", "School calendar"), value=calendar, inline=False)
+    return embed
+
+
 def build_class_admin_embed(
     metrics: dict[str, Any] | None,
     *,
@@ -1193,11 +1224,11 @@ def build_class_admin_embed(
         description=tr(
             norm,
             "「**一次設定、全班同步**」——把重複設定和群組人手提醒交給平台統一處理：\n\n"
-            "1️⃣ **班別／學校管理者**：先用 `/setup` 設好校曆與課表，再點下方 **「🚀 發布託管班別」** 生成 `CLS-XXXXXX` 加入碼；日後改課表或颱風停課校準可一鍵推送給全班。\n"
+            "1️⃣ **管理者** 用 `/setup` 設好課表和校曆，點「🚀 發布託管班別」，核對後點「確認發布」取得 `CLS-XXXXXX` 加入碼。\n"
             "2️⃣ **同學加入**：輸入 `CLS-XXXXXX` 即可自動跟隨最新課表，並**保留各自的選修科與提醒**。\n"
             "3️⃣ **學校自建部署**：支援匯出／匯入零個人資料的 `b2c2b_class_pack_v1` 部署包，搭配 MIT 開源核心自由審查。",
             "**Set up once, sync the whole class** — remove duplicate setup and manual group reminders:\n\n"
-            "1️⃣ **Class / School Manager**: Set up your calendar & timetable in `/setup`, then tap **`🚀 Publish Class`** to create a `CLS-XXXXXX` join code and broadcast updates or typhoon calibrations.\n"
+            "1️⃣ **Managers** set up a timetable and calendar in `/setup`. Tap **🚀 Publish Class**, review the details and tap **Publish** to get a `CLS-XXXXXX` join code.\n"
             "2️⃣ **Students**: Enter `CLS-XXXXXX` to stay synced automatically while **keeping personal electives and reminders**.\n"
             "3️⃣ **Self-Hosted Schools**: Export/import zero-PII `b2c2b_class_pack_v1` bundles on the MIT-licensed open core.",
         ),

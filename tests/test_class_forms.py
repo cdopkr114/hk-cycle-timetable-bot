@@ -1,11 +1,12 @@
 """Forms opened on another device must not mutate a newer class."""
 import unittest
+from unittest.mock import AsyncMock
 
 from class_sync_service import publish_class_calibration, publish_class_from_manager
 from db import CooldownManager, TimetableDB
 from tests.test_b2c2b_sync import _MockInter, _sample_template
 from ui_class_admin import (ClassAdminDashboardView, ClassCalibrationModal, ClassPublishNoteModal,
-                            ConfirmDisbandClassView, JoinClassCodeModal)
+                            ConfirmDisbandClassView, ConfirmPublishClassView, JoinClassCodeModal)
 from ui_setup import apply_template_to_user
 
 
@@ -19,13 +20,84 @@ class ClassFormTests(unittest.IsolatedAsyncioTestCase):
     def publish(self):
         return publish_class_from_manager(self.db, "mgr")["class"]
 
+    async def preview(self):
+        panel = ClassAdminDashboardView(*self.args)
+        click = _MockInter("mgr")
+        click.response.send_modal = AsyncMock()
+        await panel._on_create_class(click)
+        click.response.send_modal.assert_not_awaited()
+        message = click.response.edits[-1]
+        self.assertIsInstance(message["view"], ConfirmPublishClassView)
+        self.assertFalse(self.db.list_managed_classes_by_manager("mgr"))
+        return message["view"], message["embed"]
+
+    async def test_publish_is_private_owner_only_and_one_shot(self):
+        self.db.upsert_school(school_key="school", name="Test School", calendar_mode="weekly", cycle_length=5)
+        self.db.upsert_user("mgr", school_key="school", day_tips={"1": "PrivateReminder"})
+        view, embed = await self.preview()
+        self.assertEqual([field.value for field in embed.fields], ["4A", "Test School"])
+        self.assertNotIn("PrivateReminder", str(embed.to_dict()))
+        self.assertNotIn("變更說明", str(embed.to_dict()))
+        intruder = _MockInter("other")
+        await view.confirm_btn.callback(intruder)
+        self.assertTrue(intruder.response.sent[-1]["ephemeral"])
+        self.assertFalse(self.db.list_managed_classes_by_manager("mgr"))
+        click = _MockInter("mgr")
+        await view.confirm_btn.callback(click)
+        cls, = self.db.list_managed_classes_by_manager("mgr")
+        self.assertEqual(cls["version"], 1)
+        self.assertEqual(cls["last_change_note"], "初始班別課表已發布")
+        self.assertIn(cls["join_code"], click.response.edits[-1]["content"])
+        self.assertEqual(click.response.edits[-1]["view"].role, "manager")
+        await view.confirm_btn.callback(_MockInter("mgr"))
+        self.assertEqual(self.db.list_managed_classes_by_manager("mgr"), [cls])
+
+    async def test_cancel_returns_to_class_and_rejects_late_confirm(self):
+        for lang, label, missing in (("zh-Hant", "確認發布", "尚未綁定"),
+                                     ("zh-Hans", "确认发布", "尚未绑定"),
+                                     ("en", "Publish", "No calendar")):
+            with self.subTest(lang=lang):
+                self.db.update_user_language("mgr", lang)
+                view, embed = await self.preview()
+                self.assertEqual(view.confirm_btn.label, label)
+                self.assertIn(missing, embed.fields[1].value)
+                inter = _MockInter("mgr")
+                await view.cancel_btn.callback(inter)
+                self.assertIsInstance(inter.response.edits[-1]["view"], ClassAdminDashboardView)
+                await view.confirm_btn.callback(_MockInter("mgr"))
+                self.assertFalse(self.db.list_managed_classes_by_manager("mgr"))
+
+    async def test_changed_draft_cannot_be_published_from_preview(self):
+        view, _ = await self.preview()
+        apply_template_to_user(self.db, "mgr", _sample_template("MATH"))
+        await view.confirm_btn.callback(_MockInter("mgr"))
+        self.assertFalse(self.db.list_managed_classes_by_manager("mgr"))
+
+    async def test_only_updates_offer_an_optional_note(self):
+        cls = self.publish()
+        panel = ClassAdminDashboardView(*self.args)
+        inter = _MockInter("mgr")
+        inter.response.send_modal = AsyncMock()
+        await panel._on_push_update(inter)
+        modal = inter.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, ClassPublishNoteModal)
+        self.assertFalse(modal.note_input.required)
+        self.assertEqual(modal.note_input.max_length, 120)
+        self.assertIn("選填", modal.children[0].text)
+        modal.note_input._value = "Day 3 P4 MATH"
+        await modal.on_submit(_MockInter("mgr"))
+        updated = self.db.get_managed_class(cls["class_id"])
+        self.assertEqual(updated["version"], 2)
+        self.assertEqual(updated["last_change_note"], "Day 3 P4 MATH")
+
     async def test_old_create_is_not_converted_to_push(self):
-        form = ClassPublishNoteModal(*self.args)
+        form, _ = await self.preview()
         cls = self.publish()
         inter = _MockInter("mgr")
-        await form.on_submit(inter)
+        await form.confirm_btn.callback(inter)
         self.assertEqual(self.db.get_managed_class(cls["class_id"]), cls)
-        self.assertTrue(inter.response.sent[0]["ephemeral"])
+        self.assertIn("/class", inter.response.edits[-1]["content"])
+        self.assertFalse(inter.response.sent)
 
     async def test_changed_draft_is_not_published_by_old_window(self):
         cls = self.publish()
@@ -59,7 +131,8 @@ class ClassFormTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(cls["join_code"], inter.response.sent[0]["content"])
 
     async def test_modal_expires_and_is_owner_scoped(self):
-        for form in (ClassPublishNoteModal(*self.args), JoinClassCodeModal(*self.args)):
+        cls = self.publish()
+        for form in (ClassPublishNoteModal(*self.args, class_id=cls["class_id"]), JoinClassCodeModal(*self.args)):
             with self.subTest(form=type(form).__name__):
                 other = _MockInter("other")
                 self.assertFalse(await form.interaction_check(other))

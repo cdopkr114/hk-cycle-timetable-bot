@@ -26,6 +26,7 @@ from class_sync_service import (
     leave_managed_class_keep_personal,
     publish_current_calibration,
     publish_current_draft,
+    strip_personal_template_fields,
     sync_member_to_class,
 )
 from db import CooldownManager, TimetableDB
@@ -39,12 +40,13 @@ from schedule_engine import (
     expand_date_ranges,
     parse_flexible_date,
 )
-from ui_embeds import build_class_admin_embed
+from ui_embeds import build_class_admin_embed, build_class_publish_preview
 from ui_setup import DEFAULT_SETUP, ElectivePickerView, SetupDependencies
 from ui_setup_common import _OwnerScopedSubMenu
 from ui_setup_common import (
     _OneShotConfirmation,
     _ActionConfirmation,
+    _finish_deferred_response,
     preview_class_invite,
     build_bot_share_links,
     resolve_interaction_client_id,
@@ -142,8 +144,64 @@ def resolve_class_console_state(
     return "none", None
 
 
+class ConfirmPublishClassView(_OneShotConfirmation):
+    """Create the reviewed timetable once, without asking for an update note."""
+
+    def __init__(self, owner: ClassAdminDashboardView, revision: bytes, lang: str) -> None:
+        super().__init__(owner.db, owner.cooldowns, owner.user_id)
+        self.setup = owner.setup
+        self._draft = revision
+        self.lang = lang
+        self.confirm_btn.label = tr(lang, "確認發布", "Publish")
+        self.cancel_btn.label = tr(lang, "取消", "Cancel")
+
+    async def _finish(self, interaction: discord.Interaction, message: str) -> None:
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
+        role, metrics = resolve_class_console_state(self.db, self.user_id)
+        await _finish_deferred_response(
+            interaction,
+            content=message,
+            embed=build_class_admin_embed(metrics, role=role, lang=lang),
+            view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id, lang_override=lang, setup=self.setup),
+        )
+
+    @discord.ui.button(style=discord.ButtonStyle.secondary)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._claim(interaction):
+            return
+        await interaction.response.defer()
+        await self._finish(interaction, tr(self.lang, "已取消發布。", "Publication cancelled."))
+
+    @discord.ui.button(style=discord.ButtonStyle.success)
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._claim(interaction):
+            return
+        await interaction.response.defer()
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
+        wait = _check_class_cooldown(self.cooldowns, self.user_id, "class_publish", 8.0, lang)
+        if wait:
+            await self._finish(interaction, wait)
+            return
+        try:
+            result = await asyncio.to_thread(
+                publish_current_draft, self.db, self.user_id, None, self._draft, "",
+            )
+        except (ValueError, PermissionError) as err:
+            await self._finish(interaction, f"⚠️ {_localize_sync_error(str(err), lang)}")
+            return
+        code = result["class"]["join_code"]
+        await self._finish(interaction, tr(
+            lang,
+            f"🎉 **班別已發布！** 加入碼 `{code}`。點「📨 複製邀請」轉發給同學。",
+            f"🎉 **Class published!** Join code `{code}`. Tap 📨 Invite to share it with classmates.",
+        ))
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ConfirmPublishClassView")
+
+
 class ClassPublishNoteModal(_OwnerScopedModal):
-    """Publish v1 or push vN+1 class timetable update with optional change note."""
+    """Add an optional note to an existing class update."""
 
     def __init__(
         self,
@@ -151,15 +209,13 @@ class ClassPublishNoteModal(_OwnerScopedModal):
         cooldowns: CooldownManager,
         user_id: str,
         *,
-        class_id: str | None = None,
+        class_id: str,
         lang_override: str | None = None,
     ) -> None:
         lang = _user_lang(db, user_id, fallback_lang=lang_override)
-        title = (
-            tr(lang, "📢 推送班別課表更新給全班", "📢 Push Class Timetable Update")
-            if class_id
-            else tr(lang, "🚀 發布託管班別（一次設定全班同步）", "🚀 Publish Managed Class")
-        )
+        if not class_id:
+            raise ValueError(_STALE_FORM)
+        title = tr(lang, "📢 推送班別課表更新給全班", "📢 Push Class Timetable Update")
         super().__init__(title=title[:45])
         self.db = db
         self.cooldowns = cooldowns
@@ -173,15 +229,15 @@ class ClassPublishNoteModal(_OwnerScopedModal):
             style=discord.TextStyle.paragraph,
             placeholder=tr(
                 lang,
-                "例如：Day 3 第 4 節調換為 MATH（選填；最多 120 字）",
-                "e.g. Updated Day 3 P4 to MATH (optional; max 120 chars)",
+                "例如 Day 3 第 4 節改為 MATH（最多 120 字）",
+                "e.g. Day 3 P4 changed to MATH (up to 120 characters)",
             ),
             required=False,
             max_length=120,
         )
         self.add_item(
             discord.ui.Label(
-                text=tr(lang, "變更說明（將顯示於全班課表頂部）", "Change Note (Shown to Classmates)")[:45],
+                text=tr(lang, "變更說明（選填，同學可見）", "Change note (optional, shown to classmates)"),
                 component=self.note_input,
             )
         )
@@ -205,25 +261,16 @@ class ClassPublishNoteModal(_OwnerScopedModal):
             return
 
         cls = res["class"]
-        if res["created"]:
-            msg = tr(
-                lang,
-                f"🎉 **已發布託管班別 `{cls['join_code']}`（`v{cls['version']}`）！**\n"
-                "把加入碼傳給同班同學，對方在 `/setup` → `🔗 輸分享碼` 或 `/class` 輸入即可同步更新並保留個人選修！",
-                f"🎉 **Managed class `{cls['join_code']}` (`v{cls['version']}`) published!**\n"
-                "Share this code with classmates — they can redeem it via `/setup` or `/class` and keep their own electives!",
-            )
-        else:
-            pres_note = (
-                tr(lang, f"（保留 {res['preserved_personal_cal']} 位同學的個人校準覆蓋）", f" ({res['preserved_personal_cal']} personal override(s) preserved)")
-                if res["preserved_personal_cal"] > 0
-                else ""
-            )
-            msg = tr(
-                lang,
-                f"✅ **已推送 `v{cls['version']}` 並即時同步給 `{res['synced_members']}` 位同學！**{pres_note}",
-                f"✅ **Pushed `v{cls['version']}` and synced `{res['synced_members']}` student(s)!**{pres_note}",
-            )
+        pres_note = (
+            tr(lang, f"（保留 {res['preserved_personal_cal']} 位同學的個人校準覆蓋）", f" ({res['preserved_personal_cal']} personal override(s) preserved)")
+            if res["preserved_personal_cal"] > 0
+            else ""
+        )
+        msg = tr(
+            lang,
+            f"✅ **已推送 `v{cls['version']}` 並即時同步給 `{res['synced_members']}` 位同學！**{pres_note}",
+            f"✅ **Pushed `v{cls['version']}` and synced `{res['synced_members']}` student(s)!**{pres_note}",
+        )
         role, metrics = resolve_class_console_state(self.db, self.user_id)
         await edit_or_send_modal_response(
             interaction,
@@ -784,8 +831,26 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         self.add_item(home_btn)
 
     async def _on_create_class(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(
-            ClassPublishNoteModal(self.db, self.cooldowns, self.user_id, class_id=None, lang_override=self.lang)
+        user = self.db.get_user(self.user_id)
+        lang = normalize_lang((user or {}).get("language") or self.lang)
+        if (user or {}).get("managed_class_id") or self.db.list_managed_classes_by_manager(self.user_id):
+            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            return
+        try:
+            template = strip_personal_template_fields(user or {})
+        except ValueError:
+            await interaction.response.send_message(
+                tr(lang, "請先用 `/setup` 匯入課表，再回來發布班別。",
+                   "Import a timetable in `/setup` before publishing a class."),
+                ephemeral=True,
+            )
+            return
+        school_key = (user or {}).get("school_key")
+        school = self.db.get_school(school_key) if school_key else None
+        await interaction.response.edit_message(
+            content=None,
+            embed=build_class_publish_preview(template.get("class_name"), school, lang=lang),
+            view=ConfirmPublishClassView(self, timetable_revision(user), lang),
         )
 
     async def _on_push_update(self, interaction: discord.Interaction) -> None:
