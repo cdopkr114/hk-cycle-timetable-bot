@@ -225,7 +225,19 @@ class ClassPublishNoteModal(_OwnerScopedModal):
         self.class_id = class_id
         self.lang = lang
 
-        self._draft = timetable_revision(self.db.get_user(self.user_id))
+        self.setup = DEFAULT_SETUP
+        user = self.db.get_user(self.user_id) or {}
+        self._draft = timetable_revision(user)
+        cls = self.db.get_managed_class(class_id) or {}
+        self._version = cls.get("version")
+        src = user.get("class_name") or (user.get("raw_class_template") or {}).get("class_name")
+        dest = cls.get("class_name")
+        self._changed_target = ((src or "") != (dest or "") or
+                                (user.get("school_key") or "") != (cls.get("school_key") or ""))
+        source = safe_label(src)
+        target = safe_label(dest)
+        self._route = tr(lang, f"個人課表 {source} → 現有班別 {target}",
+                         f"Personal {source} → current class {target}")
 
         self.note_input = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
@@ -240,21 +252,52 @@ class ClassPublishNoteModal(_OwnerScopedModal):
         self.add_item(
             discord.ui.Label(
                 text=tr(lang, "變更說明（選填，同學可見）", "Change note (optional, shown to classmates)"),
+                description=self._preview(lang)[:100],
                 component=self.note_input,
             )
         )
 
+    def _preview(self, lang: str) -> str:
+        students = max(0, self.db.count_managed_class_members(self.class_id) - 1)
+        return self._route + tr(lang, f"（{students} 位同學）", f" ({students} students)")
+
     def _publish(self, note: str) -> dict[str, Any]:
-        return publish_current_draft(self.db, self.user_id, self.class_id, self._draft, note)
+        return publish_current_draft(self.db, self.user_id, self.class_id, self._draft, note,
+                                     expected_version=self._version)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
+        user = self.db.get_user(self.user_id)
+        cls = self.db.get_managed_class(self.class_id)
+        if (not cls or cls["manager_user_id"] != self.user_id or cls["version"] != self._version
+                or self._draft != timetable_revision(user)):
+            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            return
+        note = self.note_input.value.strip()
+        if self._changed_target:
+            school = self.db.get_school(user["school_key"]) if user and user.get("school_key") else None
+            before = safe_label(cls.get("school_name"))
+            after = safe_label((school or {}).get("name"))
+            message = self._preview(lang) + tr(
+                lang, f"\n⚠️ 班別或校曆不同，將覆蓋原班課表。校曆 {before} → {after}。原班同學會收到更新。",
+                f"\n⚠️ Class or calendar differs. Replace the original class timetable? Calendar {before} → {after}. The original students will receive this update.")
+            if not school:
+                message += tr(lang, "\n新課表沒有校曆，將無法按日期查課。",
+                              "\nNo new calendar. Date lookup will be unavailable.")
+            await edit_or_send_modal_response(
+                interaction, content=message, embed=None,
+                view=_ActionConfirmation(self, tr(lang, "確認覆蓋原班", "Replace timetable"),
+                                         lambda click: self._push(click, lang, note)))
+            return
+        await self._push(interaction, lang, note)
+
+    async def _push(self, interaction: discord.Interaction, lang: str, note: str) -> None:
         cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_publish", 8.0, lang)
         if cd_msg:
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
         try:
-            res = await asyncio.to_thread(self._publish, self.note_input.value.strip())
+            res = await asyncio.to_thread(self._publish, note)
         except (ValueError, PermissionError) as err:
             await interaction.response.send_message(
                 f"⚠️ {_localize_sync_error(str(err), lang)}",
@@ -263,6 +306,11 @@ class ClassPublishNoteModal(_OwnerScopedModal):
             return
 
         cls = res["class"]
+        if res.get("unchanged"):
+            await interaction.response.send_message(
+                tr(lang, f"與已發布的 v{cls['version']} 相同，沒有推送。",
+                   f"Already published as v{cls['version']}. No update sent."), ephemeral=True)
+            return
         pres_note = (
             tr(lang, f"（保留 {res['preserved_personal_cal']} 位同學的個人校準覆蓋）", f" ({res['preserved_personal_cal']} personal override(s) preserved)")
             if res["preserved_personal_cal"] > 0
@@ -270,8 +318,8 @@ class ClassPublishNoteModal(_OwnerScopedModal):
         )
         msg = tr(
             lang,
-            f"✅ **已推送 `v{cls['version']}` 並即時同步給 `{res['synced_members']}` 位同學！**{pres_note}",
-            f"✅ **Pushed `v{cls['version']}` and synced `{res['synced_members']}` student(s)!**{pres_note}",
+            f"✅ **已推送 `v{cls['version']}` 並即時同步給 `{res['synced_students']}` 位同學！**{pres_note}",
+            f"✅ **Pushed `v{cls['version']}` and synced `{res['synced_students']}` student(s)!**{pres_note}",
         )
         role, metrics = resolve_class_console_state(self.db, self.user_id)
         await edit_or_send_modal_response(
@@ -478,8 +526,8 @@ class ClassCalibrationModal(_OwnerScopedModal):
         msg = (
             tr(
                 lang,
-                f"🌀 **已發布全班校準 `v{updated_cls['version']}`，即時同步 `{res['synced_members']}` 位同學！**{pres_note}",
-                f"🌀 **Class calibration `v{updated_cls['version']}` broadcast to `{res['synced_members']}` student(s)!**{pres_note}",
+                f"🌀 **已發布全班校準 `v{updated_cls['version']}`，即時同步 `{res['synced_students']}` 位同學！**{pres_note}",
+                f"🌀 **Class calibration `v{updated_cls['version']}` broadcast to `{res['synced_students']}` student(s)!**{pres_note}",
             )
             if calibration is not None
             else tr(

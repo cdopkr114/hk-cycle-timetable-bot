@@ -139,3 +139,30 @@ class ClassFormTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(other.response.sent[0]["ephemeral"])
                 self.assertTrue(await form.interaction_check(_MockInter("mgr")))
                 self.assertIsNotNone(form.timeout)
+
+    async def test_cancel_or_confirm_cross_class_push(self):
+        from class_sync_service import join_managed_class
+        cls = self.publish()
+        join_managed_class(self.db, "stu", cls["join_code"])
+        apply_template_to_user(self.db, "mgr", dict(_sample_template(), class_name="5B"))
+        for action in ("cancel", "confirm"):
+            form = ClassPublishNoteModal(*self.args, class_id=cls["class_id"])
+            event = _MockInter("mgr")
+            await form.on_submit(event)
+            preview = event.response.edits[-1]
+            self.assertIn("4A", preview["content"])
+            self.assertIn("5B", preview["content"])
+            self.assertEqual(self.db.get_user("stu")["class_name"], "4A")
+            click = _MockInter("mgr")
+            await getattr(preview["view"], action).callback(click)
+            expected = "4A" if action == "cancel" else "5B"
+            self.assertEqual(self.db.get_user("stu")["class_name"], expected)
+            if action == "confirm":
+                self.assertIn("`1` 位同學", click.response.edits[-1]["content"])
+
+    async def test_unchanged_draft_does_not_push(self):
+        cls = self.publish()
+        modal = ClassPublishNoteModal(*self.args, class_id=cls["class_id"])
+        self.assertIn("0 位同學", modal.children[0].description)
+        await modal.on_submit(_MockInter("mgr"))
+        self.assertEqual(self.db.get_managed_class(cls["class_id"])["version"], 1)

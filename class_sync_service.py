@@ -436,10 +436,20 @@ def sync_all_class_members(
 @atomic
 def publish_current_draft(
     db: TimetableDB, user_id: str, class_id: str | None, revision: bytes, note: str,
+    *, expected_version: int | None = None,
 ) -> dict[str, Any]:
     """A stale create request must never become an update of an existing class."""
     if revision != timetable_revision(db.get_user(user_id)):
         raise ValueError(STALE_FORM)
+    if class_id and expected_version is not None:
+        current = db.get_managed_class(class_id)
+        if not current or current["version"] != expected_version or current["manager_user_id"] != user_id:
+            raise ValueError(STALE_FORM)
+        manager = db.get_user(user_id) or {}
+        if ((manager.get("school_key") or "") == (current.get("school_key") or "")
+                and (not note or note == current.get("last_change_note"))
+                and strip_personal_template_fields(manager) == shared_template(current["template"])):
+            return {"unchanged": True, "class": current}
     if not class_id and (
         db.list_managed_classes_by_manager(user_id) or (db.get_user(user_id) or {}).get("managed_class_id")
     ):
@@ -542,6 +552,7 @@ def publish_class_from_manager(
         "created": False,
         "class": updated,
         "synced_members": sync_stats["synced"] + 1,
+        "synced_students": sync_stats["synced"],
         "preserved_personal_cal": sync_stats["preserved_personal_cal"],
     }
 
@@ -621,6 +632,7 @@ def publish_class_calibration(
     return {
         "class": updated,
         "synced_members": sync_stats["synced"] + (1 if manager_applied else 0),
+        "synced_students": sync_stats["synced"],
         "preserved_personal_cal": sync_stats["preserved_personal_cal"],
     }
 

@@ -1170,7 +1170,10 @@ def build_class_admin_embed(
             "weekly": tr(norm, "固定星期一至五", "Fixed Mon–Fri"),
             "snapshot": tr(norm, "校曆快照", "Snapshot"),
         }
-        mode_txt = mode_map.get(str(metrics.get("calendar_mode") or "offline"), str(metrics.get("calendar_mode") or "offline"))
+        mode_txt = mode_map.get(str(metrics.get("calendar_mode")), "—")
+        if not metrics.get("school_key") and not metrics.get("school_name"):
+            mode_txt = tr(norm, "未綁定校曆，暫時只可按 Day 查課", "No calendar. Look up by Day only")
+        students = max(0, int(metrics["active_members"]) - 1)
         embed = discord.Embed(
             title=_clamp(
                 tr(norm, f"🏫 B2C2B 班別同步控制台 — {cls_name}", f"🏫 B2C2B Class Sync Console — {cls_name}"),
@@ -1199,11 +1202,11 @@ def build_class_admin_embed(
             name=tr(norm, "📊 B 端部署效益（匿名聚合統計）", "📊 Aggregate Deployment Metrics"),
             value=tr(
                 norm,
-                f"• 目前同步人數：**`{metrics['active_members']}`** 人\n"
+                f"• 同步同學：**`{students}`** 人（另有管理者本人）\n"
                 f"• 已省去重複設定：**`{metrics['avoided_duplicate_setups']}`** 次\n"
                 f"• 累計加入／推送：`{metrics['total_joins']}` 次加入 · `{metrics['sync_push_count']}` 次同步推送\n"
                 f"• 累計課表查詢：`{metrics['query_count']}` 次",
-                f"• Active synced students: **`{metrics['active_members']}`**\n"
+                f"• Synced students: **`{students}`** (manager excluded)\n"
                 f"• Avoided duplicate setups: **`{metrics['avoided_duplicate_setups']}`**\n"
                 f"• Total joins / sync pushes: `{metrics['total_joins']}` joins · `{metrics['sync_push_count']}` pushes\n"
                 f"• Anonymous timetable queries: `{metrics['query_count']}`",
