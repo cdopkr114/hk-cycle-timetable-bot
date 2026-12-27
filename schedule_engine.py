@@ -1450,6 +1450,8 @@ def get_day_info(
         "events": loc_events,
         "is_holiday": is_holiday,
         "is_compressed": is_compressed,
+        "compressed_times_set": bool(((config.get("bell_schedule") or {}).get("compressed") or {}).get("periods")),
+        "explicitly_empty": bool(cycle_day and (config.get("cycle_days") or {}).get(str(cycle_day)) == []),
         "is_exam": is_exam,
         "lessons": lessons,
         "tip": tip,

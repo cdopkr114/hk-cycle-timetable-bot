@@ -77,6 +77,8 @@ class DayInfo(TypedDict):
     events: list[str]
     is_holiday: bool
     is_compressed: bool
+    compressed_times_set: bool
+    explicitly_empty: bool
     is_exam: bool
     lessons: list[Lesson]
     tip: str

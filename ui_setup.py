@@ -22,7 +22,7 @@ import discord
 
 from db import CooldownManager, TimetableDB
 from i18n import LANGUAGE_LABELS, normalize_lang, tr
-from notification_service import DM_TIME_PRESETS, ReminderSettings
+from notification_service import DM_TIME_PRESETS, ReminderSettings, delivery_decision
 from schedule_engine import (
     build_user_schedule_payload,
     discover_school_ics,
@@ -309,6 +309,8 @@ class DmPushSettingsView(discord.ui.View):
                     "\n⚠️ 你目前尚未綁定學校校曆，請返回主頁點「📅 校曆設定」，每晚推送才能辨識明天是 Day 幾哦！",
                     "\n⚠️ No school calendar bound yet — tap Home → `📅 Calendar` so nightly pushes know tomorrow's Day!",
                 )
+            extra_note += tr(lang, "\n只提醒常規上課日，考試日請另看學校考試時間表。",
+                             "\nRegular school days only. Check the school exam timetable separately.")
         state_txt = reminder_status(updated, lang)
         await interaction.response.edit_message(
             content=tr(
@@ -382,7 +384,7 @@ class DmPushSettingsView(discord.ui.View):
             build_user_schedule_payload,
             self.db,
             self.user_id,
-            mode="next_school",
+            mode="tomorrow",
             now_dt=self.setup.local_now(),
             track_metrics=False,
         )
@@ -396,9 +398,15 @@ class DmPushSettingsView(discord.ui.View):
             )
             return
         embed = static_dm_card(build_timetable_embed(payload, runtime_cfg), payload, lang)
+        decision = delivery_decision(payload, user)
+        test_notice = tr(lang, "🔔 **私訊測試 · 明天課表**", "🔔 **Test DM · Tomorrow’s timetable**")
+        if decision == "skip":
+            test_notice += tr(lang, "\n按目前課表，明天沒有常規課表提醒。", "\nNo regular reminder is scheduled for this date.")
+        elif decision == "retry":
+            test_notice += tr(lang, "\n校曆待更新，暫時無法確認明天安排。", "\nCalendar update pending. Tomorrow is not yet confirmed.")
         try:
             await interaction.user.send(
-                content=tr(lang, "🔔 **試發測試：次日課表自動提醒**", "🔔 **Test DM: Next School Day Timetable**"),
+                content=test_notice,
                 embed=embed,
             )
         except discord.Forbidden:
@@ -647,9 +655,9 @@ class PersonalMenuView(_OwnerScopedSubMenu):
             content=tr(
                 lang,
                 f"🔔 **每晚定時私訊明天課表**：目前狀態 `{status_s}`。\n"
-                "開啟後機器人僅在**明天要上課時**自動私訊提醒（週末與假期前一晚自動靜音不打擾），再也不怕漏帶體育服或書本！",
+                "只在常規上課日前一晚提醒。假期和考試日不推送，考試請另看學校考試時間表。",
                 f"🔔 **Nightly Next-Day Timetable DM**: Currently `{status_s}`.\n"
-                "When enabled, the bot DMs you **only on evenings before a school day** (automatically quiet before weekends & holidays)!",
+                "Reminders are for regular school days only. Holidays and exam days are skipped. Check the exam timetable separately.",
             ),
             embed=None,
             view=DmPushSettingsView(self.db, self.cooldowns, self.user_id, setup=self.setup),
@@ -828,9 +836,9 @@ class SetupDashboardView(discord.ui.View):
             content=tr(
                 lang,
                 f"🔔 **每晚定時私訊明天課表**：目前狀態 `{status_s}`。\n"
-                "開啟後機器人僅在**明天要上課時**自動私訊提醒（週末與假期前一晚自動靜音不打擾），再也不怕漏帶體育服或書本！",
+                "只在常規上課日前一晚提醒。假期和考試日不推送，考試請另看學校考試時間表。",
                 f"🔔 **Nightly Next-Day Timetable DM**: Currently `{status_s}`.\n"
-                "When enabled, the bot DMs you **only on evenings before a school day** (automatically quiet before weekends & holidays)!",
+                "Reminders are for regular school days only. Holidays and exam days are skipped. Check the exam timetable separately.",
             ),
             embed=None,
             view=DmPushSettingsView(self.db, self.cooldowns, self.user_id, setup=self.setup),

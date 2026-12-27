@@ -70,7 +70,7 @@
       {
         "inline": false,
         "name": "📝 09-09（Wed）｜ 考試日",
-        "value": "🛏️ 休息日"
+        "value": "請按考試時間表應考。"
       },
       {
         "inline": false,
@@ -235,7 +235,7 @@
       {
         "inline": false,
         "name": "📝 09-09（Wed）｜ 考试日",
-        "value": "🛏️ 休息日"
+        "value": "请按考试时间表应考。"
       },
       {
         "inline": false,
@@ -400,7 +400,7 @@
       {
         "inline": false,
         "name": "📝 09-09 (Wed) | Exam",
-        "value": "🛏️ Rest Day"
+        "value": "Follow your exam timetable."
       },
       {
         "inline": false,
@@ -471,7 +471,7 @@
     "flags": 0,
     "color": 16098851,
     "type": "rich",
-    "description": "🏫 **Using Shared School Calendar Snapshot**\n🏷️ `Day 2` | 🏫 `v2` | 🌀 **Class-Wide Calibration** | ⏱️ **Compressed Timetable**\n> 📢 **Class Sync Update (v2)**: Class timetable updated to v2\n> 📌 **Open Day**\n⏱️ *Compressed timetable active today.*\n**Upcoming Special Dates:**\n> 🔔 `09-06 (Sun)` Club",
+    "description": "🏫 **Using Shared School Calendar Snapshot**\n🏷️ `Day 2` | 🏫 `v2` | 🌀 **Class-Wide Calibration** | ⏱️ **Compressed Timetable**\n> 📢 **Class Sync Update (v2)**: Class timetable updated to v2\n> 📌 **Open Day**\n⏱️ *Compressed timetable in effect.*\n**Upcoming Special Dates:**\n> 🔔 `09-06 (Sun)` Club",
     "title": "📅 Calendar · 09-07 (Mon) | Day 2 👕"
   },
   "en-missing": {
@@ -581,7 +581,7 @@
     "flags": 0,
     "color": 16098851,
     "type": "rich",
-    "description": "🏷️ `Day 2` ｜ 🌀 **已套用颱風/手動校準** ｜ ⏱️ **壓縮時間表**\n> 📌 **Open Day**\n⏱️ *今日為壓縮時間表（下方暫按常規鐘點顯示；可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*",
+    "description": "🏷️ `Day 2` ｜ 🌀 **已套用颱風/手動校準** ｜ ⏱️ **壓縮時間表**\n> 📌 **Open Day**\n⏱️ *當日為壓縮時間表（下方暫按常規鐘點顯示；可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*",
     "title": "📅 校曆 · 09-07（Mon）｜ Day 2 👕"
   },
   "no-import": {

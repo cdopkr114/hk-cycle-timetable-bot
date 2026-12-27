@@ -195,7 +195,7 @@ def _localize_bell_label(raw_label: str, fallback_zh: str, fallback_en: str, lan
     norm = normalize_lang(lang)
     if norm == "en":
         return fallback_en
-    txt = raw_label or fallback_zh
+    txt = (raw_label or fallback_zh).replace('今日課表', '當日課表').replace('今日课表', '当日课表')
     return to_zh_hans(txt) if norm == "zh-Hans" else txt
 
 
@@ -215,6 +215,7 @@ def build_public_schedule(payload: dict[str, Any], lang: str) -> discord.Embed |
         if not date_label:
             continue
         periods = []
+        provisional = day.get("is_compressed") and not day.get("compressed_times_set")
         for lesson in day.get("lessons") or []:
             p = str(lesson.get("period", ""))
             if not re.fullmatch("[0-9]{1,2}", p):
@@ -222,6 +223,8 @@ def build_public_schedule(payload: dict[str, Any], lang: str) -> discord.Embed |
             t = str(lesson.get("time") or "")
             if not re.fullmatch(r"[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?", t):
                 t = ""
+            if provisional:
+                t = tr(lang, "時間待確認", "Time pending")
             periods.append(f"P{p} {t}".strip())
         if periods:
             card.add_field(name=date_label, value=" · ".join(periods[:25]), inline=False)
@@ -268,7 +271,13 @@ def static_dm_card(embed: discord.Embed, payload: dict[str, Any], lang: str) -> 
     """DMs have no buttons. Never imply that an incomplete timetable is a day off."""
     info = payload.get("info") or {}
     day = info.get("cycle_label") or f"Day {info.get('cycle_day')}"
-    if info.get("cycle_day") and not info.get("lessons"):
+    if info.get("is_exam") and info.get("is_holiday"):
+        embed.clear_fields()
+        embed.description = _conflict_message(lang)
+    elif info.get("explicitly_empty"):
+        embed.clear_fields()
+        embed.description = _empty_slot(info, lang)
+    elif info.get("cycle_day") and not info.get("lessons"):
         embed = discord.Embed(
             title=tr(lang, f"📚 {day} 是上課日", f"📚 {day} is a school day"),
             description=tr(lang, "尚未匯入這天的課表，請到 `/setup` → 更新課表補齊，或向班別管理員查詢。",
@@ -278,6 +287,9 @@ def static_dm_card(embed: discord.Embed, payload: dict[str, Any], lang: str) -> 
     elif payload.get("calendar_mode") == "timetable_only":
         embed.description = tr(lang, "請先用 `/setup` 綁定校曆，才能接收每晚提醒。",
                               "Add a calendar in `/setup` to receive nightly reminders.")
+    elif info.get("is_exam"):
+        embed.clear_fields()
+        embed.description = tr(lang, "考試日請按學校考試時間表應考。", "Follow your school’s exam timetable.")
     elif not info.get("lessons") and payload.get("kind") == "single":
         embed.clear_fields()
         embed.description = tr(lang, "暫無可顯示的課節，請用 `/timetable` 查看校曆。",
@@ -419,6 +431,13 @@ def _week_card(
     return _enforce_embed_budget(embed)
 
 
+def _empty_slot(info: dict[str, Any], lang: str) -> str:
+    if info.get("explicitly_empty"):
+        return tr(lang, "📄 已設為空課，當天沒有排課。", "📄 Marked as empty. No lessons scheduled.")
+    return tr(lang, "📄 當天是上課日，尚缺課表。請到 `/setup` 更新課表或聯絡班別管理員。",
+              "📄 School day. Lessons are missing. Use `/setup` to update your timetable or ask your class manager.")
+
+
 def _conflict_message(lang: str) -> str:
     return tr(lang, "⚠️ 考試與假期重疊，請核對學校通告和考試時間表。",
               "⚠️ Exam and holiday overlap. Check the school notice and exam timetable.")
@@ -461,11 +480,11 @@ def _add_week_day(
     val_lines: list[str] = [f"📌 {_clamp(ev, 160)}" for ev in info["events"][:2]]
     if info["lessons"]:
         val_lines.append(f"📚 {compact_lesson_chain(info['lessons'], subjects_cfg, lang=lang)}")
-    if not val_lines:
-        if info["cycle_day"]:
-            val_lines.append(
-                tr(lang, "📄 尚未匯入課表／今日無排課", "📄 No timetable imported / No lessons scheduled")
-            )
+    elif info["cycle_day"]:
+        val_lines.append(_empty_slot(info, lang))
+    elif not val_lines:
+        if info["is_exam"]:
+            val_lines.append(tr(lang, "請按考試時間表應考。", "Follow your exam timetable."))
         else:
             val_lines.append(tr(lang, "🛏️ 休息日", "🛏️ Rest Day"))
 
@@ -770,15 +789,17 @@ def _calendar_notices(
 
     if info["is_compressed"]:
         cmp_note = (bell_cfg.get("compressed") or {}).get("summary_note")
+        if not cmp_note and info.get("compressed_times_set"):
+            cmp_note = tr(lang, "已套用壓縮鐘點。", "Compressed timetable in effect.")
         if cmp_note:
-            note_loc = to_zh_hans(cmp_note) if lang == "zh-Hans" else (cmp_note if lang == "zh-Hant" else "Compressed timetable active today.")
+            note_loc = to_zh_hans(cmp_note) if lang == "zh-Hans" else (cmp_note if lang == "zh-Hant" else "Compressed timetable in effect.")
             desc_parts.append(f"⏱️ *{_clamp(note_loc, 300)}*")
         else:
             desc_parts.append(
                 tr(
                     lang,
-                    "⏱️ *今日為壓縮時間表（下方暫按常規鐘點顯示；可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*",
-                    "⏱️ *Compressed schedule today (showing regular bell times — set compressed times under `/setup` → Bell Schedule)*",
+                    "⏱️ *當日為壓縮時間表（下方暫按常規鐘點顯示；可在 `/setup` → `📄 更新課表` → `⏱️ 編輯鐘點` 填入貴校壓縮時間）*",
+                    "⏱️ *Compressed schedule (showing regular bell times — set compressed times under `/setup` → Bell Schedule)*",
                 )
             )
 
@@ -832,7 +853,8 @@ def _add_day_lessons(
         split_p = _safe_int(reg.get("afternoon_start_period"), 6)
         morning = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] < split_p]
         afternoon = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] >= split_p]
-        fallback_suffix = tr(lang, "（暫按常規鐘點）", " (Regular times)") if info["is_compressed"] else ""
+        fallback_suffix = (tr(lang, "（暫按常規鐘點）", " (Regular times)")
+                           if info["is_compressed"] and not info.get("compressed_times_set") else "")
         if morning:
             m_base = _localize_bell_label(reg.get("morning_label", ""), "☀️ 上午課表", "☀️ Morning Lessons", lang)
             _add_chunked_field(embed, name=f"{m_base}{fallback_suffix}", lines=morning)
@@ -850,6 +872,8 @@ def _add_empty_day(
         rest_msg = tr(lang, "🛏️ 當天是假期，無需按課表上課。", "🛏️ It's a holiday — no classes scheduled.")
     elif info["is_exam"]:
         rest_msg = tr(lang, "📝 當天是考試日程，請按考卷時間表應考。", "📝 Exam day — please follow your exam timetable.")
+    elif info["cycle_day"] and (cfg.get("cycle_days") or info.get("explicitly_empty")):
+        rest_msg = _empty_slot(info, lang)
     elif info["is_weekend"] and info["events"]:
         rest_msg = tr(
             lang,
