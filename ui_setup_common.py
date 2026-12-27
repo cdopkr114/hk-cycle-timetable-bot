@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import secrets
 import traceback
 import urllib.parse
@@ -513,6 +514,41 @@ class _ActionConfirmation(_OneShotConfirmation):
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
         await handle_ui_error(self.db, interaction, error, source="ActionConfirmation")
+
+
+async def preview_class_invite(
+    owner: Any, interaction: discord.Interaction, lang: str,
+    join: Callable[[discord.Interaction, str, tuple[str, int] | None], Awaitable[None]],
+) -> bool:
+    """A forwarded invite cannot silently subscribe someone. Resolve the name locally."""
+    text = owner.code_input.value.strip()
+    if not text.startswith("📅 HKTT CLASS"):
+        return False
+    codes = re.findall(r"\b(?:HK|CLS)-[A-Z0-9]{6}\b", text.upper(), re.ASCII)
+    code = text.splitlines()[-1].strip().upper()
+    cls = owner.db.get_managed_class_by_join_code(code) if codes == [code] and code.startswith("CLS-") else None
+    if not cls:
+        await interaction.response.send_message(
+            tr(lang, "邀請無效或已過期，請向管理員索取最新邀請。", "Invalid or expired invitation. Ask for a new one."),
+            ephemeral=True,
+        )
+        return True
+    name = discord.utils.escape_markdown(discord.utils.escape_mentions(
+        str((cls.get("template") or {}).get("class_name") or "—")[:64]))
+    expected = (cls["class_id"], cls["version"])
+
+    async def accept(click: discord.Interaction) -> None:
+        await join(click, code, expected)
+
+    view = _ActionConfirmation(owner, tr(lang, "確認加入同步", "Join and sync"), accept)
+    view.cancel.label = tr(lang, "取消", "Cancel")
+    await edit_or_send_modal_response(
+        interaction,
+        content=tr(lang, f"🏫 加入 **{name}**（v{cls['version']}）？將取代現有課表和原班同步，持續接收課表及校準更新。",
+                   f"🏫 Join **{name}** (v{cls['version']})? This replaces your timetable and current class sync. Future timetable and calibration updates sync automatically."),
+        embed=None, view=view,
+    )
+    return True
 
 
 async def apply_or_confirm_exit(

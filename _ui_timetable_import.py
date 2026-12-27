@@ -20,6 +20,7 @@ from timetable_parser import (
 from timetable_service import apply_template_to_user, elective_revision, save_electives
 from ui_setup_common import (
     apply_or_confirm_exit,
+    preview_class_invite,
     _SetupNavigation,
     _finish_deferred_response,
     _ProfileChangeModal,
@@ -259,6 +260,8 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
+        if await preview_class_invite(self, interaction, lang, self._join_class):
+            return
         raw_code = _read_share_code(self.code_input.value)
         if raw_code is None:
             await interaction.response.send_message(
@@ -268,63 +271,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
             )
             return
         if raw_code.upper().startswith("CLS-"):
-            from class_sync_service import join_managed_class
-
-            try:
-                joined = self._apply_if_current(join_managed_class, raw_code, default_language=lang)
-            except StaleProfileError:
-                await reject_stale_edit(interaction, lang)
-                return
-            except ValueError as err:
-                err_s = (
-                    "You already manage a class. Please disband it in `/class` before joining another."
-                    if lang == "en"
-                    else (to_zh_hans(str(err)) if lang == "zh-Hans" else str(err))
-                )
-                await interaction.response.send_message(f"⚠️ {err_s}", ephemeral=True)
-                return
-            if joined is None:
-                await interaction.response.send_message(
-                    tr(
-                        lang,
-                        "⚠️ 找不到這個班別同步代碼，或該代碼已輪換／班別已解散。",
-                        "⚠️ Class join code not found, rotated, or class disbanded.",
-                    ),
-                    ephemeral=True,
-                )
-                return
-            cls = joined["class"]
-            if joined["needs_elective_picker"]:
-                await edit_or_send_modal_response(
-                    interaction,
-                    content=tr(
-                        lang,
-                        f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！**\n"
-                        "👇 請點選**你自己的選修科目**，日後班別更新會自動保留你的選擇：",
-                        f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!**\n"
-                        "👇 Pick **your own electives** (preserved automatically across future updates):",
-                    ),
-                    embed=None,
-                    view=self._open(ElectivePickerView,
-                        self.db,
-                        self.user_id,
-                        joined["template"],
-                        self.cooldowns,
-                        source_user=joined["user"],
-                    ),
-                )
-            else:
-                embed, _ = _dashboard_for_user(self.db, self.user_id)
-                await edit_or_send_modal_response(
-                    interaction,
-                    content=tr(
-                        lang,
-                        f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！** 日後課表與停課校準會自動同步，隨時敲 `/timetable` 查課表！",
-                        f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!** Future timetable & calibration updates sync automatically.",
-                    ),
-                    embed=embed,
-                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-                )
+            await self._join_class(interaction, raw_code, None)
             return
 
         def redeem(db: TimetableDB, uid: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool] | None:
@@ -389,6 +336,68 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                 )
 
         await apply_or_confirm_exit(self, interaction, raw_code, apply)
+
+    async def _join_class(self, interaction: discord.Interaction, raw_code: str,
+                          expected: tuple[str, int] | None) -> None:
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
+        from class_sync_service import join_managed_class
+
+        try:
+            joined = self._apply_if_current(join_managed_class, raw_code, default_language=lang, expected_class=expected)
+        except StaleProfileError:
+            await reject_stale_edit(interaction, lang)
+            return
+        except ValueError as err:
+            err_s = (
+                "You already manage a class. Please disband it in `/class` before joining another."
+                if lang == "en"
+                else (to_zh_hans(str(err)) if lang == "zh-Hans" else str(err))
+            )
+            await interaction.response.send_message(f"⚠️ {err_s}", ephemeral=True)
+            return
+        if joined is None:
+            await interaction.response.send_message(
+                tr(
+                    lang,
+                    "⚠️ 找不到這個班別同步代碼，或該代碼已輪換／班別已解散。",
+                    "⚠️ Class join code not found, rotated, or class disbanded.",
+                ),
+                ephemeral=True,
+            )
+            return
+        cls = joined["class"]
+        if joined["needs_elective_picker"]:
+            await edit_or_send_modal_response(
+                interaction,
+                content=tr(
+                    lang,
+                    f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！**\n"
+                    "👇 請點選**你自己的選修科目**，日後班別更新會自動保留你的選擇：",
+                    f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!**\n"
+                    "👇 Pick **your own electives** (preserved automatically across future updates):",
+                ),
+                embed=None,
+                view=self._open(ElectivePickerView,
+                    self.db,
+                    self.user_id,
+                    joined["template"],
+                    self.cooldowns,
+                    source_user=joined["user"],
+                ),
+            )
+        else:
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            await edit_or_send_modal_response(
+                interaction,
+                content=tr(
+                    lang,
+                    f"🏫 **已加入班別 `{cls['class_id']}`（`v{cls['version']}`）！** 日後課表與停課校準會自動同步，隨時敲 `/timetable` 查課表！",
+                    f"🏫 **Joined managed class `{cls['class_id']}` (`v{cls['version']}`)!** Future timetable & calibration updates sync automatically.",
+                ),
+                embed=embed,
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
+            )
+        return
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="ShareCodeRedeemModal")

@@ -620,12 +620,13 @@ def join_managed_class(
     user_id: str | int,
     raw_join_code: str,
     *,
+    expected_class: tuple[str, int] | None = None,
     default_language: str | None = None,
 ) -> dict[str, Any] | None:
     """Join a B2C2B managed class using its CLS-XXXXXX join code."""
     uid = str(user_id)
     cls = db.get_managed_class_by_join_code(raw_join_code)
-    if cls is None:
+    if cls is None or (expected_class and (cls["class_id"], cls["version"]) != expected_class):
         return None
     own_classes = db.list_managed_classes_by_manager(uid)
     if own_classes and all(str(c["class_id"]).upper() != str(cls["class_id"]).upper() for c in own_classes):

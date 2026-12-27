@@ -44,6 +44,10 @@ from ui_setup import DEFAULT_SETUP, ElectivePickerView, SetupDependencies
 from ui_setup_common import _OwnerScopedSubMenu
 from ui_setup_common import (
     _OneShotConfirmation,
+    _ActionConfirmation,
+    preview_class_invite,
+    build_bot_share_links,
+    resolve_interaction_client_id,
     _OwnerScopedModal,
     _ProfileChangeModal,
     StaleProfileError,
@@ -465,12 +469,13 @@ class JoinClassCodeModal(_ProfileChangeModal):
         self._lang_override = lang_override
         self.code_input = discord.ui.TextInput(
             placeholder="CLS-7F3K9A",
+            style=discord.TextStyle.paragraph,
             required=True,
-            max_length=20,
+            max_length=2000,
         )
         self.add_item(
             discord.ui.Label(
-                text=tr(lang, "班別加入碼（由管理者發布）", "Class Join Code from Manager")[:45],
+                text=tr(lang, "班別加入碼或整段邀請", "Class code or full invitation")[:45],
                 component=self.code_input,
             )
         )
@@ -481,11 +486,20 @@ class JoinClassCodeModal(_ProfileChangeModal):
         if cd_msg:
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
+        self.setup = DEFAULT_SETUP
+        if await preview_class_invite(self, interaction, lang, self._join_class):
+            return
+        await self._join_class(interaction, self.code_input.value, None)
+
+    async def _join_class(self, interaction: discord.Interaction, raw_code: str,
+                          expected: tuple[str, int] | None) -> None:
+        lang = _user_lang(self.db, self.user_id, fallback_lang=self._lang_override)
         try:
             res = await asyncio.to_thread(
                 self._apply_if_current,
                 join_managed_class,
-                self.code_input.value,
+                raw_code,
+                expected_class=expected,
                 default_language=lang,
             )
         except ValueError as err:
@@ -729,6 +743,10 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
             code_btn.callback = self._on_copy_code  # type: ignore[method-assign]
             self.add_item(code_btn)
 
+            invite = discord.ui.Button(label=tr(lang, "📨 複製邀請", "📨 Invite"), style=discord.ButtonStyle.success, row=2)
+            invite.callback = self._on_copy_invite  # type: ignore[method-assign]
+            self.add_item(invite)
+
             rotate_btn = discord.ui.Button(label=tr(lang, "🔄 輪換加入碼", "🔄 Rotate Code"), style=discord.ButtonStyle.secondary, row=1)
             rotate_btn.callback = self._on_rotate_code  # type: ignore[method-assign]
             self.add_item(rotate_btn)
@@ -798,7 +816,34 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
             ephemeral=(not is_bot_dm(interaction)),
         )
 
+    async def _on_copy_invite(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        cls = self.db.get_managed_class(self.class_id)
+        if not cls or cls["manager_user_id"] != self.user_id:
+            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            return
+        url = build_bot_share_links(resolve_interaction_client_id(interaction))["user_install_url"]
+        install = f"{url}\n" if url and len(url) <= 1500 else ""
+        steps = tr(lang, "安裝後用 /class → 加入班別同步，貼上整段邀請，核對班別後確認。課表會持續同步。",
+                   "Use /class → Join Class. Paste this invitation, check the class and confirm to receive ongoing updates.")
+        await interaction.response.send_message(
+            content=f"📅 HKTT CLASS\n{install}{steps}\n{cls['join_code']}",
+            ephemeral=not is_bot_dm(interaction),
+        )
+
     async def _on_rotate_code(self, interaction: discord.Interaction) -> None:
+        lang = _user_lang(self.db, self.user_id)
+        cls = self.db.get_managed_class(self.class_id)
+        if not cls or cls["manager_user_id"] != self.user_id or cls["join_code"] != self._join_code:
+            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            content=tr(lang, "輪換後，已發出的邀請及舊碼立即失效。已加入的同學不受影響。",
+                       "Rotating invalidates all previous invitations and the old code immediately. Existing members stay synced."),
+            embed=None, view=_ActionConfirmation(self, tr(lang, "確認輪換", "Rotate code"), self._rotate_confirmed),
+        )
+
+    async def _rotate_confirmed(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_rotate", 5.0, lang)
         if cd_msg:

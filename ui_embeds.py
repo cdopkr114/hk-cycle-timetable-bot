@@ -1165,12 +1165,12 @@ def build_class_admin_embed(
                 tr(
                     norm,
                     f"你的課表會隨班別管理者發布的更新自動同步，同時**完全保留你自己的選修科、自訂提醒與語言偏好**！\n\n"
-                    f"• 🔑 班別代碼：`{metrics['class_id']}`　｜　版本：`v{metrics['version']}`\n"
+                    f"• 班別編號（不能用於加入）：`{metrics['class_id']}`　｜　版本：`v{metrics['version']}`\n"
                     f"• 🏫 學校：**{_clamp(sch_name, 60)}**\n"
                     f"• 🌀 全班校準：{_cal_summary(metrics.get('class_calibration'))}\n"
                     f"• 📢 最新變更：{_clamp(note_loc, 160)}",
                     f"Your core timetable stays synced automatically with your class manager while **preserving your own electives, reminders, and language**!\n\n"
-                    f"• 🔑 Class ID: `{metrics['class_id']}` | Version: `v{metrics['version']}`\n"
+                    f"• Class ID (not a join code): `{metrics['class_id']}` | Version: `v{metrics['version']}`\n"
                     f"• 🏫 School: **{_clamp(sch_name, 60)}**\n"
                     f"• 🌀 Class Calibration: {_cal_summary(metrics.get('class_calibration'))}\n"
                     f"• 📢 Latest Update: {_clamp(note_loc, 160)}",
