@@ -917,32 +917,32 @@ def _timetable_hub_content(lang: str, *, has_timetable: bool, has_school: bool) 
         return tr(
             lang,
             "📄 **課表匯入／更新**：\n"
-            "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`）\n"
-            "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**\n"
+            "• **PDF／檔案匯入**：點 **「📄上傳 PDF/JSON」** 直接在彈窗選檔上傳（本地解析，PDF 2 MB、JSON 512 KB）\n"
+            "• **外部 AI**：先遮蓋姓名及學號。點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**\n"
             "• **日常微調**：點 **「⏱️ 編輯鐘點」** 改上下課時間，或點 **「📝 微調單節」** 視覺化改單節／加提醒：",
             "📄 **Timetable Import & Editor**:\n"
-            "• **PDF / File**: Tap **`📄 Upload PDF`** to upload a `.pdf` (local `pdfplumber` auto-extracts periods & bells) or `.json`\n"
-            "• **Free AI Convert**: Tap **`📋 AI Prompt`** to copy the prompt, or tap **`📥 Paste JSON`** if you already have JSON\n"
+            "• **PDF / File**: Tap **`📄 PDF/JSON`** for local import (PDF 2 MB, JSON 512 KB)\n"
+            "• **External AI**: Hide names and student IDs first. Tap **`📋 AI Prompt`** to copy the prompt, or tap **`📥 Paste JSON`** if you already have JSON\n"
             "• **Quick Edit**: Tap **`⏱️ Bells`** to edit period times, or **`📝 Edit Day`** to edit individual lessons & reminders:",
         )
     if not has_school:
         return tr(
             lang,
             "📄 **課表匯入**：\n"
-            "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`）\n"
-            "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**（或先點「✨ 體驗示例」試玩）：",
+            "• **PDF／檔案匯入**：點 **「📄上傳 PDF/JSON」** 直接在彈窗選檔上傳（本地解析，PDF 2 MB、JSON 512 KB）\n"
+            "• **外部 AI**：先遮蓋姓名及學號。點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**（或先點「✨ 體驗示例」試玩）：",
             "📄 **Timetable Import**:\n"
-            "• **PDF / File**: Tap **`📄 Upload PDF`** to upload a `.pdf` (local `pdfplumber` auto-extracts periods & bells) or `.json`\n"
-            "• **Free AI Convert**: Tap **`📋 AI Prompt`** to copy the prompt, **`📥 Paste JSON`** to import, or **`✨ Try Demo`** to preview:",
+            "• **PDF / File**: Tap **`📄 PDF/JSON`** for local import (PDF 2 MB, JSON 512 KB)\n"
+            "• **External AI**: Hide names and student IDs first. Tap **`📋 AI Prompt`** to copy the prompt, **`📥 Paste JSON`** to import, or **`✨ Try Demo`** to preview:",
         )
     return tr(
         lang,
         "📄 **課表匯入／更新**：\n"
-        "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`）\n"
-        "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**：",
+        "• **PDF／檔案匯入**：點 **「📄上傳 PDF/JSON」** 直接在彈窗選檔上傳（本地解析，PDF 2 MB、JSON 512 KB）\n"
+        "• **外部 AI**：先遮蓋姓名及學號。點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**：",
         "📄 **Timetable Import / Update**:\n"
-        "• **PDF / File**: Tap **`📄 Upload PDF`** to upload a `.pdf` (local `pdfplumber` auto-extracts periods & bells) or `.json`\n"
-        "• **Free AI Convert**: Tap **`📋 AI Prompt`** to copy the prompt, or tap **`📥 Paste JSON`** if you already have JSON:",
+        "• **PDF / File**: Tap **`📄 PDF/JSON`** for local import (PDF 2 MB, JSON 512 KB)\n"
+        "• **External AI**: Hide names and student IDs first. Tap **`📋 AI Prompt`** to copy the prompt, or tap **`📥 Paste JSON`** if you already have JSON:",
     )
 
 

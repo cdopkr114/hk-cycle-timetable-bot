@@ -258,7 +258,7 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         card = _single_day_card(payload, cfg, lang, author)
     if (cfg.get("student") or {}).get("electives_pending"):
         warning = tr(lang, "⚠️ 選修是預選值，請到 `/setup` → 🎯 確認選修。",
-                     "⚠️ Electives are provisional. Use `/setup` → 🎯 Confirm electives.")
+                     "⚠️ Electives are provisional. Use `/setup` → 🎯 Electives.")
         card.description = _clamp(warning + "\n" + (card.description or ""), 4096)
         _enforce_embed_budget(card)
     return card
@@ -971,7 +971,7 @@ def build_setup_dashboard_embed(
                 tr(lang, "無須分組選修", "No elective splits needed")
                 if has_electives
                 else (
-                    tr(lang, "待確認，請點「🎯 確認選修」" if pending else "待點選修分組", "Pending — tap 🎯 Confirm electives" if pending else "Pending selection")
+                    tr(lang, "待確認，請點「🎯 確認選修」" if pending else "待點選修分組", "Pending — tap 🎯 Electives" if pending else "Pending selection")
                     if has_timetable
                     else tr(lang, "匯入課表後點選下拉選單", "Available after importing class timetable")
                 )

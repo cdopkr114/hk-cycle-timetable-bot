@@ -404,15 +404,29 @@ def _calendar_result(user: dict[str, Any], lang: str, shared_key: str | None = N
 
 
 def _json_clock_notice(parsed: dict[str, Any], lang: str) -> str:
+    backup = tr(lang, "\n💾 只還原個人課表。請到 `/setup` 檢查校曆、校準及私訊，班別關係需在 `/class` 另行設定。",
+                "\n💾 Personal timetable only. Check calendar, calibration and DMs in `/setup`. Set up class sync separately in `/class`.") if parsed.get("personal_backup") else ""
     # Interactive imports use strict_periods. The only non-fatal notices are
     # incomplete or inconsistent clocks that need a manual check.
     if not parsed.get("warnings"):
-        return ""
-    return tr(
+        return backup
+    return backup + tr(
         lang,
         "\n⚠️ 部分鐘點缺漏或不一致，請核對每節時間及放學時間。",
         "\n⚠️ Some lesson times are missing or inconsistent. Check the bells and dismissal time.",
     )
+
+
+def _json_error(parsed: dict[str, Any], lang: str) -> str:
+    location = parsed.get("error_position")
+    if location:
+        line, column = location
+        reason = tr(lang, f"第 {line} 行第 {column} 字附近格式有誤，請檢查引號、括號和逗號。",
+                    f"Invalid JSON near line {line}, column {column}. Check quotes, brackets and commas.")
+    else:
+        reason = tr(lang, str(parsed["error"]), "Check the timetable grid, periods and subjects. Use a timetable JSON file.")
+    return tr(lang, f"⚠️ **JSON 匯入失敗**：{reason} 修正後點「📥 貼課表 JSON」或「📄上傳 PDF/JSON」。",
+              f"⚠️ **JSON import failed**: {reason} Then use 📥 Paste JSON or 📄 PDF/JSON.")
 
 
 class PasteAiJsonModal(_ProfileChangeModal):
@@ -439,19 +453,12 @@ class PasteAiJsonModal(_ProfileChangeModal):
         lang = _user_lang(self.db, self.user_id)
         parsed = parse_ai_json_timetable(self.json_input.value, strict_periods=True)
         if not parsed["ok"]:
-            raw_err = to_zh_hans(parsed["error"]) if lang == "zh-Hans" else parsed["error"]
-            err_msg = tr(lang, f"⚠️ **JSON 匯入失敗**：{raw_err}", f"⚠️ **JSON import failed**: {raw_err}")
+            err_msg = _json_error(parsed, lang)
             if len((self.json_input.value or "").strip()) >= 3900:
                 err_msg += tr(
                     lang,
-                    "\n\n⚠️ **偵測到貼入內容已達 Discord 彈窗 4000 字上限（後半段已被截斷）！**\n"
-                    "👉 請二選一解決：\n"
-                    "1️⃣ 請 AI 將這份 JSON **壓縮成單行無換行格式** 再貼入（可省約 1/3 字數）；\n"
-                    "2️⃣ 存成 `.json` 檔改點 **「📄 上傳 PDF」** 在彈窗直接上傳（同時支援 `.pdf` 與 `.json`，無 4000 字限制）！",
-                    "\n\n⚠️ **Input hit Discord's 4000-character limit (truncated)!**\n"
-                    "👉 Two easy fixes:\n"
-                    "1️⃣ Ask the AI to output **minified single-line JSON** and paste again; or\n"
-                    "2️⃣ Save it as a `.json` file and upload it via **`📄 Upload PDF`** (no character limit)!",
+                    "\n接近 4000 字上限，內容可能不完整。可改用單行無換行格式，或上傳 .json 檔。",
+                    "\nNear the 4000-character limit. The text may be incomplete. Try compact JSON or upload a file.",
                 )
             await interaction.response.send_message(
                 clamp_content(err_msg),
@@ -513,7 +520,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
         lang = _user_lang(db, user_id)
         super().__init__(
             db=db, user_id=user_id,
-            title=tr(lang, "📄 上傳班別課表 PDF（本地免費解析）", "📄 Upload Timetable PDF / JSON")[:45]
+            title=tr(lang, "📄上傳 PDF/JSON", "📄 Upload Timetable PDF / JSON")[:45]
         )
         self.cooldowns = cooldowns
         self.lang = lang
@@ -523,8 +530,8 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 text=tr(lang, "選擇班別課表 PDF（亦支援 .json 檔案）", "Select Timetable PDF (also accepts .json)")[:45],
                 description=tr(
                     lang,
-                    "上限 2 MB；PDF 採本地 pdfplumber 零 AI 費用自動辨識每節時間與選修組別",
-                    "Max 2 MB; local pdfplumber extracts periods, bell times & electives at zero AI cost",
+                    "PDF 上限 2 MB，JSON 上限 512 KB。檔案由機器人本地解析。",
+                    "PDF up to 2 MB · JSON up to 512 KB. Parsed locally by the bot.",
                 )[:100],
                 component=self.pdf_upload,
             )
@@ -608,10 +615,9 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 return
             parsed = parse_ai_json_timetable(raw_txt, strict_periods=True)
             if not parsed["ok"]:
-                err_s = to_zh_hans(parsed["error"]) if lang == "zh-Hans" else parsed["error"]
                 await _finish_deferred_response(
                     interaction,
-                    content=tr(lang, f"⚠️ **JSON 匯入失敗**：{err_s}", f"⚠️ **JSON import failed**: {err_s}"),
+                    content=_json_error(parsed, lang),
                     embed=None,
                     view=self.setup.timetable_view(self.db, self.cooldowns, self.user_id, setup=self.setup),
                 )
@@ -655,9 +661,9 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 tr(
                     lang,
                     "ℹ️ **截圖／照片無法由本地 `pdfplumber` 直接讀表哦！**\n"
-                    "👉 請點 **「📋 AI Prompt」** 複製指令連同課表圖片丟給任意免費 AI，再點 **「📥 貼課表 JSON」** 貼回匯入！",
+                    "👉 若使用外部 AI，請先遮蓋姓名及學號，只提供課表區域與 **「📋 AI Prompt」**，再點 **「📥 貼課表 JSON」** 貼回匯入！",
                     "ℹ️ **Screenshots/photos cannot be read by local `pdfplumber`.**\n"
-                    "👉 Tap **`📋 AI Prompt`**, send the prompt + photo to any free AI, then tap **`📥 Paste JSON`** to import!",
+                    "👉 Tap **`📋 AI Prompt`**, hide names and student IDs before sharing the cropped timetable with any AI, then tap **`📥 Paste JSON`** to import!",
                 ),
                 ephemeral=True,
             )

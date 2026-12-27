@@ -379,9 +379,9 @@ class MoreMenuView(_OwnerScopedSubMenu):
             content=tr(
                 lang,
                 "💾 **已匯出你的個人課表 JSON 備份檔**（含每節課表、上下課鐘點與 Day 提醒）！\n"
-                "以後升班或重設時，點 `/setup` → `📄 課表匯入` → `📄 上傳 PDF` 直接上傳這份 `.json` 檔就能秒還原哦！",
+                "以後升班或重設時，點 `/setup` → `📄 課表匯入` → `📄上傳 PDF/JSON` 上傳檔案。只還原個人課表，不含校曆綁定、校準、私訊設定或班別關係。",
                 "💾 **Exported your personal timetable JSON backup** (lessons, bell times & day reminders)!\n"
-                "To restore later, run `/setup` → `📄 Timetable` → `📄 Upload PDF` and upload this `.json` file.",
+                "To restore later, run `/setup` → `📄 Timetable` → `📄 PDF/JSON` and upload the file. Calendar binding, calibration, DMs and class membership or ownership are excluded.",
             ),
             file=discord.File(buf, filename=f"timetable_{safe_cls}_backup.json"),
             ephemeral=(not is_bot_dm(interaction)),
@@ -403,8 +403,8 @@ class MoreMenuView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=tr(
                 lang,
-                f"⚠️ **確定要刪除你在本機器人內的全部個人課表、校準與分享碼嗎？**（此操作無法復原）{warn_zh}",
-                f"⚠️ **Permanently delete all your timetable, calibration, and share-code data?** (Cannot be undone){warn_en}",
+                f"⚠️ **確定要刪除你在本機器人內的全部個人課表、校準與分享碼嗎？**（此操作無法復原）{warn_zh}\n個人課表備份不會還原校曆、校準、私訊設定或班別關係。",
+                f"⚠️ **Permanently delete all your timetable, calibration, and share-code data?** (Cannot be undone){warn_en}\nTimetable backups do not restore calendars, calibration, DMs or class relationships.",
             ),
             embed=None,
             view=self._open(ConfirmDeleteView, self.db, self.cooldowns, self.user_id),

@@ -139,11 +139,18 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
         draft = {"school_name": "Example", "academic_year": "2026-27", "calendar_payload": {"cycle_days": {"2026-09-01": 1}},
                  "calendar_mode": "snapshot", "cycle_length": 6}
         view = SnapshotPreviewConfirmView(*self.args, draft)
+        async def consent():
+            click = _MockInter("stu")
+            await view.confirm_publish_btn.callback(click)
+            return click.response.edits[-1]["view"]
+        confirm = await consent()
+        self.assertTrue(self.student()["managed_class_id"])
         with patch.object(self.db, "adopt_calendar_snapshot", side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
-                await view.confirm_publish_btn.callback(_MockInter("stu"))
+                await confirm.confirm.callback(_MockInter("stu"))
         self.assertEqual(self.db.search_calendar_snapshots("Example"), [])
-        await view.confirm_publish_btn.callback(_MockInter("stu"))
+        confirm = await consent()
+        await confirm.confirm.callback(_MockInter("stu"))
         await view.confirm_publish_btn.callback(_MockInter("stu"))
         self.assertEqual(len(self.db.search_calendar_snapshots("Example")), 1)
         self.assertFalse(self.student()["managed_class_id"])

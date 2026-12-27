@@ -2295,6 +2295,7 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
     except json.JSONDecodeError as err:
         return {
             "ok": False,
+            "error_position": (err.lineno, err.colno),
             "error": f"JSON 格式有誤（第 {err.lineno} 行第 {err.colno} 字）：{err.msg}。請確認沒有漏掉括號或逗號。",
             "template": {},
         }
@@ -2550,4 +2551,5 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
             and all(isinstance(item.get(field), str) for field in ("option", "teacher", "room"))
             and ("inherit" not in item or item["inherit"] in ("teacher", "room"))
         }
-    return {"ok": True, "error": "", "template": template, "warnings": warnings}
+    return {"ok": True, "error": "", "template": template, "warnings": warnings,
+            "personal_backup": "day_tips" in data and "electives_summary" in data}

@@ -491,7 +491,7 @@ class TimetableMenuView(_OwnerScopedSubMenu):
         self._revision = timetable_revision(user)
         has_timetable = _user_has_timetable(user)
 
-        pdf_btn = discord.ui.Button(label=tr(lang, "📄 上傳 PDF", "📄 Upload PDF"), style=discord.ButtonStyle.primary, row=0)
+        pdf_btn = discord.ui.Button(label=tr(lang, "📄上傳 PDF/JSON", "📄 PDF/JSON"), style=discord.ButtonStyle.primary, row=0)
         pdf_btn.callback = self._on_upload_pdf  # type: ignore[method-assign]
         self.add_item(pdf_btn)
 
@@ -529,11 +529,11 @@ class TimetableMenuView(_OwnerScopedSubMenu):
             title=tr(lang, "🤖 Track B — 萬能零 AI 成本匯入步驟", "🤖 Track B — Zero-Cost AI JSON Import"),
             description=tr(
                 lang,
-                "1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt（不會夾帶這張說明卡），連同課表截圖或 PDF 丟給任意免費 AI\n"
-                "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕貼回匯入（若 JSON 超過 4000 字，也可存成 `.json` 檔點「📄 上傳 PDF」上傳）！\n"
+                "🔒 先遮蓋姓名及學號，只提供課表區域。也可返回上傳 PDF 由機器人本地解析。\n1️⃣ **長按本訊息 → 點「複製文字」**，只會複製上方純 Prompt（不會夾帶這張說明卡），連同課表截圖或 PDF 丟給任意免費 AI\n"
+                "2️⃣ 複製 AI 輸出的 JSON，點下方綠色按鈕貼回匯入（若 JSON 超過 4000 字，也可存成 `.json` 檔點「📄上傳 PDF/JSON」上傳）！\n"
                 "💡 切 App 問 AI 回來若群組內的臨時訊息消失，重敲 `/setup` → `📄 課表匯入` → `📥 貼課表 JSON` 就能直接貼（在機器人私訊 DM 用 `/setup` 則永不消失）！",
-                "1️⃣ **Long-press this message → Copy Text** (copies ONLY the pure prompt above), then send it with your timetable PDF/photo to any free AI\n"
-                "2️⃣ Copy the single-line JSON output and tap the green button below to import (or save as `.json` and upload via `📄 Upload PDF`)!",
+                "🔒 Hide names and student IDs. Crop to the grid, or go back to upload a PDF for local parsing.\n1️⃣ **Long-press this message → Copy Text** (copies ONLY the pure prompt above), then send it with your timetable PDF/photo to any free AI\n"
+                "2️⃣ Copy the single-line JSON output and tap the green button below to import (or save as `.json` and upload via `📄 PDF/JSON`)!",
             ),
             color=0x5865F2,
         )
@@ -717,7 +717,7 @@ class SetupDashboardView(discord.ui.View):
             self.add_item(self.open_personal_hub)
 
         if has_electives and ((user or {}).get("raw_class_template") or {}).get("electives_pending"):
-            confirm_btn = discord.ui.Button(label=tr(lang, "🎯 確認選修", "🎯 Confirm electives"),
+            confirm_btn = discord.ui.Button(label=tr(lang, "🎯 確認選修", "🎯 Electives"),
                                             style=discord.ButtonStyle.primary, row=0)
             confirm_btn.callback = self._on_pending_electives  # type: ignore[method-assign]
             self.add_item(confirm_btn)

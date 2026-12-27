@@ -30,7 +30,7 @@ class ProfileStates(unittest.IsolatedAsyncioTestCase):
         user, _ = apply_template_to_user(self.db, "a", tpl, default_language="en")
         self.assertIn("Pending", build_setup_dashboard_embed(user, None).description)
         view = SetupDashboardView(self.db, "a")
-        button = next(item for item in view.children if "Confirm electives" in item.label)
+        button = next(item for item in view.children if "🎯 Electives" in item.label)
         x = _MockInter("a")
         await button.callback(x)
         self.assertIn("electives", x.response.edits[-1]["content"])
@@ -57,3 +57,22 @@ class ProfileStates(unittest.IsolatedAsyncioTestCase):
             x = _MockInter(lang)
             await modal.on_submit(x)
             self.assertIn("/setup", x.response.edits[-1]["content"])
+
+    async def test_invalid_json_and_file_limits(self):
+        from ui_setup import PasteAiJsonModal, UploadTimetablePdfModal
+        for lang in ("zh-Hant", "zh-Hans", "en"):
+            self.db.upsert_user(lang, language=lang)
+            args = (self.db, CooldownManager(), lang)
+            label = UploadTimetablePdfModal(*args).children[0]
+            self.assertIn("512 KB", label.description)
+            self.assertIn("2 MB", label.description)
+            modal = PasteAiJsonModal(*args)
+            modal.json_input._value = "{\n!" + "x" * 3900
+            x = _MockInter(lang)
+            await modal.on_submit(x)
+            msg = str(x.response.sent)
+            self.assertIn("4000", msg)
+            self.assertNotIn("Expecting", msg)
+            if lang == "en":
+                self.assertIn("line 2, column 1", msg)
+                self.assertNotIn("truncated", msg)
