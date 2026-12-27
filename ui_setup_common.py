@@ -454,6 +454,9 @@ class _OneShotConfirmation(discord.ui.View):
 
 
 class _OwnerScopedSubMenu(discord.ui.View):
+    # The concrete setup menu supplies this factory when composing its views.
+    dashboard_view: type[discord.ui.View]
+
     def __init__(
         self,
         db: TimetableDB,
@@ -487,12 +490,10 @@ class _OwnerScopedSubMenu(discord.ui.View):
         await handle_ui_error(self.db, interaction, error, source=type(self).__name__)
 
     async def _go_home(self, interaction: discord.Interaction) -> None:
-        from ui_setup import SetupDashboardView
-
         lang_override = getattr(self, "lang", None)
         embed, _ = _dashboard_for_user(self.db, self.user_id, lang_override=lang_override)
         await interaction.response.edit_message(
             content=None,
             embed=embed,
-            view=SetupDashboardView(self.db, self.user_id, self.cooldowns, lang_override=lang_override),
+            view=self.dashboard_view(self.db, self.user_id, self.cooldowns, lang_override=lang_override),
         )

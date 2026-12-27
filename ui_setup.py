@@ -107,18 +107,19 @@ from ui_setup_common import (
     reject_stale_edit,
     resolve_interaction_client_id,
 )
-from ui_setup_editors import (
+from _ui_lesson_editor import (
     AddLessonModal,
     CustomBellModal,
     EditDayTipModal,
     EditLessonDetailModal,
     EditTimetableView,
+    _timetable_hub_content,
     _build_day_editor_embed,
     _editor_day_list_and_mode,
     _normalize_subject_code,
     build_user_backup_json,
 )
-from ui_setup_library import (
+from _ui_calendar_library import (
     CalendarLibraryView,
     CalendarSearchModal,
     CalendarSnapshotPickerView,
@@ -2565,40 +2566,6 @@ def _format_bound_school_banner(school: dict[str, Any], lang: str = "zh-Hant") -
     )
 
 
-def _timetable_hub_content(lang: str, *, has_timetable: bool, has_school: bool) -> str:
-    if has_timetable:
-        return tr(
-            lang,
-            "📄 **課表匯入／更新**：\n"
-            "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`）\n"
-            "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**\n"
-            "• **日常微調**：點 **「⏱️ 編輯鐘點」** 改上下課時間，或點 **「📝 微調單節」** 視覺化改單節／加提醒：",
-            "📄 **Timetable Import & Editor**:\n"
-            "• **PDF / File**: Tap **`📄 Upload PDF`** to upload a `.pdf` (local `pdfplumber` auto-extracts periods & bells) or `.json`\n"
-            "• **Free AI Convert**: Tap **`📋 AI Prompt`** to copy the prompt, or tap **`📥 Paste JSON`** if you already have JSON\n"
-            "• **Quick Edit**: Tap **`⏱️ Bells`** to edit period times, or **`📝 Edit Day`** to edit individual lessons & reminders:",
-        )
-    if not has_school:
-        return tr(
-            lang,
-            "📄 **課表匯入**：\n"
-            "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`）\n"
-            "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**（或先點「✨ 體驗示例」試玩）：",
-            "📄 **Timetable Import**:\n"
-            "• **PDF / File**: Tap **`📄 Upload PDF`** to upload a `.pdf` (local `pdfplumber` auto-extracts periods & bells) or `.json`\n"
-            "• **Free AI Convert**: Tap **`📋 AI Prompt`** to copy the prompt, **`📥 Paste JSON`** to import, or **`✨ Try Demo`** to preview:",
-        )
-    return tr(
-        lang,
-        "📄 **課表匯入／更新**：\n"
-        "• **PDF／檔案匯入**：點 **「📄 上傳 PDF」** 直接在彈窗選檔上傳（本地 `pdfplumber` 自動抓每節時間，亦支援 `.json`）\n"
-        "• **免費 AI 轉換**：點 **「📋 AI Prompt」** 取得指令，若已經拿到 JSON 就直接點 **「📥 貼課表 JSON」**：",
-        "📄 **Timetable Import / Update**:\n"
-        "• **PDF / File**: Tap **`📄 Upload PDF`** to upload a `.pdf` (local `pdfplumber` auto-extracts periods & bells) or `.json`\n"
-        "• **Free AI Convert**: Tap **`📋 AI Prompt`** to copy the prompt, or tap **`📥 Paste JSON`** if you already have JSON:",
-    )
-
-
 class LanguagePickerView(_OwnerScopedSubMenu):
     """1-tap trilingual switcher (Traditional Chinese / Simplified Chinese / English)."""
 
@@ -3579,3 +3546,12 @@ class SetupDashboardView(discord.ui.View):
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
         await handle_ui_error(self.db, interaction, error, source="SetupDashboardView")
+
+
+# Bind the destinations only after both menus have been defined. Entry points
+# import these same classes, so their buttons work even without starting bot.py.
+_OwnerScopedSubMenu.dashboard_view = SetupDashboardView
+CustomBellModal.dashboard_view = SetupDashboardView
+CalendarSnapshotPickerView.dashboard_view = SetupDashboardView
+SnapshotPreviewConfirmView.dashboard_view = SetupDashboardView
+EditTimetableView.timetable_view = TimetableMenuView

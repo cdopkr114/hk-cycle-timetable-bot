@@ -1,0 +1,34 @@
+"""Check local dependencies, including imports inside individual callbacks."""
+
+import ast
+from graphlib import TopologicalSorter
+from pathlib import Path
+import unittest
+
+
+def _imports(path):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            for name in node.names:
+                yield name.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            yield node.module.split(".")[0]
+
+
+class ModuleDependencies(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[1]
+        cls.dependencies = {p.stem: set(_imports(p)) for p in root.glob("*.py")}
+
+    def test_application_modules_have_no_import_cycle(self):
+        graph = {name: refs & self.dependencies.keys() for name, refs in self.dependencies.items()}
+        TopologicalSorter(graph).prepare()
+
+    def test_rendering_and_services_keep_their_boundaries(self):
+        self.assertNotIn("db", self.dependencies["ui_embeds"])
+        for name in ("schedule_engine", "class_sync_service", "profile_guard", "timetable_service", "db"):
+            with self.subTest(module=name):
+                refs = self.dependencies[name]
+                self.assertNotIn("discord", refs)
+                self.assertFalse([ref for ref in refs if ref.lstrip("_").startswith("ui_")])

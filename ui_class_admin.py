@@ -40,10 +40,10 @@ from schedule_engine import (
     parse_flexible_date,
 )
 from ui_embeds import build_class_admin_embed
+from ui_setup import ElectivePickerView, _OwnerScopedSubMenu
 from ui_setup_common import (
     _OneShotConfirmation,
     _OwnerScopedModal,
-    _OwnerScopedSubMenu,
     _ProfileChangeModal,
     StaleProfileError,
     current_profile,
@@ -475,8 +475,6 @@ class JoinClassCodeModal(_ProfileChangeModal):
         )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        from ui_setup import ElectivePickerView
-
         lang = _user_lang(self.db, self.user_id, fallback_lang=self._lang_override)
         cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_join", 5.0, lang)
         if cd_msg:
