@@ -9,6 +9,7 @@ from typing import Any
 
 import discord
 
+from class_sync_service import shared_template
 from db import CooldownManager, TimetableDB
 from i18n import to_zh_hans, tr
 from timetable_parser import (
@@ -278,7 +279,7 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
             code = db.redeem_share_code(raw_code, require_valid_template=True)
             if code is None:
                 return None
-            tpl = code["payload"].get("template") or {}
+            tpl = shared_template(code["payload"].get("template") or {})
             user_rec, picker = apply_template_to_user(
                 db, uid, tpl, school_key=code["school_key"] or None, default_language=lang
             )
@@ -318,7 +319,8 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                         "👇 請在下方下拉選單點選**你自己的選修科目**，按確認就 10 秒完工啦：",
                         f"✅ **Share code `{redeemed['code']}` applied!**\n"
                         "👇 Choose **your own electives** below and tap Confirm:",
-                    ) + _calendar_result(user_rec, lang, redeemed.get("school_key")),
+                    ) + tr(lang, "\n這是一次複製，不會自動更新。", "\nOne-time copy. No automatic updates.")
+                    + _calendar_result(user_rec, lang, redeemed.get("school_key")),
                     embed=None,
                     view=self._open(ElectivePickerView, self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
                 )
@@ -330,7 +332,8 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                         lang,
                         f"✅ **成功套用分享碼 `{redeemed['code']}`**！",
                         f"✅ **Share code `{redeemed['code']}` applied!**",
-                    ) + _calendar_result(user_rec, lang, redeemed.get("school_key")),
+                    ) + tr(lang, "\n這是一次複製，不會自動更新。", "\nOne-time copy. No automatic updates.")
+                    + _calendar_result(user_rec, lang, redeemed.get("school_key")),
                     embed=embed,
                     view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                 )

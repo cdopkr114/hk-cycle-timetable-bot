@@ -215,13 +215,13 @@ def _classmate_invite(lang: str, code: str, install_url: str) -> tuple[str, disc
     if install_url:
         content = tr(
             lang,
-            "📅 HKTT 同班課表\n"
+            "📅 HKTT 同班課表（一次複製，不會自動更新）\n"
             "➕ 安裝到個人帳號（已安裝可跳過）\n{url}\n"
             "在 Discord 輸入 /setup →「輸分享碼」。若看到「分享更多」，先點進去。\n"
             "貼上整段邀請或以下分享碼\n{code}",
-            "📅 HKTT Class Timetable\n"
+            "📅 HKTT Class Timetable · One-time copy, no automatic updates\n"
             "➕ Add to My Apps (skip if already installed)\n{url}\n"
-            "In Discord, run /setup → Share Code. If you see More, choose More → Redeem.\n"
+            "In Discord, run /setup → Enter Code. If you see More, choose More → Enter Code.\n"
             "Paste this whole invitation or just the code below\n{code}",
         ).format(url=install_url, code=code)
         guide = tr(
@@ -234,7 +234,7 @@ def _classmate_invite(lang: str, code: str, install_url: str) -> tuple[str, disc
         guide = tr(
             lang,
             "暫時無法取得安裝連結。已安裝的同學可在 `/setup` →「輸分享碼」貼上上方代碼。",
-            "Install link unavailable. Classmates with HKTT can paste the code in `/setup` → Share Code.",
+            "Install link unavailable. Classmates with HKTT can paste the code in `/setup` → Enter Code.",
         )
     tips = tr(
         lang,
@@ -258,12 +258,12 @@ class MoreMenuView(_OwnerScopedSubMenu):
         self.lang = lang
         has_timetable = bool(user and any((user.get("cycle_days") or {}).values()))
 
-        redeem_btn = discord.ui.Button(label=tr(lang, "🔗 輸分享碼", "🔗 Redeem"), style=discord.ButtonStyle.success, row=0)
+        redeem_btn = discord.ui.Button(label=tr(lang, "🔗 輸分享碼", "🔗 Enter Code"), style=discord.ButtonStyle.success, row=0)
         redeem_btn.callback = self._on_redeem  # type: ignore[method-assign]
         self.add_item(redeem_btn)
 
         if has_timetable:
-            create_share_btn = discord.ui.Button(label=tr(lang, "📤 生分享碼", "📤 Share Code"), style=discord.ButtonStyle.success, row=0)
+            create_share_btn = discord.ui.Button(label=tr(lang, "📤 生分享碼", "📤 Create Code"), style=discord.ButtonStyle.success, row=0)
             create_share_btn.callback = self._on_create_share  # type: ignore[method-assign]
             self.add_item(create_share_btn)
 

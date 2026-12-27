@@ -163,12 +163,23 @@ def _serialize_class_pack_bounded(pack: dict[str, Any]) -> str:
     return compact
 
 
-def _public_template(raw: dict[str, Any]) -> dict[str, Any]:
+def _shared_grid(grid: Any) -> Any:
+    """Only timetable fields can cross a sharing boundary, including legacy codes."""
+    if not isinstance(grid, dict):
+        return {}
+    fields = ("period", "time", "subject", "teacher", "room", "room_override")
+    return {
+        day: [{key: deepcopy(item[key]) for key in fields if key in item}
+              for item in lessons if isinstance(item, dict)]
+        for day, lessons in grid.items() if isinstance(lessons, list)
+    }
+
+
+def shared_template(raw: dict[str, Any]) -> dict[str, Any]:
     # Older backups could contain both the class grid and a resolved personal
     # profile. Only the editable class fields belong in a public share.
-    result = {key: deepcopy(raw[key]) for key in _TEMPLATE_FIELDS if key in raw}
-    if not result.get("grid") and isinstance(raw.get("cycle_days"), dict):
-        result["grid"] = deepcopy(raw["cycle_days"])
+    result = {key: deepcopy(raw[key]) for key in _TEMPLATE_FIELDS if key != "grid" and key in raw}
+    result["grid"] = _shared_grid(raw.get("grid") or raw.get("cycle_days"))
     result["day_tips"] = {}
     return result
 
@@ -183,10 +194,10 @@ def strip_personal_template_fields(user: dict[str, Any]) -> dict[str, Any]:
         any((raw_tpl.get("grid") or {}).values())
         or any((raw_tpl.get("cycle_days") or {}).values())
     ):
-        tpl = _public_template(raw_tpl)
+        tpl = shared_template(raw_tpl)
         # If template has no elective splits, reflect manager's latest visual edits from cycle_days
         if not tpl.get("elective_groups") and any((user.get("cycle_days") or {}).values()):
-            tpl["grid"] = deepcopy(user["cycle_days"])
+            tpl["grid"] = _shared_grid(user["cycle_days"])
             grid_day_nums = [int(k) for k in tpl["grid"].keys() if str(k).isdigit()]
             if grid_day_nums:
                 tpl["cycle_length"] = max(int(tpl.get("cycle_length") or 0), max(grid_day_nums))
@@ -213,7 +224,7 @@ def strip_personal_template_fields(user: dict[str, Any]) -> dict[str, Any]:
         "bell_from_source": bool(user.get("bell_schedule")),
         "subjects": merge_subject_metadata(user.get("subjects")),
         "elective_groups": {},
-        "grid": deepcopy(cycle_days),
+        "grid": _shared_grid(cycle_days),
         "day_tips": {},
         "source_track": "managed_class",
     }
@@ -325,7 +336,7 @@ def sync_member_to_class(
         if not preserved_personal_cal:
             db.update_user_calibration(uid, cls_cal, source=next_cal_source)
     else:
-        tpl = deepcopy(cls.get("template") or {})
+        tpl = shared_template(cls.get("template") or {})
         raw_grid = tpl.get("grid") if isinstance(tpl.get("grid"), dict) else tpl.get("cycle_days")
         if not isinstance(raw_grid, dict) or not any(
             isinstance(item, dict) and str(item.get("subject") or "").strip()
@@ -636,7 +647,7 @@ def join_managed_class(
     if own_classes and already_in:
         # A manager submitting their own code must not overwrite unpublished edits.
         return {"class": cls, "user": existing, "needs_elective_picker": False,
-                "template": cls.get("template") or {}, "already_member": True}
+                "template": shared_template(cls.get("template") or {}), "already_member": True}
     sync_res = sync_member_to_class(
         db,
         uid,
@@ -651,7 +662,7 @@ def join_managed_class(
         "class": refreshed_cls,
         "user": sync_res["user"],
         "needs_elective_picker": sync_res["needs_elective_picker"],
-        "template": cls.get("template") or {},
+        "template": shared_template(cls.get("template") or {}),
         "already_member": already_in,
     }
 
@@ -705,7 +716,7 @@ def export_class_pack_json(
     if str(cls["manager_user_id"]) != uid:
         raise PermissionError("只有班別管理者可以匯出班別部署包。")
 
-    tpl = _public_template(cls.get("template") or {})
+    tpl = shared_template(cls.get("template") or {})
     tpl["subjects"] = _minimal_custom_subjects(tpl.get("subjects"))
 
     school_key = str(cls.get("school_key") or "").strip()
@@ -1031,7 +1042,7 @@ def import_class_pack_json(
     parsed_tpl = parse_ai_json_timetable(json.dumps(raw_tpl, ensure_ascii=False), strict_periods=True)
     if not parsed_tpl["ok"]:
         raise ValueError(f"課表範本驗證失敗：{parsed_tpl['error']}")
-    template = _public_template(parsed_tpl["template"])
+    template = shared_template(parsed_tpl["template"])
 
     raw_sch = data.get("school")
     if raw_sch is not None and not isinstance(raw_sch, dict):
@@ -1095,7 +1106,7 @@ def import_class_pack_json(
             has_anchor_week=bool(off_cfg.get("anchor_week")),
         )
         # Ensure canonical exportable representation fits within the 512 KB round-trip budget before persisting
-        export_check_tpl = _public_template(template)
+        export_check_tpl = shared_template(template)
         export_check_tpl["subjects"] = _minimal_custom_subjects(export_check_tpl.get("subjects"))
         export_check_school: dict[str, Any] = {
             "name": school_name,
@@ -1156,7 +1167,7 @@ def import_class_pack_json(
             )
     else:
         cls_cal = _validate_class_calibration(data.get("class_calibration"), default_length=cycle_len)
-        export_check_tpl = _public_template(template)
+        export_check_tpl = shared_template(template)
         export_check_tpl["subjects"] = _minimal_custom_subjects(export_check_tpl.get("subjects"))
         canonical_pack_bytes = len(
             json.dumps(

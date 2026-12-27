@@ -724,7 +724,7 @@ class SetupDashboardView(discord.ui.View):
 
         if not has_timetable and not has_school:
             redeem_btn = discord.ui.Button(
-                label=tr(lang, "🔗 輸分享碼", "🔗 Share Code"),
+                label=tr(lang, "🔗 輸分享碼", "🔗 Enter Code"),
                 style=discord.ButtonStyle.success,
                 row=1,
             )

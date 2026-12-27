@@ -34,7 +34,7 @@ class ShareInvitationTests(unittest.IsolatedAsyncioTestCase):
     async def test_copy_text_alone_installs_and_redeems_across_languages(self):
         for lang, entry, more in (("zh-Hant", "輸分享碼", "分享更多"),
                                   ("zh-Hans", "输分享码", "分享更多"),
-                                  ("en", "Share Code", "More")):
+                                  ("en", "Enter Code", "More")):
             with self.subTest(lang=lang):
                 reply = await self._share(lang)
                 self.assertTrue(reply["ephemeral"])
