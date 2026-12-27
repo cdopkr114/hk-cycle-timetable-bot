@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import re
-import secrets
 
 import discord
 
+from calendar_service import bind_local_calendar
 from db import CooldownManager, TimetableDB
 from i18n import tr
 from schedule_engine import normalize_week_parity, parse_date_ranges_text, parse_flexible_date
 from ui_setup_common import (
     _ProfileChangeModal,
     StaleProfileError,
-    current_profile,
     _dashboard_for_user,
     _user_lang,
     edit_or_send_modal_response,
@@ -149,28 +148,11 @@ class OfflineCalendarModal(_ProfileChangeModal):
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
         try:
-            with current_profile(self.db, self.user_id, self._revision):
-                school_key = f"offline-{secrets.token_hex(6)}"
-
-                self.db.upsert_school(
-                    school_key=school_key,
-                    name=s_name,
-                    short_name=s_name[:18],
-                    calendar_mode="offline",
-                    cycle_length=c_len,
-                    offline_config={
-                        "cycle_length": c_len,
-                        "anchor_date": anchor_d,
-                        "anchor_day": anchor_day,
-                        "use_hk_holidays": use_hk,
-                        "school_weekdays": [0, 1, 2, 3, 4],
-                        "holidays": holidays_list,
-                        "exams": [],
-                        "compressed": [],
-                    },
-                )
-                self.db.leave_managed_class(self.user_id)
-                self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+            bind_local_calendar(
+                self.db, self.user_id, self._revision,
+                name=s_name, mode="offline", use_hk_holidays=use_hk, holidays=holidays_list,
+                cycle_length=c_len, anchor_date=anchor_d, anchor_day=anchor_day,
+            )
         except StaleProfileError:
             await reject_stale_edit(interaction, lang)
             return
@@ -282,29 +264,11 @@ class OddEvenCalendarModal(_ProfileChangeModal):
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
         try:
-            with current_profile(self.db, self.user_id, self._revision):
-                school_key = f"oddeven-{secrets.token_hex(6)}"
-
-                self.db.upsert_school(
-                    school_key=school_key,
-                    name=s_name,
-                    short_name=s_name[:18],
-                    calendar_mode="odd_even",
-                    cycle_length=10,
-                    offline_config={
-                        "calendar_mode": "odd_even",
-                        "cycle_length": 10,
-                        "anchor_date": anchor_d,
-                        "anchor_week": anchor_week,
-                        "use_hk_holidays": use_hk,
-                        "school_weekdays": [0, 1, 2, 3, 4],
-                        "holidays": holidays_list,
-                        "exams": [],
-                        "compressed": [],
-                    },
-                )
-                self.db.leave_managed_class(self.user_id)
-                self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+            bind_local_calendar(
+                self.db, self.user_id, self._revision,
+                name=s_name, mode="odd_even", use_hk_holidays=use_hk, holidays=holidays_list,
+                cycle_length=10, anchor_date=anchor_d, anchor_week=anchor_week,
+            )
         except StaleProfileError:
             await reject_stale_edit(interaction, lang)
             return
@@ -389,27 +353,11 @@ class WeeklyCalendarModal(_ProfileChangeModal):
         use_hk = self.hk_holidays.value.strip().lower() in ("是", "y", "yes", "true", "1", "對", "对")
         s_name = self.school_name.value.strip()
         try:
-            with current_profile(self.db, self.user_id, self._revision):
-                school_key = f"weekly-{secrets.token_hex(6)}"
-
-                self.db.upsert_school(
-                    school_key=school_key,
-                    name=s_name,
-                    short_name=s_name[:18],
-                    calendar_mode="weekly",
-                    cycle_length=5,
-                    offline_config={
-                        "calendar_mode": "weekly",
-                        "cycle_length": 5,
-                        "use_hk_holidays": use_hk,
-                        "school_weekdays": [0, 1, 2, 3, 4],
-                        "holidays": holidays_list,
-                        "exams": [],
-                        "compressed": [],
-                    },
-                )
-                self.db.leave_managed_class(self.user_id)
-                self.db.upsert_user(self.user_id, school_key=school_key, clear_calibration=True)
+            bind_local_calendar(
+                self.db, self.user_id, self._revision,
+                name=s_name, mode="weekly", use_hk_holidays=use_hk, holidays=holidays_list,
+                cycle_length=5,
+            )
         except StaleProfileError:
             await reject_stale_edit(interaction, lang)
             return

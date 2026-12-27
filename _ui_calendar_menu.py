@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import logging
 import secrets
 from typing import Any
@@ -14,6 +12,7 @@ import discord
 from _ui_calendar_forms import OfflineCalendarModal, OddEvenCalendarModal, WeeklyCalendarModal
 from _ui_calendar_library import CalendarLibraryView
 from _ui_calibration import CalibrationView, EditOfflineEventsModal
+from calendar_service import bind_website_calendar
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, to_zh_hans, tr
 from ssrf_guard import FetchBlockedError, SSRFBlockedError
@@ -22,7 +21,6 @@ from ui_setup_common import (
     _OwnerScopedSubMenu,
     _ProfileChangeModal,
     StaleProfileError,
-    current_profile,
     _dashboard_for_user,
     _user_lang,
     error_location,
@@ -131,8 +129,7 @@ class WebsiteIcsModal(_ProfileChangeModal):
             return
 
         try:
-            with current_profile(self.db, self.user_id, self._revision):
-                self._bind_school(info, custom_name)
+            self._bind_school(info, custom_name)
         except StaleProfileError:
             await _finish_deferred_response(
                 interaction, content=tr(lang, "⚠️ 課表已變更，請重新開啟 `/setup` 再綁定。",
@@ -153,139 +150,9 @@ class WebsiteIcsModal(_ProfileChangeModal):
         )
 
     def _bind_school(self, info: dict[str, Any], custom_name: str) -> None:
-        target_key = info["school_key"]
-        existing_sch = self.db.get_school(target_key)
-        # Never let a user binding overwrite or re-mode a shared/directory school with changed feed URLs
-        failed_urls = set(info.get("failed_probe_urls") or [])
-        empty_urls = set(info.get("empty_probe_urls") or [])
-        if existing_sch is not None:
-            ex_cyc = (existing_sch.get("cycle_ics_url") or "").strip()
-            ex_ev = (existing_sch.get("events_ics_url") or "").strip()
-            ex_mode_chk = existing_sch.get("calendar_mode") or "ics"
-            new_cyc = (info.get("cycle_ics_url") or "").strip()
-            new_ev = (info.get("events_ics_url") or "").strip()
-            prev_ev_failed_chk = bool(
-                ex_ev
-                and new_cyc == ex_cyc
-                and (ex_ev in failed_urls or (not new_ev and info.get("events_probe_failed")))
-            )
-            effective_cyc = new_cyc or ex_cyc
-            effective_ev = ex_ev if prev_ev_failed_chk else (new_ev or ex_ev)
-            cycle_conflict = bool(ex_cyc and new_cyc and ex_cyc != new_cyc)
-            is_shared = self.db.is_school_shared_or_directory(target_key, exclude_user_id=self.user_id)
-            shared_feed_change = is_shared and (
-                (effective_cyc, effective_ev) != (ex_cyc, ex_ev)
-                or (bool(new_cyc) and ex_mode_chk not in ("ics", "hybrid"))
-            )
-            if cycle_conflict or shared_feed_change:
-                pair_digest = hashlib.sha256(
-                    json.dumps([new_cyc, new_ev], ensure_ascii=False).encode("utf-8")
-                ).hexdigest()[:12]
-                target_key = "usr-" + pair_digest
-                existing_sch = self.db.get_school(target_key)
-                if existing_sch is not None and (
-                    (existing_sch.get("cycle_ics_url") or "").strip() != new_cyc
-                    or (existing_sch.get("events_ics_url") or "").strip() != new_ev
-                ):
-                    target_key = f"usr-{secrets.token_hex(6)}"
-                    existing_sch = None
-
-        next_ext_events: Any
-        last_err = "partial_rrule_unsupported" if info.get("has_incomplete_rrule") else ""
-        if existing_sch is not None:
-            display_name = existing_sch.get("name") or custom_name or info["name_hint"]
-            short_name = existing_sch.get("short_name") or custom_name or display_name[:18]
-            off_cfg_to_save = dict(existing_sch.get("offline_config") or {})
-            cal_page_url = existing_sch.get("calendar_page_url") or info["calendar_page_url"]
-            ex_cyc_cur = (existing_sch.get("cycle_ics_url") or "").strip()
-            ex_ev_cur = (existing_sch.get("events_ics_url") or "").strip()
-            cyc_url = info["cycle_ics_url"] or ex_cyc_cur
-            prev_ev_failed = bool(
-                ex_ev_cur
-                and cyc_url == ex_cyc_cur
-                and (ex_ev_cur in failed_urls or (not info["events_ics_url"] and info.get("events_probe_failed")))
-            )
-            prev_ev_confirmed_empty = bool(
-                ex_ev_cur and cyc_url == ex_cyc_cur and ex_ev_cur in empty_urls
-            )
-            ev_url = (
-                ex_ev_cur
-                if (prev_ev_failed or prev_ev_confirmed_empty)
-                else (info["events_ics_url"] or ex_ev_cur)
-            )
-            saved_cycle_len = max(int(info["cycle_length"] or 0), int(existing_sch.get("cycle_length") or 0)) or 6
-            ex_mode = existing_sch.get("calendar_mode") or "ics"
-            if ex_mode == "hybrid":
-                saved_mode = "hybrid"
-            elif not info["cycle_ics_url"] and ex_mode in ("offline", "odd_even", "weekly"):
-                saved_mode = ex_mode
-            else:
-                saved_mode = "ics" if cyc_url else ex_mode
-            # Prefer isolated external events cache when retaining an existing events_ics_url
-            new_evs = list(info["event_ranges"] or [])
-            inline_evs = list(
-                info["inline_event_ranges"] if "inline_event_ranges" in info else new_evs
-            )
-            if prev_ev_confirmed_empty:
-                merged_events = inline_evs
-                next_ext_events = []
-            elif prev_ev_failed or (
-                ex_ev_cur and not info["events_ics_url"] and cyc_url == ex_cyc_cur
-            ):
-                cached_ext = existing_sch.get("cache_external_events")
-                existing_evs = list(cached_ext) if cached_ext is not None else []
-                seen_ev_keys = {(e.get("start"), e.get("end"), e.get("summary")) for e in existing_evs}
-                base_cycle_evs = inline_evs if prev_ev_failed else new_evs
-                merged_events = existing_evs + [
-                    e for e in base_cycle_evs if (e.get("start"), e.get("end"), e.get("summary")) not in seen_ev_keys
-                ]
-                next_ext_events = cached_ext
-                if prev_ev_failed or info.get("events_probe_failed") or cached_ext is None:
-                    last_err = "events_feed_unavailable"
-            else:
-                merged_events = new_evs
-                next_ext_events = (
-                    list(info["external_events"])
-                    if "external_events" in info
-                    else (None if ev_url else [])
-                )
-        else:
-            display_name = custom_name or info["name_hint"]
-            short_name = custom_name or display_name[:18]
-            off_cfg_to_save = {"user_submitted_ics": True}
-            cal_page_url = info["calendar_page_url"]
-            cyc_url = info["cycle_ics_url"]
-            ev_url = info["events_ics_url"]
-            saved_cycle_len = info["cycle_length"]
-            saved_mode = "ics"
-            merged_events = info["event_ranges"]
-            next_ext_events = (
-                list(info["external_events"])
-                if "external_events" in info
-                else (None if ev_url else [])
-            )
-        school = self.db.upsert_school(
-            school_key=target_key,
-            name=display_name,
-            short_name=short_name,
-            calendar_mode=saved_mode,
-            calendar_page_url=cal_page_url,
-            cycle_ics_url=cyc_url,
-            events_ics_url=ev_url,
-            cycle_length=saved_cycle_len,
-            offline_config=off_cfg_to_save,
+        bind_website_calendar(
+            self.db, self.user_id, self._revision, info, custom_name, self.setup.local_now,
         )
-        self.db.update_school_cache(
-            target_key,
-            cycle_days=info["cycle_days"] or (existing_sch.get("cache_cycle_days") if existing_sch else {}) or {},
-            event_ranges=merged_events,
-            synced_at_ts=self.setup.local_now().timestamp(),
-            synced_at_local=self.setup.local_now().strftime("%Y-%m-%d %H:%M HKT"),
-            last_error=last_err,
-            external_events=next_ext_events,
-        )
-        self.db.leave_managed_class(self.user_id)
-        self.db.upsert_user(self.user_id, school_key=school["school_key"], clear_calibration=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="WebsiteIcsModal")

@@ -18,13 +18,13 @@ from calendar_parser import (
     get_calendar_ai_conversion_prompt,
     validate_calendar_json_with_weekday_crosscheck,
 )
+from calendar_service import adopt_snapshot, publish_snapshot, select_library_calendar
 from db import CooldownManager, TimetableDB, infer_academic_year
 from i18n import to_zh_hans, tr
 from ui_setup_common import (
     _OwnerScopedModal,
     _SetupNavigation,
     StaleProfileError,
-    current_profile,
     reject_stale_edit,
     timetable_revision,
     _OwnerScopedSubMenu,
@@ -547,12 +547,10 @@ class CalendarSnapshotPickerView(_SetupNavigation, discord.ui.View):
             return
         picked = self._options[values[0]]
         try:
-            with current_profile(self.db, self.user_id, self._revision):
-                if picked.startswith("ics:"):
-                    bound = self.db.bind_existing_school(self.user_id, picked[4:])
-                else:
-                    adopted = self.db.adopt_calendar_snapshot(self.user_id, picked)
-                self._revision = timetable_revision(self.db.get_user(self.user_id))
+            directory = picked.startswith("ics:")
+            bound, adopted, self._revision = select_library_calendar(
+                self.db, self.user_id, self._revision, picked[4:] if directory else picked, directory=directory,
+            )
         except StaleProfileError:
             await reject_stale_edit(interaction, lang)
             return
@@ -706,8 +704,9 @@ class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
             await reject_stale_edit(interaction, lang)
             return
         try:
-            with current_profile(self.db, self.user_id, self._revision):
-                adopted = self.db.adopt_calendar_snapshot(self.user_id, self.existing_match["snapshot_id"])
+            adopted = adopt_snapshot(
+                self.db, self.user_id, self._revision, self.existing_match["snapshot_id"],
+            )
         except StaleProfileError:
             await reject_stale_edit(interaction, lang)
             return
@@ -744,21 +743,7 @@ class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
             await reject_stale_edit(interaction, lang)
             return
         try:
-            with current_profile(self.db, self.user_id, self._revision):
-                snap = self.db.create_calendar_snapshot(
-                    school_name=self.draft["school_name"],
-                    academic_year=self.draft["academic_year"],
-                    calendar_payload=self.draft["calendar_payload"],
-                    calendar_mode=self.draft["calendar_mode"],
-                    cycle_length=int(self.draft["cycle_length"]),
-                    source_url=self.draft.get("source_url", ""),
-                    source_sha256=self.draft.get("source_sha256", ""),
-                    creator_user_id=self.user_id,
-                    initial_adopt_count=0,
-                )
-                adopted = self.db.adopt_calendar_snapshot(self.user_id, snap["snapshot_id"])
-                if adopted is None:
-                    raise RuntimeError("New calendar snapshot could not be applied")
+            adopted = publish_snapshot(self.db, self.user_id, self._revision, self.draft)
         except StaleProfileError:
             await reject_stale_edit(interaction, lang)
             return

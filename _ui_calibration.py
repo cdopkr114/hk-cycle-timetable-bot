@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import re
-import secrets
 from typing import Any
 
 import discord
 
+from calendar_service import save_calendar_ranges
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, tr
 from schedule_engine import (
@@ -438,13 +438,10 @@ class EditOfflineEventsModal(_OwnerScopedModal):
         holidays_list.extend(self._hidden["holidays"])
         exams_list.extend(self._hidden["exams"])
         compressed_list.extend(self._hidden["compressed"])
-        with self.db.transaction():
-            user = self.db.get_user(self.user_id)
-            latest = self.db.get_school(user["school_key"]) if user and user.get("school_key") else None
-            stale = not latest or self._source != (editor_context(user), latest.get("offline_config") or {})
-            if not stale and latest is not None:
-                self._save_ranges(latest, holidays_list, exams_list, compressed_list)
-        if stale:
+        saved = save_calendar_ranges(
+            self.db, self.user_id, self._source, holidays_list, exams_list, compressed_list,
+        )
+        if not saved:
             await reject_stale_edit(interaction, lang)
             return
         embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -458,87 +455,6 @@ class EditOfflineEventsModal(_OwnerScopedModal):
             embed=embed,
             view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
-
-    def _save_ranges(
-        self, school: dict[str, Any], holidays_list: list[dict[str, str]],
-        exams_list: list[dict[str, str]], compressed_list: list[dict[str, str]],
-    ) -> None:
-        off_cfg = dict(school.get("offline_config") or {})
-        off_cfg["holidays"] = holidays_list
-        off_cfg["exams"] = exams_list
-        off_cfg["compressed"] = compressed_list
-
-        has_live_ev_ics = bool((school.get("events_ics_url") or "").strip())
-        raw_cached_ev = list(school.get("cache_events") or [])
-        next_cached_ev = (
-            raw_cached_ev
-            if has_live_ev_ics
-            else [
-                ev
-                for ev in raw_cached_ev
-                if not (set(ev.get("tags") or []) & {"holiday", "exam", "compressed"})
-            ]
-        )
-
-        # Copy-on-write isolation: never mutate a shared HK directory school, snapshot, demo, or another user's school in place!
-        if self.db.is_school_shared_or_directory(school["school_key"], exclude_user_id=self.user_id):
-            if off_cfg.get("directory_source") in ("ics_events", "web_calendar", "ics_events_only", "web_calendar_only"):
-                off_cfg["cycle_length_placeholder"] = True
-            off_cfg.pop("directory_source", None)
-            off_cfg.pop("directory_site", None)
-            off_cfg.setdefault("_calendar_origin", school["school_key"])
-            target_key = f"fork-{secrets.token_hex(6)}"
-            self.db.upsert_school(
-                school_key=target_key,
-                name=school["name"],
-                short_name=school["short_name"],
-                calendar_mode=school["calendar_mode"],
-                calendar_page_url=school.get("calendar_page_url", ""),
-                cycle_ics_url=school.get("cycle_ics_url", ""),
-                events_ics_url=school.get("events_ics_url", ""),
-                cycle_length=int(school["cycle_length"]),
-                offline_config=off_cfg,
-            )
-            if school.get("cache_cycle_days") or next_cached_ev or has_live_ev_ics:
-                self.db.update_school_cache(
-                    target_key,
-                    cycle_days=school.get("cache_cycle_days") or {},
-                    event_ranges=next_cached_ev,
-                    synced_at_ts=float(school.get("synced_at_ts") or 0.0) if has_live_ev_ics else 0.0,
-                    synced_at_local=(school.get("synced_at_local", "") if has_live_ev_ics else ""),
-                    last_error="",
-                )
-            else:
-                self.db.update_school_cache(
-                    target_key,
-                    cycle_days={},
-                    event_ranges=[],
-                    synced_at_ts=0.0,
-                    synced_at_local="",
-                    last_error="",
-                )
-            self.db.upsert_user(self.user_id, school_key=target_key, clear_calibration=False)
-        else:
-            self.db.upsert_school(
-                school_key=school["school_key"],
-                name=school["name"],
-                short_name=school["short_name"],
-                calendar_mode=school["calendar_mode"],
-                calendar_page_url=school.get("calendar_page_url", ""),
-                cycle_ics_url=school.get("cycle_ics_url", ""),
-                events_ics_url=school.get("events_ics_url", ""),
-                cycle_length=int(school["cycle_length"]),
-                offline_config=off_cfg,
-            )
-            if not has_live_ev_ics and len(next_cached_ev) != len(raw_cached_ev):
-                self.db.update_school_cache(
-                    school["school_key"],
-                    cycle_days=school.get("cache_cycle_days") or {},
-                    event_ranges=next_cached_ev,
-                    synced_at_ts=0.0,
-                    synced_at_local="",
-                    last_error="",
-                )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="EditOfflineEventsModal")
