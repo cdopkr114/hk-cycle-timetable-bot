@@ -22,6 +22,7 @@ import discord
 
 from db import CooldownManager, TimetableDB
 from i18n import LANGUAGE_LABELS, normalize_lang, tr
+from notification_service import DM_TIME_PRESETS, ReminderSettings
 from schedule_engine import (
     build_user_schedule_payload,
     discover_school_ics,
@@ -201,9 +202,6 @@ class AiTrackBView(_SetupEntry, _ui_timetable_import.AiTrackBView):
     pass
 
 
-DM_TIME_PRESETS = ["20:00", "20:30", "21:00", "21:30", "22:00", "22:30"]
-
-
 class DmPushSettingsView(discord.ui.View):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str, *, setup: SetupDependencies | None = None) -> None:
         self.setup = setup if setup is not None else DEFAULT_SETUP
@@ -214,13 +212,8 @@ class DmPushSettingsView(discord.ui.View):
         user = db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language"))
         self.lang = lang
-        enabled = bool(user and user.get("dm_push_enabled"))
-        cur_time = (user or {}).get("dm_push_time") or "21:00"
-
-        self._enabled = enabled
-        self._time = cur_time
-        self._revision = timetable_revision(user)
-        self._used = False
+        self._settings = ReminderSettings.from_user(user)
+        enabled, cur_time = self._settings.enabled, self._settings.time
 
         toggle_btn = discord.ui.Button(
             label=(
@@ -274,46 +267,19 @@ class DmPushSettingsView(discord.ui.View):
             return False
         return True
 
-    def _matches(self, user: dict[str, Any] | None) -> bool:
-        return bool(
-            user and not self._used
-            and user["dm_push_enabled"] == self._enabled
-            and user["dm_push_time"] == self._time
-            and timetable_revision(user) == self._revision
-        )
-
     def _stale_message(self) -> str:
         return tr(self.lang, "⚠️ 提醒設定或課表已變更，請從 `/setup` 重新打開提醒設定。",
                   "⚠️ Your reminders or timetable changed. Reopen reminder settings from `/setup`.")
 
     def _save_settings(self, *, enabled: bool, chosen: str | None = None) -> tuple[dict[str, Any], bool]:
-        """Apply the displayed action and its delivery marker in one transaction."""
-        with self.db.transaction():
-            user = self.db.get_user(self.user_id)
-            if not self._matches(user):
-                raise StaleProfileError
-            updated = self.db.update_user_dm_push(self.user_id, enabled=enabled, push_time=chosen)
-            if updated is None:
-                raise StaleProfileError
-            skip_tonight = False
-            if enabled:
-                now = self.setup.local_now()
-                today = now.date().isoformat()
-                slot = updated["dm_push_time"]
-                skip_tonight = now.strftime("%H:%M") > slot or (
-                    slot == self._time and updated["dm_last_pushed_date"] >= today
-                )
-                if skip_tonight:
-                    self.db.mark_dm_pushed(self.user_id, max(today, updated["dm_last_pushed_date"]))
-                elif chosen is not None and slot != self._time:
-                    self.db.mark_dm_pushed(self.user_id, "")
-        self._used = True
-        return updated, skip_tonight
+        return self._settings.save(
+            self.db, self.user_id, self.setup.local_now, enabled=enabled, chosen=chosen,
+        )
 
     async def _on_toggle(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         user = self.db.get_user(self.user_id)
-        next_state = not self._enabled
+        next_state = not self._settings.enabled
         if next_state and (user is None or not any((user.get("cycle_days") or {}).values())):
             await interaction.response.send_message(
                 tr(
@@ -372,7 +338,7 @@ class DmPushSettingsView(discord.ui.View):
             )
             return
         values = (interaction.data or {}).get("values", [])
-        if not self._enabled or len(values) != 1 or values[0] not in DM_TIME_PRESETS:
+        if not self._settings.enabled or len(values) != 1 or values[0] not in DM_TIME_PRESETS:
             await interaction.response.send_message(self._stale_message(), ephemeral=True)
             return
         chosen = values[0]
@@ -412,7 +378,7 @@ class DmPushSettingsView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        if not self._enabled or not self._matches(user):
+        if not self._settings.enabled or not self._settings.matches(user):
             await interaction.response.send_message(self._stale_message(), ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -424,7 +390,7 @@ class DmPushSettingsView(discord.ui.View):
             now_dt=self.setup.local_now(),
             track_metrics=False,
         )
-        if not self._matches(self.db.get_user(self.user_id)):
+        if not self._settings.matches(self.db.get_user(self.user_id)):
             await interaction.followup.send(self._stale_message(), ephemeral=True)
             return
         if payload.get("kind") == "unconfigured":

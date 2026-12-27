@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, to_zh_hans, tr
+from notification_service import DeliverySlot, delivery_decision, record_unsent_dm
 from schedule_engine import (
     build_user_schedule_payload,
     get_local_now,
@@ -1253,16 +1254,7 @@ class TimetableBotClient(discord.Client):
             await asyncio.sleep(6 * 3600)
 
     def _record_unsent_dm(self, profile: dict[str, Any], target_date: str, *, disable: bool) -> bool:
-        """Do not apply a stale skip or delivery failure to a newly edited profile."""
-        uid = profile["discord_user_id"]
-        with self.db.transaction():
-            if self.db.get_user(uid) != profile:
-                return False
-            if disable:
-                self.db.update_user_dm_push(uid, enabled=False)
-            else:
-                self.db.mark_dm_pushed(uid, target_date)
-            return True
+        return record_unsent_dm(self.db, profile, target_date, disable=disable)
 
     async def dispatch_due_dm_pushes(self, now_dt: datetime | None = None) -> dict[str, int]:
         """Deliver nightly tomorrow-school-day timetable cards to users whose HKT push time is due."""
@@ -1288,16 +1280,12 @@ class TimetableBotClient(discord.Client):
                 break
             uid = str(u["discord_user_id"])
             target_date = str(u.get("_push_target_date") or local_date_iso)
-            def still_due(profile: dict[str, Any] | None, *, slot=u["dm_push_time"], target=target_date) -> bool:
-                return bool(
-                    profile and profile.get("dm_push_enabled") and profile.get("dm_push_time") == slot
-                    and (profile.get("dm_last_pushed_date") or "") < target
-                )
+            slot = DeliverySlot(u["dm_push_time"], target_date)
 
             fresh = None
             try:
                 fresh = await asyncio.to_thread(self.db.get_user, uid)
-                if not fresh or not still_due(fresh):
+                if not fresh or not slot.still_due(fresh):
                     stats["skipped"] += 1
                     continue
                 if not fresh.get("managed_class_id") and not any((fresh.get("cycle_days") or {}).values()):
@@ -1317,33 +1305,18 @@ class TimetableBotClient(discord.Client):
 
                 payload, runtime_cfg = await build_card()
                 post_sync = await asyncio.to_thread(self.db.get_user, uid)
-                if (
-                    post_sync is not None
-                    and still_due(post_sync)
-                    and post_sync.get("managed_class_id") == fresh.get("managed_class_id")
-                    and int(post_sync.get("synced_class_version") or 0) > int(fresh.get("synced_class_version") or 0)
-                ):
+                if post_sync is not None and slot.class_advanced(fresh, post_sync):
                     # A version bump may be lazy sync *or* a publication after
                     # the builder read the old profile. Never attach the newer
                     # revision to an older card. Retry once, then rely on the
                     # final profile check (including on the quiet path).
                     fresh = post_sync
                     payload, runtime_cfg = await build_card()
-                info = payload.get("info") or {}
-                if payload.get("has_live_ics") and info.get("live_ok") is False and not info.get("cycle_day"):
-                    # A failed refresh without a usable day is inconclusive.
-                    # Keep this slot eligible for the regular catch-up window.
+                decision = delivery_decision(payload, fresh)
+                if decision == "retry":
                     stats["skipped"] += 1
                     continue
-                if (
-                    payload.get("kind") != "single"
-                    or payload.get("not_found")
-                    or not info.get("cycle_day")
-                    # A missing key can be a partial import. Only an explicit
-                    # empty day (or a completely empty profile) is a known gap.
-                    or not any((fresh.get("cycle_days") or {}).values())
-                    or (fresh.get("cycle_days") or {}).get(str(info.get("cycle_day"))) == []
-                ):
+                if decision == "skip":
                     await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=False)
                     stats["skipped"] += 1
                     continue
@@ -1360,7 +1333,7 @@ class TimetableBotClient(discord.Client):
                 # Both the calendar refresh and Discord lookup may take several
                 # seconds. Respect opt-outs, deletions and edits during that time.
                 latest = await asyncio.to_thread(self.db.get_user, uid)
-                if self._stopping or self.is_closed() or not still_due(latest) or latest != fresh:
+                if self._stopping or self.is_closed() or not slot.still_due(latest) or latest != fresh:
                     stats["skipped"] += 1
                     continue
                 if now_dt is None and get_local_now().date() != current.date():
