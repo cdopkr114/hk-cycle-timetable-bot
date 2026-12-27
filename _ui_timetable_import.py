@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Callable
 from typing import Any
+
 import discord
+
 from db import CooldownManager, TimetableDB
 from i18n import to_zh_hans, tr
 from timetable_parser import (
@@ -29,7 +32,6 @@ from ui_setup_common import (
     handle_ui_error,
     reject_stale_edit,
 )
-from collections.abc import Callable
 
 
 MAX_JSON_BYTES = 512 * 1024  # 512 KB

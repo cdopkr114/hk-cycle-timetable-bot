@@ -27,7 +27,9 @@ class ModuleDependencies(unittest.TestCase):
 
     def test_rendering_and_services_keep_their_boundaries(self):
         self.assertNotIn("db", self.dependencies["ui_embeds"])
-        for name in ("schedule_engine", "class_sync_service", "profile_guard", "timetable_service", "db"):
+        core = {"schedule_engine", "class_sync_service", "profile_guard", "timetable_service", "db"}
+        core.update(name for name in self.dependencies if name.startswith("_db_"))
+        for name in sorted(core):
             with self.subTest(module=name):
                 refs = self.dependencies[name]
                 self.assertNotIn("discord", refs)

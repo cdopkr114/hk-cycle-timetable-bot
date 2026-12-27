@@ -23,3 +23,30 @@ ui_embeds → schedule_engine ⇄ class_sync_service
 - 设置界面通过业务服务写入。让导航由上层组合，共用规则由下层模块提供，避免子模块反向导入入口。
 - 先解除反向依赖，再按业务边界拆分设置界面和持久化逻辑。每步保留原有测试及断言。
 - `tests/test_timetable_snapshots.py` 固定时钟，用合成数据检查 29 份原版 `Embed.to_dict()` 输出，覆盖三语、同步提示、压缩课表、空课表和长度限制。测试只读快照，遇到差异先检查具体字段。
+
+## 拆分后的入口
+
+```text
+bot → ui_setup → _ui_calendar_menu → _ui_calendar_forms
+                                   → _ui_calendar_library
+                                   → _ui_calibration
+               → _ui_sharing → _ui_lesson_editor
+                             → _ui_timetable_import
+ui_setup_editors、ui_setup_library → ui_setup
+设置视图 → ui_setup_common → profile_guard → db
+设置视图 → timetable_service → class_sync_service → calendar_rules
+schedule_engine → class_sync_service
+                → calendar_rules
+db → _db_schools、_db_profiles、_db_classes → _db_core
+```
+
+这张图只列出主要导入。设置视图由 `ui_setup` 统一绑定主页、课表菜单和外部调用。业务代码从 `ui_setup` 引用完整视图，原来的编辑器和校历库导入路径仍可用。`_ui_*` 文件是内部实现，不能单独用作应用入口。
+
+数据库调用方继续构造 `db.TimetableDB`。连接、建表、事务及备份由 `SQLiteStore` 管理，学校、档案、班别操作共享同一个连接。跨表的校历采用、分享码与删档保留在 `TimetableDB`。独立备份继续使用 `bot_ctl.sh backup`，脚本调用 `db.py backup` 后仅加载连接与备份所需的代码。
+
+## 回归检查
+
+- `tests/test_module_dependencies.py` 遍历项目根目录 Python 模块的导入语句，含回调内的导入。它检查循环依赖、展示层直接访问数据库以及核心服务反向依赖界面的情况。
+- `tests/test_setup_navigation.py` 检查主页返回、课表菜单、语言和用户上下文。
+- `tests/test_storage_composition.py` 在一次事务中写入学校、用户和班别，主动中断，确认所有写入一起回滚且下一次写入正常。
+- 使用 `python -m unittest discover -s tests` 在 Python 3.11、3.12 分别验收。覆盖率属于主进程语句覆盖率，独立备份子进程由运维脚本测试直接验证。
