@@ -19,6 +19,7 @@ from timetable_parser import (
 )
 from timetable_service import apply_template_to_user, elective_revision, save_electives
 from ui_setup_common import (
+    apply_or_confirm_exit,
     _SetupNavigation,
     _finish_deferred_response,
     _ProfileChangeModal,
@@ -336,55 +337,58 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
             )
             return code, tpl, user_rec, picker
 
-        try:
-            redeemed = self._apply_if_current(redeem)
-        except StaleProfileError:
-            await reject_stale_edit(interaction, lang)
-            return
-        except ValueError as err:
-            await interaction.response.send_message(
-                tr(lang, f"⚠️ {err}", f"⚠️ Invalid or corrupted share code template."),
-                ephemeral=True,
-            )
-            return
-        if redeemed is None:
-            await interaction.response.send_message(
-                tr(
-                    lang,
-                    "⚠️ 找不到這個分享碼，或該分享碼已過期／已被刪除。",
-                    "⚠️ Share code not found, expired, or revoked.",
-                ),
-                ephemeral=True,
-            )
-            return
+        async def apply(interaction: discord.Interaction) -> None:
+            try:
+                redeemed = self._apply_if_current(redeem)
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
+            except ValueError as err:
+                await interaction.response.send_message(
+                    tr(lang, f"⚠️ {err}", f"⚠️ Invalid or corrupted share code template."),
+                    ephemeral=True,
+                )
+                return
+            if redeemed is None:
+                await interaction.response.send_message(
+                    tr(
+                        lang,
+                        "⚠️ 找不到這個分享碼，或該分享碼已過期／已被刪除。",
+                        "⚠️ Share code not found, expired, or revoked.",
+                    ),
+                    ephemeral=True,
+                )
+                return
 
-        redeemed, template, user_rec, needs_picker = redeemed
+            redeemed, template, user_rec, needs_picker = redeemed
 
-        if needs_picker:
-            await edit_or_send_modal_response(
-                interaction,
-                content=tr(
-                    lang,
-                    f"✅ **成功套用分享碼 `{redeemed['code']}`**（已複製學校校曆＋全班課表框架）！\n"
-                    "👇 請在下方下拉選單點選**你自己的選修科目**，按確認就 10 秒完工啦：",
-                    f"✅ **Share code `{redeemed['code']}` applied!** (Copied school calendar & class template)\n"
-                    "👇 Choose **your own electives** below and tap Confirm:",
-                ),
-                embed=None,
-                view=self._open(ElectivePickerView, self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
-            )
-        else:
-            embed, _ = _dashboard_for_user(self.db, self.user_id)
-            await edit_or_send_modal_response(
-                interaction,
-                content=tr(
-                    lang,
-                    f"✅ **成功套用分享碼 `{redeemed['code']}`**！現在隨時可敲 `/timetable` 查課表啦！",
-                    f"✅ **Share code `{redeemed['code']}` applied!** Run `/timetable` anytime to view your schedule!",
-                ),
-                embed=embed,
-                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-            )
+            if needs_picker:
+                await edit_or_send_modal_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        f"✅ **成功套用分享碼 `{redeemed['code']}`**（已複製學校校曆＋全班課表框架）！\n"
+                        "👇 請在下方下拉選單點選**你自己的選修科目**，按確認就 10 秒完工啦：",
+                        f"✅ **Share code `{redeemed['code']}` applied!** (Copied school calendar & class template)\n"
+                        "👇 Choose **your own electives** below and tap Confirm:",
+                    ),
+                    embed=None,
+                    view=self._open(ElectivePickerView, self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
+                )
+            else:
+                embed, _ = _dashboard_for_user(self.db, self.user_id)
+                await edit_or_send_modal_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        f"✅ **成功套用分享碼 `{redeemed['code']}`**！現在隨時可敲 `/timetable` 查課表啦！",
+                        f"✅ **Share code `{redeemed['code']}` applied!** Run `/timetable` anytime to view your schedule!",
+                    ),
+                    embed=embed,
+                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
+                )
+
+        await apply_or_confirm_exit(self, interaction, raw_code, apply)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="ShareCodeRedeemModal")
@@ -447,34 +451,37 @@ class PasteAiJsonModal(_ProfileChangeModal):
             return
 
         template = parsed["template"]
-        try:
-            user_rec, needs_picker = self._apply_if_current(apply_template_to_user, template)
-        except StaleProfileError:
-            await reject_stale_edit(interaction, lang)
-            return
-        if needs_picker:
-            await edit_or_send_modal_response(
-                interaction,
-                content=tr(
-                    lang,
-                    "✅ **JSON 課表格式驗證成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
-                    "✅ **Timetable JSON validated!**\n👇 Elective groups detected — pick your personal electives below:",
-                ) + _json_clock_notice(parsed, lang),
-                embed=None,
-                view=self._open(ElectivePickerView, self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
-            )
-        else:
-            embed, _ = _dashboard_for_user(self.db, self.user_id)
-            await edit_or_send_modal_response(
-                interaction,
-                content=tr(
-                    lang,
-                    "✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
-                    "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
-                ) + _json_clock_notice(parsed, lang),
-                embed=embed,
-                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-            )
+        async def apply(interaction: discord.Interaction) -> None:
+            try:
+                user_rec, needs_picker = self._apply_if_current(apply_template_to_user, template)
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
+            if needs_picker:
+                await edit_or_send_modal_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        "✅ **JSON 課表格式驗證成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
+                        "✅ **Timetable JSON validated!**\n👇 Elective groups detected — pick your personal electives below:",
+                    ) + _json_clock_notice(parsed, lang),
+                    embed=None,
+                    view=self._open(ElectivePickerView, self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
+                )
+            else:
+                embed, _ = _dashboard_for_user(self.db, self.user_id)
+                await edit_or_send_modal_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        "✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
+                        "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
+                    ) + _json_clock_notice(parsed, lang),
+                    embed=embed,
+                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
+                )
+
+        await apply_or_confirm_exit(self, interaction, template.get("class_name") or tr(lang, "個人課表", "personal timetable"), apply)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="PasteAiJsonModal")
@@ -601,33 +608,37 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                 )
                 return
             tpl = parsed["template"]
-            saved_upload = await self._save_upload(interaction, tpl)
-            if saved_upload is None:
+            async def apply(interaction: discord.Interaction) -> None:
+                saved_upload = await self._save_upload(interaction, tpl)
+                if saved_upload is None:
+                    return
+                user_rec, needs_picker = saved_upload
+                if needs_picker:
+                    await _finish_deferred_response(
+                        interaction,
+                        content=tr(
+                            lang,
+                            "✅ **JSON 課表匯入成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
+                            "✅ **Timetable JSON imported!**\n👇 Elective groups detected — pick your personal electives below:",
+                        ) + _json_clock_notice(parsed, lang),
+                        embed=None,
+                        view=self._open(ElectivePickerView, self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
+                    )
+                else:
+                    embed, _ = _dashboard_for_user(self.db, self.user_id)
+                    await _finish_deferred_response(
+                        interaction,
+                        content=tr(
+                            lang,
+                            "✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
+                            "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
+                        ) + _json_clock_notice(parsed, lang),
+                        embed=embed,
+                        view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
+                    )
                 return
-            user_rec, needs_picker = saved_upload
-            if needs_picker:
-                await _finish_deferred_response(
-                    interaction,
-                    content=tr(
-                        lang,
-                        "✅ **JSON 課表匯入成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
-                        "✅ **Timetable JSON imported!**\n👇 Elective groups detected — pick your personal electives below:",
-                    ) + _json_clock_notice(parsed, lang),
-                    embed=None,
-                    view=self._open(ElectivePickerView, self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
-                )
-            else:
-                embed, _ = _dashboard_for_user(self.db, self.user_id)
-                await _finish_deferred_response(
-                    interaction,
-                    content=tr(
-                        lang,
-                        "✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
-                        "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
-                    ) + _json_clock_notice(parsed, lang),
-                    embed=embed,
-                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-                )
+
+            await apply_or_confirm_exit(self, interaction, tpl.get("class_name") or tr(lang, "個人課表", "personal timetable"), apply, deferred=True)
             return
 
         if fname.endswith((".png", ".jpg", ".jpeg", ".webp", ".heic", ".gif")) or ctype.startswith("image/"):
@@ -677,37 +688,40 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
             return
 
         tpl = parsed["template"]
-        saved_upload = await self._save_upload(interaction, tpl)
-        if saved_upload is None:
-            return
-        user_rec, needs_picker = saved_upload
-        warns = [to_zh_hans(w) if lang == "zh-Hans" else w for w in (parsed.get("warnings") or [])]
-        warn_txt = ("\n⚠️ " + "\n⚠️ ".join(warns)) if warns else ""
-        if needs_picker:
-            await _finish_deferred_response(
-                interaction,
-                content=tr(
-                    lang,
-                    f"✅ **PDF 課表解析成功！**（識別出 `{len(tpl['grid'])}` 個循環日、共 `{len(tpl['elective_groups'])}` 組選修）{warn_txt}\n"
-                    "👇 請點選你的個人選修科目：",
-                    f"✅ **PDF parsed!** (Detected `{len(tpl['grid'])}` days & `{len(tpl['elective_groups'])}` elective groups){warn_txt}\n"
-                    "👇 Pick your personal electives below:",
-                ),
-                embed=None,
-                view=self._open(ElectivePickerView, self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
-            )
-        else:
-            embed, _ = _dashboard_for_user(self.db, self.user_id)
-            await _finish_deferred_response(
-                interaction,
-                content=tr(
-                    lang,
-                    f"✅ **PDF 課表匯入成功！**（識別出 `{len(tpl['grid'])}` 個循環日）{warn_txt}",
-                    f"✅ **PDF timetable imported!** (Detected `{len(tpl['grid'])}` timetable days){warn_txt}",
-                ),
-                embed=embed,
-                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-            )
+        async def apply(interaction: discord.Interaction) -> None:
+            saved_upload = await self._save_upload(interaction, tpl)
+            if saved_upload is None:
+                return
+            user_rec, needs_picker = saved_upload
+            warns = [to_zh_hans(w) if lang == "zh-Hans" else w for w in (parsed.get("warnings") or [])]
+            warn_txt = ("\n⚠️ " + "\n⚠️ ".join(warns)) if warns else ""
+            if needs_picker:
+                await _finish_deferred_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        f"✅ **PDF 課表解析成功！**（識別出 `{len(tpl['grid'])}` 個循環日、共 `{len(tpl['elective_groups'])}` 組選修）{warn_txt}\n"
+                        "👇 請點選你的個人選修科目：",
+                        f"✅ **PDF parsed!** (Detected `{len(tpl['grid'])}` days & `{len(tpl['elective_groups'])}` elective groups){warn_txt}\n"
+                        "👇 Pick your personal electives below:",
+                    ),
+                    embed=None,
+                    view=self._open(ElectivePickerView, self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
+                )
+            else:
+                embed, _ = _dashboard_for_user(self.db, self.user_id)
+                await _finish_deferred_response(
+                    interaction,
+                    content=tr(
+                        lang,
+                        f"✅ **PDF 課表匯入成功！**（識別出 `{len(tpl['grid'])}` 個循環日）{warn_txt}",
+                        f"✅ **PDF timetable imported!** (Detected `{len(tpl['grid'])}` timetable days){warn_txt}",
+                    ),
+                    embed=embed,
+                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
+                )
+
+        await apply_or_confirm_exit(self, interaction, tpl.get("class_name") or tr(lang, "個人課表", "personal timetable"), apply, deferred=True)
 
     async def _read_pdf(
         self, interaction: discord.Interaction, att: discord.Attachment, lang: str,

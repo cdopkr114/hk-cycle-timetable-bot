@@ -12,7 +12,7 @@ import os
 import secrets
 import traceback
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -476,6 +476,72 @@ class _OneShotConfirmation(_SetupNavigation, discord.ui.View):
         mark_interaction_handled(interaction)
         self.stop()
         return True
+
+
+class _ActionConfirmation(_OneShotConfirmation):
+    """Run a captured operation only once, without re-reading Discord inputs."""
+
+    def __init__(
+        self, owner: Any, label: str, action: Callable[[discord.Interaction], Awaitable[None]],
+        *, deferred: bool = False,
+    ) -> None:
+        super().__init__(owner.db, owner.cooldowns, owner.user_id)
+        self.setup = owner.setup
+        self.action = action
+        self.deferred = deferred
+        self.cancel.label = tr(self.lang, "取消", "Cancel")
+        self.confirm.label = label
+
+    @discord.ui.button(style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._claim(interaction):
+            return
+        embed, _ = _dashboard_for_user(self.db, self.user_id)
+        await interaction.response.edit_message(
+            content=tr(self.lang, "已取消，沒有變更。", "Cancelled. No changes were made."),
+            embed=embed,
+            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
+        )
+
+    @discord.ui.button(style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._claim(interaction):
+            return
+        if self.deferred:
+            await interaction.response.defer()
+        await self.action(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="ActionConfirmation")
+
+
+async def apply_or_confirm_exit(
+    owner: Any, interaction: discord.Interaction, target: str,
+    action: Callable[[discord.Interaction], Awaitable[None]], *, deferred: bool = False,
+) -> None:
+    """Preview a member's loss of sync. Each action keeps its original atomic revision check."""
+    user = owner.db.get_user(owner.user_id) or {}
+    class_id = user.get("managed_class_id")
+    group = owner.db.get_managed_class(class_id) if class_id else None
+    if not group or str(group["manager_user_id"]) == owner.user_id:
+        await action(interaction)
+        return
+    lang = _user_lang(owner.db, owner.user_id)
+    current = user.get("class_name") or class_id
+    target = discord.utils.escape_markdown(discord.utils.escape_mentions(str(target)[:80]))
+    current = discord.utils.escape_markdown(discord.utils.escape_mentions(str(current)[:80]))
+    respond = _finish_deferred_response if deferred else edit_or_send_modal_response
+    await respond(
+        interaction,
+        content=tr(
+            lang,
+            f"⚠️ 你正在同步 **{current}**。套用 **{target}** 將退出原班同步，停止接收原班課表及停課校準。"
+            "如要重新加入，需使用有效加入碼。確定繼續嗎？",
+            f"⚠️ Applying **{target}** will leave **{current}** and stop its timetable and suspension updates. "
+            "You will need a valid code to rejoin. Continue?",
+        ),
+        view=_ActionConfirmation(owner, tr(lang, "退出同步並套用", "Leave sync and apply"), action, deferred=deferred),
+    )
 
 
 class _OwnerScopedSubMenu(_SetupNavigation, discord.ui.View):

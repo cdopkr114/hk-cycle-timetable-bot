@@ -22,6 +22,7 @@ from calendar_service import adopt_snapshot, publish_snapshot, select_library_ca
 from db import CooldownManager, TimetableDB, infer_academic_year
 from i18n import to_zh_hans, tr
 from ui_setup_common import (
+    apply_or_confirm_exit,
     _OwnerScopedModal,
     _SetupNavigation,
     StaleProfileError,
@@ -546,86 +547,89 @@ class CalendarSnapshotPickerView(_SetupNavigation, discord.ui.View):
             await reject_stale_edit(interaction, lang)
             return
         picked = self._options[values[0]]
-        try:
-            directory = picked.startswith("ics:")
-            bound, adopted, self._revision = select_library_calendar(
-                self.db, self.user_id, self._revision, picked[4:] if directory else picked, directory=directory,
-            )
-        except StaleProfileError:
-            await reject_stale_edit(interaction, lang)
-            return
-        if picked.startswith("ics:"):
-            if bound is None:
+        async def apply(interaction: discord.Interaction) -> None:
+            try:
+                directory = picked.startswith("ics:")
+                bound, adopted, self._revision = select_library_calendar(
+                    self.db, self.user_id, self._revision, picked[4:] if directory else picked, directory=directory,
+                )
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
+            if picked.startswith("ics:"):
+                if bound is None:
+                    await interaction.response.send_message(
+                        tr(lang, "⚠️ 找不到該學校校曆。", "⚠️ School calendar not found."),
+                        ephemeral=True,
+                    )
+                    return
+                embed, _ = _dashboard_for_user(self.db, self.user_id)
+                days_cnt = len(bound.get("cache_cycle_days") or {})
+                ev_cnt = len(bound.get("cache_events") or {})
+                mode = bound.get("calendar_mode")
+                page_url = bound.get("calendar_page_url") or ""
+                if bound.get("cycle_ics_url"):
+                    msg = tr(
+                        lang,
+                        f"✅ **已一鍵綁定官網即時校曆！**（**{bound['name']}** · Day 1–{bound['cycle_length']} · 已快取 `{days_cnt}` 天循環日）",
+                        f"✅ **Bound live `.ics` school calendar!** (**{bound['name']}** · Day 1–{bound['cycle_length']} · `{days_cnt}` cached cycle days)",
+                    )
+                elif bound.get("events_ics_url"):
+                    if mode == "weekly":
+                        msg = tr(
+                            lang,
+                            f"✅ **已綁定官網活動 `.ics`（固定週一至五）！**（**{bound['name']}** · 已載入 `{ev_cnt}` 條官方假期與活動，立即生效！）",
+                            f"✅ **Bound official events `.ics` (Fixed Mon–Fri)!** (**{bound['name']}** · `{ev_cnt}` official holidays & events loaded!)",
+                        )
+                    else:
+                        msg = tr(
+                            lang,
+                            f"✅ **已綁定官網活動 `.ics`！**（**{bound['name']}** · 已載入 `{ev_cnt}` 條官方假期與活動）\n"
+                            "💡 因貴校 `.ics` 未標註 Day 1–N，點 **「📅 管理校曆 → 🌀 颱風校準」** 設定今天是 Day X 即可自動推算循環日！",
+                            f"✅ **Bound official events `.ics`!** (**{bound['name']}** · `{ev_cnt}` official holidays & events loaded)\n"
+                            "💡 Tap **`📅 Manage Cal → 🌀 Calibrate`** once to set today's Day X for cycle calculation!",
+                        )
+                else:
+                    url_note = f"\n🌐 {page_url}" if page_url else ""
+                    if mode == "weekly":
+                        msg = tr(
+                            lang,
+                            f"✅ **已綁定學校（固定週一至五）！**（**{bound['name']}** · 已套用香港公眾假期）{url_note}",
+                            f"✅ **Bound school (Fixed Mon–Fri)!** (**{bound['name']}** · HK public holidays enabled){url_note}",
+                        )
+                    else:
+                        msg = tr(
+                            lang,
+                            f"✅ **已綁定學校官網校曆目錄！**（**{bound['name']}**）{url_note}\n"
+                            "💡 點 **「📅 管理校曆 → 🌀 颱風校準」** 設定今天是 Day X 即可自動推算循環日（亦可點「✏️ 假期與考試」補充校假）！",
+                            f"✅ **Bound school from directory!** (**{bound['name']}**){url_note}\n"
+                            "💡 Tap **`📅 Manage Cal → 🌀 Calibrate`** once to set today's Day X (or **`✏️ Holidays`** to add school holidays)!",
+                        )
+                await interaction.response.edit_message(
+                    content=msg,
+                    embed=embed,
+                    view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
+                )
+                return
+            if adopted is None:
                 await interaction.response.send_message(
-                    tr(lang, "⚠️ 找不到該學校校曆。", "⚠️ School calendar not found."),
+                    tr(lang, "⚠️ 找不到該校曆快照。", "⚠️ Calendar snapshot not found."),
                     ephemeral=True,
                 )
                 return
+            snap, _ = adopted
             embed, _ = _dashboard_for_user(self.db, self.user_id)
-            days_cnt = len(bound.get("cache_cycle_days") or {})
-            ev_cnt = len(bound.get("cache_events") or {})
-            mode = bound.get("calendar_mode")
-            page_url = bound.get("calendar_page_url") or ""
-            if bound.get("cycle_ics_url"):
-                msg = tr(
-                    lang,
-                    f"✅ **已一鍵綁定官網即時校曆！**（**{bound['name']}** · Day 1–{bound['cycle_length']} · 已快取 `{days_cnt}` 天循環日）",
-                    f"✅ **Bound live `.ics` school calendar!** (**{bound['name']}** · Day 1–{bound['cycle_length']} · `{days_cnt}` cached cycle days)",
-                )
-            elif bound.get("events_ics_url"):
-                if mode == "weekly":
-                    msg = tr(
-                        lang,
-                        f"✅ **已綁定官網活動 `.ics`（固定週一至五）！**（**{bound['name']}** · 已載入 `{ev_cnt}` 條官方假期與活動，立即生效！）",
-                        f"✅ **Bound official events `.ics` (Fixed Mon–Fri)!** (**{bound['name']}** · `{ev_cnt}` official holidays & events loaded!)",
-                    )
-                else:
-                    msg = tr(
-                        lang,
-                        f"✅ **已綁定官網活動 `.ics`！**（**{bound['name']}** · 已載入 `{ev_cnt}` 條官方假期與活動）\n"
-                        "💡 因貴校 `.ics` 未標註 Day 1–N，點 **「📅 管理校曆 → 🌀 颱風校準」** 設定今天是 Day X 即可自動推算循環日！",
-                        f"✅ **Bound official events `.ics`!** (**{bound['name']}** · `{ev_cnt}` official holidays & events loaded)\n"
-                        "💡 Tap **`📅 Manage Cal → 🌀 Calibrate`** once to set today's Day X for cycle calculation!",
-                    )
-            else:
-                url_note = f"\n🌐 {page_url}" if page_url else ""
-                if mode == "weekly":
-                    msg = tr(
-                        lang,
-                        f"✅ **已綁定學校（固定週一至五）！**（**{bound['name']}** · 已套用香港公眾假期）{url_note}",
-                        f"✅ **Bound school (Fixed Mon–Fri)!** (**{bound['name']}** · HK public holidays enabled){url_note}",
-                    )
-                else:
-                    msg = tr(
-                        lang,
-                        f"✅ **已綁定學校官網校曆目錄！**（**{bound['name']}**）{url_note}\n"
-                        "💡 點 **「📅 管理校曆 → 🌀 颱風校準」** 設定今天是 Day X 即可自動推算循環日（亦可點「✏️ 假期與考試」補充校假）！",
-                        f"✅ **Bound school from directory!** (**{bound['name']}**){url_note}\n"
-                        "💡 Tap **`📅 Manage Cal → 🌀 Calibrate`** once to set today's Day X (or **`✏️ Holidays`** to add school holidays)!",
-                    )
             await interaction.response.edit_message(
-                content=msg,
+                content=tr(
+                    lang,
+                    f"✅ **已套用同校校曆快照 `{snap['snapshot_id']}`！**（{snap['school_name']} · {snap['academic_year']} · 共 `{snap['adopt_count']}` 位同學採用）",
+                    f"✅ **Adopted calendar snapshot `{snap['snapshot_id']}`!** ({snap['school_name']} · {snap['academic_year']} · `{snap['adopt_count']}` user(s))",
+                ),
                 embed=embed,
                 view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
-            return
-        if adopted is None:
-            await interaction.response.send_message(
-                tr(lang, "⚠️ 找不到該校曆快照。", "⚠️ Calendar snapshot not found."),
-                ephemeral=True,
-            )
-            return
-        snap, _ = adopted
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.response.edit_message(
-            content=tr(
-                lang,
-                f"✅ **已套用同校校曆快照 `{snap['snapshot_id']}`！**（{snap['school_name']} · {snap['academic_year']} · 共 `{snap['adopt_count']}` 位同學採用）",
-                f"✅ **Adopted calendar snapshot `{snap['snapshot_id']}`!** ({snap['school_name']} · {snap['academic_year']} · `{snap['adopt_count']}` user(s))",
-            ),
-            embed=embed,
-            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-        )
+
+        await apply_or_confirm_exit(self, interaction, tr(lang, "新校曆", "new calendar"), apply)
 
     @discord.ui.button(label="⬅️ 返回校曆庫", style=discord.ButtonStyle.secondary, row=1)
     async def back_lib_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -703,35 +707,38 @@ class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
         if self._consumed:
             await reject_stale_edit(interaction, lang)
             return
-        try:
-            adopted = adopt_snapshot(
-                self.db, self.user_id, self._revision, self.existing_match["snapshot_id"],
-            )
-        except StaleProfileError:
-            await reject_stale_edit(interaction, lang)
-            return
-        if adopted is None:
-            await interaction.response.send_message(
-                tr(
+        async def apply(interaction: discord.Interaction) -> None:
+            try:
+                adopted = adopt_snapshot(
+                    self.db, self.user_id, self._revision, self.existing_match["snapshot_id"],
+                )
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
+            if adopted is None:
+                await interaction.response.send_message(
+                    tr(
+                        lang,
+                        "⚠️ 該校曆快照剛才已被移除，請改點綠色按鈕存入新快照！",
+                        "⚠️ That snapshot is no longer available — tap the green button to save a fresh snapshot!",
+                    ),
+                    ephemeral=True,
+                )
+                return
+            self._consumed = True
+            snap, _ = adopted
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            await interaction.response.edit_message(
+                content=tr(
                     lang,
-                    "⚠️ 該校曆快照剛才已被移除，請改點綠色按鈕存入新快照！",
-                    "⚠️ That snapshot is no longer available — tap the green button to save a fresh snapshot!",
+                    f"✅ **已套用同校同源快照 `{snap['snapshot_id']}`！**",
+                    f"✅ **Adopted matching school snapshot `{snap['snapshot_id']}`!**",
                 ),
-                ephemeral=True,
+                embed=embed,
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
-            return
-        self._consumed = True
-        snap, _ = adopted
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.response.edit_message(
-            content=tr(
-                lang,
-                f"✅ **已套用同校同源快照 `{snap['snapshot_id']}`！**",
-                f"✅ **Adopted matching school snapshot `{snap['snapshot_id']}`!**",
-            ),
-            embed=embed,
-            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-        )
+
+        await apply_or_confirm_exit(self, interaction, tr(lang, "現有校曆快照", "saved calendar"), apply)
 
     @discord.ui.button(label="✅ 核對無誤，存入本校資料庫並套用", style=discord.ButtonStyle.success, row=0)
     async def confirm_publish_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -742,25 +749,28 @@ class SnapshotPreviewConfirmView(_SetupNavigation, discord.ui.View):
         if self._consumed:
             await reject_stale_edit(interaction, lang)
             return
-        try:
-            adopted = publish_snapshot(self.db, self.user_id, self._revision, self.draft)
-        except StaleProfileError:
-            await reject_stale_edit(interaction, lang)
-            return
-        self._consumed = True
-        snap, _ = adopted
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await interaction.response.edit_message(
-            content=tr(
-                lang,
-                f"🎉 **校曆快照 `{snap['snapshot_id']}` 已建立並套用！**\n"
-                f"以後同校同學只要搜尋 **{snap['school_name']}** 或輸入 `{snap['snapshot_id']}` 就能 1 秒直接使用啦！",
-                f"🎉 **Calendar snapshot `{snap['snapshot_id']}` published & applied!**\n"
-                f"Your schoolmates can now search **{snap['school_name']}** or `{snap['snapshot_id']}` to apply it in 1 second!",
-            ),
-            embed=embed,
-            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-        )
+        async def apply(interaction: discord.Interaction) -> None:
+            try:
+                adopted = publish_snapshot(self.db, self.user_id, self._revision, self.draft)
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
+            self._consumed = True
+            snap, _ = adopted
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            await interaction.response.edit_message(
+                content=tr(
+                    lang,
+                    f"🎉 **校曆快照 `{snap['snapshot_id']}` 已建立並套用！**\n"
+                    f"以後同校同學只要搜尋 **{snap['school_name']}** 或輸入 `{snap['snapshot_id']}` 就能 1 秒直接使用啦！",
+                    f"🎉 **Calendar snapshot `{snap['snapshot_id']}` published & applied!**\n"
+                    f"Your schoolmates can now search **{snap['school_name']}** or `{snap['snapshot_id']}` to apply it in 1 second!",
+                ),
+                embed=embed,
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
+            )
+
+        await apply_or_confirm_exit(self, interaction, tr(lang, "新校曆快照", "new calendar snapshot"), apply)
 
     @discord.ui.button(label="⬅️ 取消返回", style=discord.ButtonStyle.secondary, row=1)
     async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

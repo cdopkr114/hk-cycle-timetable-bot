@@ -17,6 +17,7 @@ from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, to_zh_hans, tr
 from ssrf_guard import FetchBlockedError, SSRFBlockedError
 from ui_setup_common import (
+    apply_or_confirm_exit,
     _finish_deferred_response,
     _OwnerScopedSubMenu,
     _ProfileChangeModal,
@@ -128,26 +129,29 @@ class WebsiteIcsModal(_ProfileChangeModal):
             )
             return
 
-        try:
-            self._bind_school(info, custom_name)
-        except StaleProfileError:
+        async def apply(interaction: discord.Interaction) -> None:
+            try:
+                self._bind_school(info, custom_name)
+            except StaleProfileError:
+                await _finish_deferred_response(
+                    interaction, content=tr(lang, "⚠️ 課表已變更，請重新開啟 `/setup` 再綁定。",
+                                            "⚠️ Timetable changed. Reopen `/setup` to bind the calendar."),
+                    view=self._open(CalendarMenuView, self.db, self.cooldowns, self.user_id),
+                )
+                return
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
             await _finish_deferred_response(
-                interaction, content=tr(lang, "⚠️ 課表已變更，請重新開啟 `/setup` 再綁定。",
-                                        "⚠️ Timetable changed. Reopen `/setup` to bind the calendar."),
-                view=self._open(CalendarMenuView, self.db, self.cooldowns, self.user_id),
+                interaction,
+                content=tr(
+                    lang,
+                    f"✅ **成功綁定學校公開校曆！** 已自動抓回 `{info['cycle_days_count']}` 天循環日（Day 1–{info['cycle_length']}）與 `{info['events_count']}` 條活動。",
+                    f"✅ **School `.ics` calendar bound!** Fetched `{info['cycle_days_count']}` cycle days (Day 1–{info['cycle_length']}) & `{info['events_count']}` events.",
+                ),
+                embed=embed,
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
-            return
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await _finish_deferred_response(
-            interaction,
-            content=tr(
-                lang,
-                f"✅ **成功綁定學校公開校曆！** 已自動抓回 `{info['cycle_days_count']}` 天循環日（Day 1–{info['cycle_length']}）與 `{info['events_count']}` 條活動。",
-                f"✅ **School `.ics` calendar bound!** Fetched `{info['cycle_days_count']}` cycle days (Day 1–{info['cycle_length']}) & `{info['events_count']}` events.",
-            ),
-            embed=embed,
-            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-        )
+
+        await apply_or_confirm_exit(self, interaction, custom_name or info.get("name_hint") or tr(lang, "新校曆", "new calendar"), apply, deferred=True)
 
     def _bind_school(self, info: dict[str, Any], custom_name: str) -> None:
         bind_website_calendar(

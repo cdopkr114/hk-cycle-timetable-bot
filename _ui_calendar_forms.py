@@ -11,6 +11,7 @@ from db import CooldownManager, TimetableDB
 from i18n import tr
 from schedule_engine import normalize_week_parity, parse_date_ranges_text, parse_flexible_date
 from ui_setup_common import (
+    apply_or_confirm_exit,
     _ProfileChangeModal,
     StaleProfileError,
     _dashboard_for_user,
@@ -166,30 +167,33 @@ class OfflineCalendarModal(_ProfileChangeModal):
             return
 
         s_name = self.school_name.value.strip()
-        try:
-            bind_local_calendar(
-                self.db, self.user_id, self._revision,
-                name=s_name, mode="offline", use_hk_holidays=use_hk, holidays=holidays_list, exams=exams,
-                cycle_length=c_len, anchor_date=anchor_d, anchor_day=anchor_day,
+        async def apply(interaction: discord.Interaction) -> None:
+            try:
+                bind_local_calendar(
+                    self.db, self.user_id, self._revision,
+                    name=s_name, mode="offline", use_hk_holidays=use_hk, holidays=holidays_list, exams=exams,
+                    cycle_length=c_len, anchor_date=anchor_d, anchor_day=anchor_day,
+                )
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            await edit_or_send_modal_response(
+                interaction,
+                content=tr(
+                    lang,
+                    f"✅ **離線循環周已設定完成！**（{s_name} · Day 1–{c_len} · 基準 `{anchor_d} = Day {anchor_day}`）",
+                    f"✅ **Offline Cycle Calendar saved!** ({s_name} · Day 1–{c_len} · Anchor `{anchor_d} = Day {anchor_day}`)",
+                ) + tr(lang, f"\n公眾假期 {'✓' if use_hk else '✗'} · 額外假期 {len(holidays_list)} 段 · 考試 {len(exams)} 段",
+                       f"\nPublic holidays {'on' if use_hk else 'off'} · {len(holidays_list)} extra holiday ranges · {len(exams)} exam ranges"),
+                embed=embed,
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
-        except StaleProfileError:
-            await reject_stale_edit(interaction, lang)
-            return
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await edit_or_send_modal_response(
-            interaction,
-            content=tr(
-                lang,
-                f"✅ **離線循環周已設定完成！**（{s_name} · Day 1–{c_len} · 基準 `{anchor_d} = Day {anchor_day}`）",
-                f"✅ **Offline Cycle Calendar saved!** ({s_name} · Day 1–{c_len} · Anchor `{anchor_d} = Day {anchor_day}`)",
-            ) + tr(lang, f"\n公眾假期 {'✓' if use_hk else '✗'} · 額外假期 {len(holidays_list)} 段 · 考試 {len(exams)} 段",
-                   f"\nPublic holidays {'on' if use_hk else 'off'} · {len(holidays_list)} extra holiday ranges · {len(exams)} exam ranges"),
-            embed=embed,
-            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-        )
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        await handle_ui_error(self.db, interaction, error, source="OfflineCalendarModal")
+        async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+            await handle_ui_error(self.db, interaction, error, source="OfflineCalendarModal")
+
+        await apply_or_confirm_exit(self, interaction, s_name, apply)
 
 
 class OddEvenCalendarModal(_ProfileChangeModal):
@@ -280,32 +284,35 @@ class OddEvenCalendarModal(_ProfileChangeModal):
             return
 
         s_name = self.school_name.value.strip()
-        try:
-            bind_local_calendar(
-                self.db, self.user_id, self._revision,
-                name=s_name, mode="odd_even", use_hk_holidays=use_hk, holidays=holidays_list, exams=exams,
-                cycle_length=10, anchor_date=anchor_d, anchor_week=anchor_week,
+        async def apply(interaction: discord.Interaction) -> None:
+            try:
+                bind_local_calendar(
+                    self.db, self.user_id, self._revision,
+                    name=s_name, mode="odd_even", use_hk_holidays=use_hk, holidays=holidays_list, exams=exams,
+                    cycle_length=10, anchor_date=anchor_d, anchor_week=anchor_week,
+                )
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            await edit_or_send_modal_response(
+                interaction,
+                content=tr(
+                    lang,
+                    f"✅ **固定單雙周已設定完成！**（{s_name} · 基準 `{anchor_d} = Week {anchor_week}` · 假期不順延）\n"
+                    "💡 匯入課表時請以 **Week A = `1–5`（週一至五）**、**Week B = `6–10`（週一至五）** 填寫節次即可。",
+                    f"✅ **Fixed Odd/Even Week saved!** ({s_name} · Anchor `{anchor_d} = Week {anchor_week}` · holidays do not shift)\n"
+                    "💡 When importing, map **Week A Mon–Fri to `1–5`** and **Week B Mon–Fri to `6–10`**.",
+                ) + tr(lang, f"\n公眾假期 {'✓' if use_hk else '✗'} · 額外假期 {len(holidays_list)} 段 · 考試 {len(exams)} 段",
+                       f"\nPublic holidays {'on' if use_hk else 'off'} · {len(holidays_list)} extra holiday ranges · {len(exams)} exam ranges"),
+                embed=embed,
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
-        except StaleProfileError:
-            await reject_stale_edit(interaction, lang)
-            return
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await edit_or_send_modal_response(
-            interaction,
-            content=tr(
-                lang,
-                f"✅ **固定單雙周已設定完成！**（{s_name} · 基準 `{anchor_d} = Week {anchor_week}` · 假期不順延）\n"
-                "💡 匯入課表時請以 **Week A = `1–5`（週一至五）**、**Week B = `6–10`（週一至五）** 填寫節次即可。",
-                f"✅ **Fixed Odd/Even Week saved!** ({s_name} · Anchor `{anchor_d} = Week {anchor_week}` · holidays do not shift)\n"
-                "💡 When importing, map **Week A Mon–Fri to `1–5`** and **Week B Mon–Fri to `6–10`**.",
-            ) + tr(lang, f"\n公眾假期 {'✓' if use_hk else '✗'} · 額外假期 {len(holidays_list)} 段 · 考試 {len(exams)} 段",
-                   f"\nPublic holidays {'on' if use_hk else 'off'} · {len(holidays_list)} extra holiday ranges · {len(exams)} exam ranges"),
-            embed=embed,
-            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-        )
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        await handle_ui_error(self.db, interaction, error, source="OddEvenCalendarModal")
+        async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+            await handle_ui_error(self.db, interaction, error, source="OddEvenCalendarModal")
+
+        await apply_or_confirm_exit(self, interaction, s_name, apply)
 
 
 class WeeklyCalendarModal(_ProfileChangeModal):
@@ -367,27 +374,30 @@ class WeeklyCalendarModal(_ProfileChangeModal):
             return
 
         s_name = self.school_name.value.strip()
-        try:
-            bind_local_calendar(
-                self.db, self.user_id, self._revision,
-                name=s_name, mode="weekly", use_hk_holidays=use_hk, holidays=holidays_list, exams=exams,
-                cycle_length=5,
+        async def apply(interaction: discord.Interaction) -> None:
+            try:
+                bind_local_calendar(
+                    self.db, self.user_id, self._revision,
+                    name=s_name, mode="weekly", use_hk_holidays=use_hk, holidays=holidays_list, exams=exams,
+                    cycle_length=5,
+                )
+            except StaleProfileError:
+                await reject_stale_edit(interaction, lang)
+                return
+            embed, _ = _dashboard_for_user(self.db, self.user_id)
+            await edit_or_send_modal_response(
+                interaction,
+                content=tr(
+                    lang,
+                    f"✅ **固定星期一至五校曆已設定完成！**（{s_name} · 週一至週五固定對應 `1–5` · 假期不順延）",
+                    f"✅ **Fixed Weekly (Mon–Fri) calendar saved!** ({s_name} · Mon–Fri map to slots `1–5` · holidays never shift weekdays)",
+                ) + tr(lang, f"\n公眾假期 {'✓' if use_hk else '✗'} · 額外假期 {len(holidays_list)} 段 · 考試 {len(exams)} 段",
+                       f"\nPublic holidays {'on' if use_hk else 'off'} · {len(holidays_list)} extra holiday ranges · {len(exams)} exam ranges"),
+                embed=embed,
+                view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
             )
-        except StaleProfileError:
-            await reject_stale_edit(interaction, lang)
-            return
-        embed, _ = _dashboard_for_user(self.db, self.user_id)
-        await edit_or_send_modal_response(
-            interaction,
-            content=tr(
-                lang,
-                f"✅ **固定星期一至五校曆已設定完成！**（{s_name} · 週一至週五固定對應 `1–5` · 假期不順延）",
-                f"✅ **Fixed Weekly (Mon–Fri) calendar saved!** ({s_name} · Mon–Fri map to slots `1–5` · holidays never shift weekdays)",
-            ) + tr(lang, f"\n公眾假期 {'✓' if use_hk else '✗'} · 額外假期 {len(holidays_list)} 段 · 考試 {len(exams)} 段",
-                   f"\nPublic holidays {'on' if use_hk else 'off'} · {len(holidays_list)} extra holiday ranges · {len(exams)} exam ranges"),
-            embed=embed,
-            view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
-        )
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        await handle_ui_error(self.db, interaction, error, source="WeeklyCalendarModal")
+        async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+            await handle_ui_error(self.db, interaction, error, source="WeeklyCalendarModal")
+
+        await apply_or_confirm_exit(self, interaction, s_name, apply)
