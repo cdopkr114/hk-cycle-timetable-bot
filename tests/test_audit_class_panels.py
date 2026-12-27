@@ -74,7 +74,12 @@ class ClassPanelTests(unittest.IsolatedAsyncioTestCase):
         await self.editor().on_submit(_MockInter("stu"))
         panel = ClassAdminDashboardView(*self.args)
         self.db.update_user_language("stu", "en")
-        await panel._on_member_sync(_MockInter("stu"))
+        event = _MockInter("stu")
+        await panel._on_member_sync(event)
+        preview = event.response.edits[-1]
+        self.assertIn("Day 1 P2", preview["content"])
+        self.assertEqual(self.room(), "R999")
+        await preview["view"].confirm.callback(_MockInter("stu"))
         self.assertEqual(self.room(), "R301")
         self.assertEqual(self.db.get_user("stu")["language"], "en")
 
@@ -93,3 +98,14 @@ class ClassPanelTests(unittest.IsolatedAsyncioTestCase):
         await panel._on_rotate_code(_MockInter("mgr"))
         current = self.db.get_managed_class(self.cls["class_id"])
         self.assertEqual(current["join_code"], updated["join_code"])
+
+    async def test_cancel_or_edit_after_resync_preview(self):
+        for action in ("cancel", "confirm"):
+            await self.editor().on_submit(_MockInter("stu"))
+            panel = ClassAdminDashboardView(self.db, CooldownManager(), "stu")
+            x = _MockInter("stu")
+            await panel._on_member_sync(x)
+            if action == "confirm":
+                self.db.upsert_user("stu", class_name="Newer")
+            await getattr(x.response.edits[-1]["view"], action).callback(_MockInter("stu"))
+            self.assertEqual(self.room(), "R999")

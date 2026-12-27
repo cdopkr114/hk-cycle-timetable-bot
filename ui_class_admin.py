@@ -1032,13 +1032,15 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
             view=ConfirmDisbandClassView(self.db, self.cooldowns, self.user_id, self.class_id),
         )
 
-    def _sync_current_member(self) -> dict[str, Any] | None:
+    def _sync_current_member(self, confirmed_version: int | None = None) -> dict[str, Any] | None:
         if self._member_revision is None:
             return None
         try:
             with current_profile(self.db, self.user_id, self._member_revision):
                 cls = self.db.get_managed_class(self.class_id)
-                return sync_member_to_class(self.db, self.user_id, cls) if cls else None
+                if not cls or (confirmed_version is not None and confirmed_version != cls["version"]):
+                    return None
+                return sync_member_to_class(self.db, self.user_id, cls, preview_changes=confirmed_version is None)
         except StaleProfileError:
             return None
 
@@ -1048,7 +1050,21 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         if cd_msg:
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
-        result = await asyncio.to_thread(self._sync_current_member)
+        await self._refresh_member(interaction, lang)
+
+    async def _refresh_member(self, interaction: discord.Interaction, lang: str,
+                              confirmed_version: int | None = None) -> None:
+        result = await asyncio.to_thread(self._sync_current_member, confirmed_version)
+        if result and result.get("conflicts"):
+            changes = result["conflicts"]
+            affected = ", ".join(changes[:30]) + (" …" if len(changes) > 30 else "")
+            await interaction.response.edit_message(
+                content=tr(lang, f"⚠️ 重新同步會按班別課表重設 {len(changes)} 節，覆蓋個人修改。\n{affected}",
+                           f"⚠️ Sync will replace local edits in {len(changes)} class periods.\n{affected}"),
+                embed=None, view=_ActionConfirmation(
+                    self, tr(lang, "確認重新同步", "Confirm resync"),
+                    lambda click: self._refresh_member(click, lang, result["version"])))
+            return
         if result is None:
             await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
             return

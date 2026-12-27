@@ -256,6 +256,7 @@ def sync_member_to_class(
     bump_join_count: bool = False,
     calibration_only: bool = False,
     only_if_outdated: bool = False,
+    preview_changes: bool = False,
     default_language: str | None = None,
 ) -> dict[str, Any] | None:
     """
@@ -356,6 +357,17 @@ def sync_member_to_class(
         if personal_edits:
             tpl["personal_lesson_edits"] = personal_edits
         resolved = resolve_template_with_electives(tpl, selected)
+        if preview_changes and existing:
+            def slots(days: dict[str, Any]) -> dict[tuple[int, int], tuple[str, ...]]:
+                return {(int(day), int(item["period"])): tuple(str(item.get(k) or "")
+                        for k in ("subject", "teacher", "room"))
+                        for day, lessons in days.items() for item in lessons}
+            before = slots(existing.get("cycle_days") or {})
+            after = slots(resolved["cycle_days"])
+            changed = [f"Day {d} P{p}" for d, p in sorted(before.keys() | after.keys())
+                       if before.get((d, p)) != after.get((d, p))]
+            if changed:
+                return {"conflicts": changed, "version": cls["version"]}
         stored_tpl = {**tpl, "selected_electives": selected} if elective_groups else tpl
         if unconfirmed or (selected and school_changed):
             stored_tpl["electives_pending"] = True

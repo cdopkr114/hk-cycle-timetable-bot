@@ -230,6 +230,16 @@ def _build_day_editor_embed(
             "\n\n💡 **Reminder**: *(Not set — tap `💡 Day Tip` below)*",
         )
 
+    if user and user.get("managed_class_id"):
+        group = db.get_managed_class(user["managed_class_id"])
+        if group and group["manager_user_id"] == str(user_id):
+            version = group["version"]
+            hint = tr(lang, f"個人草稿。全班仍使用 v{version}，請到 `/class` 推送課表更新。",
+                      f"Personal draft. The class still uses v{version}. Push updates from `/class`.")
+        else:
+            hint = tr(lang, "⚠️ 班別同步會覆蓋普通課的個人修改。", "⚠️ Class sync overwrites personal changes to regular lessons.")
+        body = hint + "\n\n" + body
+
     embed = discord.Embed(
         title=tr(lang, f"📝 課表微調 — {slot_label}（共 {len(lessons)} 節）", f"📝 Edit Timetable — {slot_label} ({len(lessons)} periods)"),
         description=f"{body}{tip_block}"[:3500],
