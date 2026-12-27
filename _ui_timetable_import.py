@@ -216,12 +216,14 @@ def _read_share_code(value: str) -> str | None:
     """Accept bare codes or one HKTT invitation, never guess from arbitrary text."""
     text = value.strip()
     lines = text.splitlines()
+    codes = re.findall(r"\b(?:HK|CLS)-[A-Z0-9]{6}\b", text.upper(), re.ASCII)
+    if len(codes) > 1:
+        return None
     if len(lines) <= 1:
         return text
     # Invitations end with a standalone HK code. Never join a managed class
     # from a forwarded message or pick one of several pasted codes.
     code = lines[-1].strip().upper()
-    codes = re.findall(r"\b(?:HK|CLS)-[A-Z0-9]{6}\b", text.upper(), re.ASCII)
     if lines[0].startswith("📅 HKTT ") and code.startswith("HK-") and codes == [code]:
         return code
     return None

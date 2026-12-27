@@ -79,11 +79,13 @@ class ShareInvitationTests(unittest.IsolatedAsyncioTestCase):
         text = (await self._share())["content"]
         code = text.splitlines()[-1]
         for bad in (text + "\nHK-ABC234", "CLS-ABC234\n" + text,
-                    "Unrelated message\n" + code, "https://example.org/" + code):
+                    "Unrelated message\n" + code, code + " CLS-ABC234",
+                    "📅 HKTT\nhttps://example.org/" + code):
             with self.subTest(value=bad):
-                modal = ShareCodeRedeemModal(self.db, CooldownManager(), "other")
+                modal = ShareCodeRedeemModal(self.db, CooldownManager(), "other", lang_override="en")
                 modal.code_input._value = bad
                 inter = _MockInter("other", guild=object())
                 await modal.on_submit(inter)
                 self.assertIsNone(self.db.get_user("other"))
                 self.assertTrue(inter.response.sent[0]["ephemeral"])
+                self.assertIn("single code", inter.response.sent[0]["content"])
