@@ -239,11 +239,29 @@ def build_timetable_embed(payload: dict[str, Any], config: dict[str, Any] | None
         return _calendar_error_card(payload, lang)
 
     author = _timetable_author(cfg, lang)
+    if payload.get("calendar_mode") == "timetable_only" and kind != "cycle":
+        card = discord.Embed(
+            title=tr(lang, "📅 尚未綁定校曆，暫時無法按日期查課", "📅 Add a calendar to look up dates"),
+            description=tr(lang, "用 `/setup` → 📅 校曆設定綁定學校。\n已知循環日？點「🔎 查日期」輸入 `Day 1` 預覽。",
+                           "Use `/setup` → 📅 Calendar.\nKnow the cycle day? Enter `Day 1` in 🔎 Lookup to preview."),
+            color=0xEAB308,
+        )
+        date_label = (payload.get("info") or {}).get("date")
+        if date_label:
+            card.set_footer(text=f"📅 {date_label} · HKT")
+        return card
     if kind == "week":
-        return _week_card(payload, cfg, lang, author)
-    if kind == "cycle":
-        return _cycle_card(payload, cfg, lang, author)
-    return _single_day_card(payload, cfg, lang, author)
+        card = _week_card(payload, cfg, lang, author)
+    elif kind == "cycle":
+        card = _cycle_card(payload, cfg, lang, author)
+    else:
+        card = _single_day_card(payload, cfg, lang, author)
+    if (cfg.get("student") or {}).get("electives_pending"):
+        warning = tr(lang, "⚠️ 選修是預選值，請到 `/setup` → 🎯 確認選修。",
+                     "⚠️ Electives are provisional. Use `/setup` → 🎯 Confirm electives.")
+        card.description = _clamp(warning + "\n" + (card.description or ""), 4096)
+        _enforce_embed_budget(card)
+    return card
 
 
 def _welcome_card(lang: str) -> discord.Embed:
@@ -843,8 +861,9 @@ def build_setup_dashboard_embed(
             or any(((user.get("raw_class_template") or {}).get("grid") or {}).values())
         )
     )
+    pending = bool(((user or {}).get("raw_class_template") or {}).get("electives_pending"))
     has_electives = bool(
-        has_timetable
+        not pending and has_timetable
         and user
         and (user.get("electives_summary") or not ((user.get("raw_class_template") or {}).get("elective_groups")))
     )
@@ -904,19 +923,19 @@ def build_setup_dashboard_embed(
             if has_timetable
             else tr(
                 lang,
-                "點下方「📄 課表匯入」即可上傳 PDF、AI 轉 JSON、輸分享碼或體驗示例",
-                "Tap `📄 Timetable` below to upload PDF, paste AI JSON, or try a demo",
+                "點「📄 課表匯入」上傳 PDF 或 JSON",
+                "Tap `📄 Timetable` to import PDF or JSON",
             )
         ),
         f"{'✅' if has_electives else '⬜'} **" + tr(lang, "3. 個人選修", "3. Electives") + "**" + (": " if lang == "en" else "：")
         + (
             f"`{_clamp(user['electives_summary'], 80)}`"
-            if (user and user.get("electives_summary"))
+            if (not pending and user and user.get("electives_summary"))
             else (
                 tr(lang, "無須分組選修", "No elective splits needed")
                 if has_electives
                 else (
-                    tr(lang, "待點選修分組", "Pending selection")
+                    tr(lang, "待確認，請點「🎯 確認選修」" if pending else "待點選修分組", "Pending — tap 🎯 Confirm electives" if pending else "Pending selection")
                     if has_timetable
                     else tr(lang, "匯入課表後點選下拉選單", "Available after importing class timetable")
                 )
@@ -973,12 +992,14 @@ def build_setup_dashboard_embed(
             )
         )
 
-    if user is None:
+    if not has_timetable and not has_school:
         hint_line = tr(
             lang,
             "💡 點下方按鈕開始設定（有同班分享碼可直接點「🔗 輸分享碼」）！",
             "💡 Tap a button below to start (or `🔗 Share Code` if you have a class code)!",
         )
+    elif not has_school:
+        hint_line = tr(lang, "📅 請先綁定校曆，才能按日期查課及接收每晚提醒。", "📅 Add a calendar to enable date lookup and nightly reminders.")
     elif not has_timetable:
         hint_line = tr(
             lang,
@@ -1000,7 +1021,7 @@ def build_setup_dashboard_embed(
             + f"\n\n{hint_line}",
             3500,
         ),
-        color=0x22C55E if (has_school and has_timetable) else 0x5865F2,
+        color=0x22C55E if (has_school and has_timetable and not pending) else 0x5865F2,
     )
     embed.set_footer(
         text=tr(

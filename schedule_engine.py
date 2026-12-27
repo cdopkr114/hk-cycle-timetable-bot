@@ -2102,6 +2102,7 @@ def build_runtime_user_config(user: UserProfile, school: School | None) -> dict[
             "class_name": user.get("class_name", ""),
             "homeroom": user.get("homeroom", ""),
             "electives_summary": user.get("electives_summary", ""),
+            "electives_pending": bool((user.get("raw_class_template") or {}).get("electives_pending")),
         },
         "bell_schedule": bell,
         "subjects": subjects,

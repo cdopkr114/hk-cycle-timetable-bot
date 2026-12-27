@@ -1884,6 +1884,7 @@ def build_elective_option_entries(options_list: list[dict[str, str]]) -> list[di
 def match_elective_choices(
     elective_groups: dict[str, list[dict[str, str]]],
     existing_user: Mapping[str, Any] | None,
+    *, unconfirmed: set[str] | None = None,
 ) -> dict[str, str]:
     """Preserve a student's chosen elective options across class template version updates."""
     if not elective_groups:
@@ -1942,6 +1943,10 @@ def match_elective_choices(
                         picked = same_subject[0]["option_id"]
             else:
                 picked = valid_ids.get(cand) or subj_map.get(cand.split("#", 1)[0], "")
+        # A summary or a default is useful for preview, but is not consent.
+        if unconfirmed is not None and (not picked or
+                ((existing_user or {}).get("raw_class_template") or {}).get("electives_pending")):
+            unconfirmed.add(g_name)
         if not picked and g_idx < len(prior_tokens):
             tok = prior_tokens[g_idx]
             picked = valid_ids.get(tok) or subj_map.get(tok, "")
@@ -2534,6 +2539,8 @@ def parse_ai_json_timetable(raw_text: str, *, strict_periods: bool = False) -> d
         template["clear_compressed"] = True
     if selected:
         template["selected_electives"] = selected
+        if data.get("electives_pending") is True:
+            template["electives_pending"] = True
     edits = data.get("personal_lesson_edits")
     if isinstance(edits, dict) and normalized_groups:
         template["personal_lesson_edits"] = {

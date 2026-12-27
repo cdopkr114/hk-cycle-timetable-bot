@@ -731,6 +731,8 @@ def build_user_backup_json(user: dict[str, Any]) -> str:
         payload["grid"] = template["grid"]
         payload["elective_groups"] = template["elective_groups"]
         payload["selected_electives"] = template.get("selected_electives") or {}
+        if template.get("electives_pending"):
+            payload["electives_pending"] = True
         if template.get("personal_lesson_edits"):
             payload["personal_lesson_edits"] = template["personal_lesson_edits"]
         payload["day_tips"] = {

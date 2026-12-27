@@ -335,7 +335,8 @@ def sync_member_to_class(
         ):
             raise ValueError("託管班別課表範本已損毀或為空，已中止同步以保護成員現有課表。")
         elective_groups = tpl.get("elective_groups") or {}
-        selected = match_elective_choices(elective_groups, existing)
+        unconfirmed: set[str] = set()
+        selected = match_elective_choices(elective_groups, existing, unconfirmed=unconfirmed)
         personal_edits = (
             _migrate_personal_lesson_edits(existing, tpl, selected)
             if (not school_changed and not class_changed)
@@ -345,6 +346,8 @@ def sync_member_to_class(
             tpl["personal_lesson_edits"] = personal_edits
         resolved = resolve_template_with_electives(tpl, selected)
         stored_tpl = {**tpl, "selected_electives": selected} if elective_groups else tpl
+        if unconfirmed or (selected and school_changed):
+            stored_tpl["electives_pending"] = True
         # Class ID and version can be identical after leaving and rejoining.
         # Keep the membership marker private and stable across regular syncs.
         previous_tpl = (existing or {}).get("raw_class_template") or {}

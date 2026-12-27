@@ -726,7 +726,13 @@ class SetupDashboardView(discord.ui.View):
                 self.open_personal_hub.callback = self._on_open_dm_direct  # type: ignore[method-assign]
             self.add_item(self.open_personal_hub)
 
-        if user is None:
+        if has_electives and ((user or {}).get("raw_class_template") or {}).get("electives_pending"):
+            confirm_btn = discord.ui.Button(label=tr(lang, "🎯 確認選修", "🎯 Confirm electives"),
+                                            style=discord.ButtonStyle.primary, row=0)
+            confirm_btn.callback = self._on_pending_electives  # type: ignore[method-assign]
+            self.add_item(confirm_btn)
+
+        if not has_timetable and not has_school:
             redeem_btn = discord.ui.Button(
                 label=tr(lang, "🔗 輸分享碼", "🔗 Share Code"),
                 style=discord.ButtonStyle.success,
@@ -734,7 +740,7 @@ class SetupDashboardView(discord.ui.View):
             )
             redeem_btn.callback = self._on_quick_redeem  # type: ignore[method-assign]
             self.add_item(redeem_btn)
-        else:
+        if user is not None:
             more_btn = discord.ui.Button(
                 label=tr(lang, "🔗 分享更多", "🔗 More"),
                 style=discord.ButtonStyle.secondary,
@@ -845,6 +851,9 @@ class SetupDashboardView(discord.ui.View):
             embed=None,
             view=DmPushSettingsView(self.db, self.cooldowns, self.user_id, setup=self.setup),
         )
+
+    async def _on_pending_electives(self, interaction: discord.Interaction) -> None:
+        await PersonalMenuView(self.db, self.cooldowns, self.user_id, setup=self.setup)._on_electives(interaction)
 
     async def _on_quick_redeem(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(

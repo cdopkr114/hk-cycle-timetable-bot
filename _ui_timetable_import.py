@@ -367,11 +367,11 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                     interaction,
                     content=tr(
                         lang,
-                        f"✅ **成功套用分享碼 `{redeemed['code']}`**（已複製學校校曆＋全班課表框架）！\n"
+                        f"✅ **成功套用分享碼 `{redeemed['code']}`**！\n"
                         "👇 請在下方下拉選單點選**你自己的選修科目**，按確認就 10 秒完工啦：",
-                        f"✅ **Share code `{redeemed['code']}` applied!** (Copied school calendar & class template)\n"
+                        f"✅ **Share code `{redeemed['code']}` applied!**\n"
                         "👇 Choose **your own electives** below and tap Confirm:",
-                    ),
+                    ) + _calendar_result(user_rec, lang, redeemed.get("school_key")),
                     embed=None,
                     view=self._open(ElectivePickerView, self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
                 )
@@ -381,9 +381,9 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
                     interaction,
                     content=tr(
                         lang,
-                        f"✅ **成功套用分享碼 `{redeemed['code']}`**！現在隨時可敲 `/timetable` 查課表啦！",
-                        f"✅ **Share code `{redeemed['code']}` applied!** Run `/timetable` anytime to view your schedule!",
-                    ),
+                        f"✅ **成功套用分享碼 `{redeemed['code']}`**！",
+                        f"✅ **Share code `{redeemed['code']}` applied!**",
+                    ) + _calendar_result(user_rec, lang, redeemed.get("school_key")),
                     embed=embed,
                     view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                 )
@@ -392,6 +392,15 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await handle_ui_error(self.db, interaction, error, source="ShareCodeRedeemModal")
+
+
+def _calendar_result(user: dict[str, Any], lang: str, shared_key: str | None = None) -> str:
+    if not user.get("school_key"):
+        return tr(lang, "\n📅 尚未綁定校曆。請到 `/setup` → 校曆設定，或在 `/timetable` 查 `Day 1`。",
+                  "\n📅 No calendar yet. Use `/setup` → Calendar or look up `Day 1` in `/timetable`.")
+    if user["school_key"] == shared_key:
+        return tr(lang, "\n📅 已複製學校校曆。", "\n📅 School calendar copied.")
+    return tr(lang, "\n📅 沿用原有校曆。", "\n📅 Kept your existing calendar.")
 
 
 def _json_clock_notice(parsed: dict[str, Any], lang: str) -> str:
@@ -464,7 +473,7 @@ class PasteAiJsonModal(_ProfileChangeModal):
                         lang,
                         "✅ **JSON 課表格式驗證成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
                         "✅ **Timetable JSON validated!**\n👇 Elective groups detected — pick your personal electives below:",
-                    ) + _json_clock_notice(parsed, lang),
+                    ) + _json_clock_notice(parsed, lang) + _calendar_result(user_rec, lang),
                     embed=None,
                     view=self._open(ElectivePickerView, self.db, self.user_id, template, self.cooldowns, source_user=user_rec),
                 )
@@ -474,9 +483,9 @@ class PasteAiJsonModal(_ProfileChangeModal):
                     interaction,
                     content=tr(
                         lang,
-                        "✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
-                        "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
-                    ) + _json_clock_notice(parsed, lang),
+                        "✅ **個人 JSON 課表匯入成功！**",
+                        "✅ **Timetable JSON imported!**",
+                    ) + _json_clock_notice(parsed, lang) + _calendar_result(user_rec, lang),
                     embed=embed,
                     view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                 )
@@ -620,7 +629,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                             lang,
                             "✅ **JSON 課表匯入成功！**\n👇 偵測到選修組別，請點選你的個人選修科目：",
                             "✅ **Timetable JSON imported!**\n👇 Elective groups detected — pick your personal electives below:",
-                        ) + _json_clock_notice(parsed, lang),
+                        ) + _json_clock_notice(parsed, lang) + _calendar_result(user_rec, lang),
                         embed=None,
                         view=self._open(ElectivePickerView, self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
                     )
@@ -630,9 +639,9 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         interaction,
                         content=tr(
                             lang,
-                            "✅ **個人 JSON 課表匯入成功！** 隨時敲 `/timetable` 即可使用。",
-                            "✅ **Timetable JSON imported!** Run `/timetable` anytime.",
-                        ) + _json_clock_notice(parsed, lang),
+                            "✅ **個人 JSON 課表匯入成功！**",
+                            "✅ **Timetable JSON imported!**",
+                        ) + _json_clock_notice(parsed, lang) + _calendar_result(user_rec, lang),
                         embed=embed,
                         view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                     )
@@ -704,7 +713,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         "👇 請點選你的個人選修科目：",
                         f"✅ **PDF parsed!** (Detected `{len(tpl['grid'])}` days & `{len(tpl['elective_groups'])}` elective groups){warn_txt}\n"
                         "👇 Pick your personal electives below:",
-                    ),
+                    ) + _calendar_result(user_rec, lang),
                     embed=None,
                     view=self._open(ElectivePickerView, self.db, self.user_id, tpl, self.cooldowns, source_user=user_rec),
                 )
@@ -716,7 +725,7 @@ class UploadTimetablePdfModal(_ProfileChangeModal):
                         lang,
                         f"✅ **PDF 課表匯入成功！**（識別出 `{len(tpl['grid'])}` 個循環日）{warn_txt}",
                         f"✅ **PDF timetable imported!** (Detected `{len(tpl['grid'])}` timetable days){warn_txt}",
-                    ),
+                    ) + _calendar_result(user_rec, lang),
                     embed=embed,
                     view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
                 )

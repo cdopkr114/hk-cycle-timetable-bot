@@ -134,18 +134,26 @@ def apply_template_to_user(
         db.leave_managed_class(user_id)
     existing_school = existing.get("school_key") if existing else None
     target_school = school_key if school_key is not None else existing_school
+    if target_school == "demo-example-school":
+        # An empty key explicitly detaches the trial calendar. None would retain it.
+        target_school = existing_school if existing_school != "demo-example-school" else ""
     school_changed = (target_school or None) != existing_school
     elective_groups: dict[str, list[dict[str, str]]] = template.get("elective_groups") or {}
 
     if elective_groups:
-        default_sel = match_elective_choices(elective_groups, None if school_changed else existing)
+        unconfirmed: set[str] = set()
+        default_sel = match_elective_choices(elective_groups, None if school_changed else existing,
+                                             unconfirmed=unconfirmed)
         for group, value in (template.get("selected_electives") or {}).items():
             if group in elective_groups and value in {
                 e["option_id"] for e in build_elective_option_entries(elective_groups[group])
             }:
                 default_sel[group] = value
+                unconfirmed.discard(group)
         resolved = resolve_template_with_electives(template, default_sel)
         stored_template = {**template, "selected_electives": default_sel, "import_nonce": secrets.token_hex(6)}
+        if unconfirmed:
+            stored_template["electives_pending"] = True
         needs_picker = bool(default_sel)
     else:
         resolved = resolve_template_with_electives(template, {})
@@ -237,6 +245,7 @@ def save_electives(
             if not matches_auto_tip(tip_clean, old_days.get(str(dk)) or []):
                 merged_tips[str(dk)] = tip_clean
     stored_tpl = {**base_tpl, "selected_electives": dict(selected)}
+    stored_tpl.pop("electives_pending", None)
     db.upsert_user(
         user_id,
         class_name=resolved["class_name"],
