@@ -42,7 +42,30 @@ class MobileCalendarTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mistyped_toggle_and_ambiguous_dates_do_not_save(self):
         for value, dates in (("Yse", ""), ("否", "2026-09-02 期末考試"),
+                             ("否", "2026-09-02 期末考"), ("No", "2026-09-02 Final Test"),
                              ("No", "2026-09-02 Exam, 2026-09-02 Holiday")):
             res = await self.submit("user", OfflineCalendarModal, value, dates)
             self.assertTrue(res.sent[0]["ephemeral"])
             self.assertIsNone(self.db.get_user("user"))
+
+    async def test_edit_preserves_old_calendar_on_conflicts(self):
+        from ui_setup import EditOfflineEventsModal
+        for kind in (WeeklyCalendarModal, OddEvenCalendarModal, OfflineCalendarModal):
+            uid = kind.__name__
+            self.db.upsert_user(uid, language="en")
+            await self.submit(uid, kind, "No", "2026-09-03 Exam, 2026-09-08 考後假期")
+            original = self.db.get_school(self.db.get_user(uid)["school_key"])
+            for h in ("2026-09-02..2026-09-03 Holiday", "2026-09-05 考試", "2026-09-05 Final Test"):
+                f = EditOfflineEventsModal(self.db, CooldownManager(), uid)
+                f.holidays_input._value = h
+                f.exams_input._value = "2026-09-03..2026-09-04 Exam"
+                event = _MockInter(uid)
+                await f.on_submit(event)
+                self.assertIn("2026-09-", event.response.sent[-1]["content"])
+                self.assertEqual(self.db.get_school(self.db.get_user(uid)["school_key"]), original)
+            p, cfg = build_user_schedule_payload(self.db, uid, custom="2026-09-03")
+            p["info"]["is_holiday"] = True
+            for payload in (p, {"kind": "week", "days": [p["info"]]}):
+                e = build_timetable_embed(payload, cfg)
+                self.assertIn("overlap", e.fields[0].value)
+                self.assertNotIn("no classes", e.fields[0].value)

@@ -419,6 +419,11 @@ def _week_card(
     return _enforce_embed_budget(embed)
 
 
+def _conflict_message(lang: str) -> str:
+    return tr(lang, "⚠️ 考試與假期重疊，請核對學校通告和考試時間表。",
+              "⚠️ Exam and holiday overlap. Check the school notice and exam timetable.")
+
+
 def _add_week_day(
     embed: discord.Embed, info: dict[str, Any], subjects_cfg: dict[str, Any], lang: str, is_today: bool,
 ) -> None:
@@ -426,6 +431,10 @@ def _add_week_day(
     wd = info["weekday"]
     today_mark = tr(lang, " · 今天", " · Today") if is_today else ""
 
+    if info["is_exam"] and info["is_holiday"]:
+        _add_clamped_field(embed, name=f"⚠️ {short_d} ({wd}{today_mark})",
+                           value=_conflict_message(lang), inline=False)
+        return
     if info["cycle_day"]:
         has_pe = any(is_pe_subject(x["subject"]) for x in info["lessons"])
         icon = "👕" if has_pe else "📘"
@@ -588,6 +597,8 @@ def _single_day_card(
 def _day_status(
     info: dict[str, Any], slot_label: str, has_pe: bool, lang: str,
 ) -> tuple[str, int]:
+    if info["is_exam"] and info["is_holiday"]:
+        return tr(lang, "⚠️ 校曆日期衝突", "⚠️ Calendar conflict"), 0xD97706
     if info["cycle_day"]:
         status_pill = f"{slot_label}{' 👕' if has_pe else ''}"
     elif info["is_exam"]:
@@ -682,9 +693,9 @@ def _day_badges(
             meta_badges.append(tr(lang, "🌀 **已套用颱風/手動校準**", "🌀 **Typhoon / Manual Calibration**"))
     if info["is_compressed"]:
         meta_badges.append(tr(lang, "⏱️ **壓縮時間表**", "⏱️ **Compressed Timetable**"))
-    if info["is_exam"]:
+    if info["is_exam"] and not info["is_holiday"]:
         meta_badges.append(tr(lang, "📝 **考試日程**", "📝 **Exam Schedule**"))
-    if info["is_holiday"]:
+    if info["is_holiday"] and not info["is_exam"]:
         meta_badges.append(tr(lang, "🛏️ **假期**", "🛏️ **Holiday**"))
     if meta_badges:
         desc_parts.append((" | " if lang == "en" else " ｜ ").join(meta_badges))
@@ -833,7 +844,9 @@ def _add_day_lessons(
 def _add_empty_day(
     embed: discord.Embed, info: dict[str, Any], cfg: dict[str, Any], needs_calibration: bool, lang: str,
 ) -> None:
-    if info["is_holiday"]:
+    if info["is_exam"] and info["is_holiday"]:
+        rest_msg = _conflict_message(lang)
+    elif info["is_holiday"]:
         rest_msg = tr(lang, "🛏️ 當天是假期，無需按課表上課。", "🛏️ It's a holiday — no classes scheduled.")
     elif info["is_exam"]:
         rest_msg = tr(lang, "📝 當天是考試日程，請按考卷時間表應考。", "📝 Exam day — please follow your exam timetable.")

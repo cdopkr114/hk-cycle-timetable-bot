@@ -516,6 +516,25 @@ class _ActionConfirmation(_OneShotConfirmation):
         await handle_ui_error(self.db, interaction, error, source="ActionConfirmation")
 
 
+def validate_calendar_dates(
+    holidays: list[dict[str, str]], exams: list[dict[str, str]], lang: str,
+) -> None:
+    """Check all ranges, including the tail hidden by Discord's input limit."""
+    for holiday in holidays:
+        day = holiday["start"]
+        label = holiday.get("label", "").strip()
+        if (re.search(r"考[試试]|[期中末月模大]考|測驗|测验|\b(?:exams?|tests?|examinations?)\b", label, re.I)
+                and not re.search(r"考(?:試|试)?後假|考(?:試|试)?后假|post[- ]exam (?:break|holiday)", label, re.I)):
+            raise ValueError(tr(
+                lang, f"{day} 的假期名稱似乎是考試。建曆時日期後只填「考試」，編輯時請移至考試欄。若確為假期，請標「假期」。",
+                f"{day} looks like an exam. Use just 'Exam' after the date on setup, or move it to Exam Dates when editing. For time off use 'Holiday'."))
+        for exam in exams:
+            if day <= exam["end"] and exam["start"] <= holiday["end"]:
+                overlap = max(day, exam["start"])
+                raise ValueError(tr(lang, f"{overlap} 同時是考試和假期。請核對學校通告，只保留一種。",
+                                    f"Exam and holiday overlap on {overlap}. Check the school notice and keep only one."))
+
+
 def safe_label(value: Any) -> str:
     return discord.utils.escape_markdown(discord.utils.escape_mentions(
         " ".join(str(value or "—").split())[:64]))

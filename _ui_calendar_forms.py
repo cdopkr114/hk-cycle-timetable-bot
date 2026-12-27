@@ -12,6 +12,7 @@ from i18n import tr
 from schedule_engine import normalize_week_parity, parse_date_ranges_text, parse_flexible_date
 from ui_setup_common import (
     apply_or_confirm_exit,
+    validate_calendar_dates,
     _ProfileChangeModal,
     StaleProfileError,
     _dashboard_for_user,
@@ -35,13 +36,9 @@ def _calendar_options(
         label = entry["label"].strip()
         if re.fullmatch(r"(?:考[試试][日周週期]?|exams?|exam (?:day|week|period))", label, re.I):
             exams.append(entry)
-        elif re.search(r"考[試试]|測驗|测验|\bexams?\b", label, re.I):
-            raise ValueError(tr(lang, "請在考試日期後只填「考試」，其他假期請分開填。",
-                                "Use just 'Exam' after an exam date. Enter holidays separately."))
         else:
             holidays.append(entry)
-    if any(h["start"] <= e["end"] and e["start"] <= h["end"] for h in holidays for e in exams):
-        raise ValueError(tr(lang, "考試與假期日期重疊，請分開填寫。", "Exam and holiday dates overlap."))
+    validate_calendar_dates(holidays, exams, lang)
     return use_hk, holidays, exams
 
 

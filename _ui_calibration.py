@@ -30,6 +30,7 @@ from ui_setup_common import (
     editor_context,
     handle_ui_error,
     reject_stale_edit,
+    validate_calendar_dates,
 )
 from ui_setup_common import _localize_modal_err
 
@@ -438,6 +439,11 @@ class EditOfflineEventsModal(_OwnerScopedModal):
         holidays_list.extend(self._hidden["holidays"])
         exams_list.extend(self._hidden["exams"])
         compressed_list.extend(self._hidden["compressed"])
+        try:
+            validate_calendar_dates(holidays_list, exams_list, lang)
+        except ValueError as err:
+            await interaction.response.send_message(f"⚠️ {err}", ephemeral=True)
+            return
         saved = save_calendar_ranges(
             self.db, self.user_id, self._source, holidays_list, exams_list, compressed_list,
         )
