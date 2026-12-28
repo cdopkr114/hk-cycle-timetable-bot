@@ -23,12 +23,11 @@ from hk_holidays import (
     matches_auto_tip,
 )
 from i18n import normalize_lang, to_zh_hans, tr
+from lesson_service import _lesson_source, _normalize_subject_code, _sync_raw_template_lesson, save_lesson
+from models import Lesson
 from schedule_engine import format_cycle_slot_label
 from timetable_parser import (
-    _normalize_group_key,
     build_bell_schedule_from_periods,
-    build_elective_option_entries,
-    elective_slot_defaults,
     format_bell_periods_text,
     guard_partial_regular_bell,
     parse_bell_periods_text,
@@ -43,95 +42,6 @@ from ui_setup_common import (
     handle_ui_error,
     reject_stale_edit,
 )
-
-
-def _sync_raw_template_lesson(
-    user: dict[str, Any],
-    day_key: str,
-    period_num: int,
-    new_entry: dict[str, Any] | None,
-    *,
-    is_manager: bool = False,
-) -> dict[str, Any] | None:
-    """Keep raw_class_template['grid'] in sync with manual edits (including elective slots replaced by a manager or cleared)."""
-    raw_tpl = user.get("raw_class_template")
-    if not isinstance(raw_tpl, dict) or not isinstance(raw_tpl.get("grid"), dict):
-        return None
-    tpl_copy = dict(raw_tpl)
-    grid_copy = {str(k): list(v) for k, v in raw_tpl["grid"].items()}
-    elec_groups = raw_tpl.get("elective_groups") or {}
-    elec_keys = {_normalize_group_key(k) for k in elec_groups.keys()}
-    day_rows = [dict(it) for it in grid_copy.get(day_key, [])]
-    idx = next((i for i, it in enumerate(day_rows) if int(it.get("period", -1)) == period_num), None)
-    is_elec_slot = idx is not None and _normalize_group_key(str(day_rows[idx].get("subject") or "")) in elec_keys
-    if is_elec_slot and new_entry is not None:
-        # Preserve the elective placeholder whenever the user (including a class manager!)
-        # only tweaks room/teacher on their chosen elective without replacing the subject itself.
-        sel_map = raw_tpl.get("selected_electives") or {}
-        slot_gk = _normalize_group_key(str(day_rows[idx].get("subject") or ""))
-        matched_sel = next((str(v) for k, v in sel_map.items() if _normalize_group_key(k) == slot_gk), "")
-        raw_group_opts = next(
-            (opts for k, opts in elec_groups.items() if _normalize_group_key(k) == slot_gk),
-            [],
-        )
-        matched_entry = next(
-            (e for e in build_elective_option_entries(raw_group_opts) if e["option_id"].upper() == matched_sel.upper()),
-            None,
-        )
-        sel_subj = (
-            matched_entry["subject"].strip().upper()
-            if matched_entry is not None
-            else matched_sel.split("#", 1)[0].strip().upper()
-        )
-        if sel_subj and str(new_entry.get("subject") or "").strip().upper() == sel_subj:
-            edits = dict(raw_tpl.get("personal_lesson_edits") or {})
-            teacher, room, special = elective_slot_defaults(day_rows[idx], matched_sel, matched_entry or {})
-            # Keep the displayed row in sync immediately when the user restores
-            # the inherited special room, even before the next class publication.
-            if special and new_entry.get("room") == room:
-                new_entry["note"] = f"特例課室 {room}"
-            # Keep both values for older readers. Only the marked field follows
-            # the class, so an explicitly cleared value can remain empty.
-            actual = {field: new_entry.get(field) or "" for field in ("teacher", "room")}
-            same_teacher = actual["teacher"] == teacher
-            same_room = actual["room"] == room
-            key = f"{day_key}:{period_num}"
-            if same_teacher and same_room:
-                edits.pop(key, None)
-            else:
-                edits[key] = {"option": matched_sel, **actual}
-                if same_teacher or same_room:
-                    edits[key]["inherit"] = "teacher" if same_teacher else "room"
-            if edits:
-                tpl_copy["personal_lesson_edits"] = edits
-            else:
-                tpl_copy.pop("personal_lesson_edits", None)
-            return tpl_copy
-    if raw_tpl.get("personal_lesson_edits"):
-        edits = dict(raw_tpl["personal_lesson_edits"])
-        edits.pop(f"{day_key}:{period_num}", None)
-        tpl_copy["personal_lesson_edits"] = edits
-    if new_entry is None:
-        if idx is None:
-            return None
-        day_rows.pop(idx)
-        if day_rows:
-            grid_copy[day_key] = day_rows
-        else:
-            grid_copy.pop(day_key, None)
-    else:
-        entry_copy = dict(new_entry)
-        if idx is not None:
-            day_rows[idx] = entry_copy
-        else:
-            day_rows.append(entry_copy)
-        day_rows.sort(key=lambda x: int(x.get("period", 0)))
-        grid_copy[day_key] = day_rows
-    if new_entry is not None:
-        tpl_copy["cycle_length"] = max(int(tpl_copy.get("cycle_length") or 0), int(day_key),
-                                       max((int(k) for k in grid_copy if k.isdecimal()), default=1))
-    tpl_copy["grid"] = grid_copy
-    return tpl_copy
 
 
 def _editor_day_list_and_mode(db: TimetableDB, user: dict[str, Any] | None) -> tuple[list[int], str]:
@@ -155,20 +65,6 @@ def _editor_day_list_and_mode(db: TimetableDB, user: dict[str, Any] | None) -> t
         c_len = default_len
     day_nums.update(range(1, min(max(c_len, 1), 14) + 1))
     return sorted(day_nums), cal_mode
-
-
-def _lesson_source(
-    user: dict[str, Any] | None, day_num: int, period_num: int, lesson: dict[str, Any],
-) -> tuple[Any, ...]:
-    # Two sections can share the same displayed room and teacher for one day.
-    # Bind this editor to its own section, leaving unrelated lessons editable.
-    raw = (user or {}).get("raw_class_template") or {}
-    rows = (raw.get("grid") or {}).get(str(day_num)) or []
-    slot = next((it for it in rows if int(it.get("period", -1)) == period_num), {})
-    group = _normalize_group_key(str(slot.get("subject") or ""))
-    selected = raw.get("selected_electives") or {}
-    choice = next((v for k, v in selected.items() if _normalize_group_key(k) == group), None)
-    return editor_context(user), lesson, slot, choice
 
 
 def _build_day_editor_embed(
@@ -255,11 +151,11 @@ def _build_day_editor_embed(
     return embed, days, cal_mode
 
 
-def _normalize_subject_code(raw: str) -> str:
-    txt = (raw or "").strip()
-    if re.fullmatch(r"[A-Za-z0-9._/-]{1,12}", txt):
-        return txt.upper()
-    return txt
+def _lesson_details(lesson: Lesson, lang: str) -> str:
+    details = " · ".join(value for value in (lesson.get("teacher"), lesson.get("room")) if value)
+    if not details:
+        return ""
+    return f" ({details})" if lang == "en" else f"（{details}）"
 
 
 class EditLessonDetailModal(_OwnerScopedModal):
@@ -336,114 +232,41 @@ class EditLessonDetailModal(_OwnerScopedModal):
         teacher_clean = self._orig_teacher if teacher_val == self._prefill_teacher else teacher_val.strip()
         room_clean = self._orig_room if room_val == self._prefill_room else room_val.strip()
 
-        status = "ok"
-        msg = ""
-        with self.db.transaction():
-            user = self.db.get_user(self.user_id)
-            if user is None:
-                status = "missing"
-            else:
-                day_key = str(self.day_num)
-                cycle_days = {str(k): list(v) for k, v in (user.get("cycle_days") or {}).items()}
-                old_day_list = [dict(it) for it in cycle_days.get(day_key, [])]
-                day_list = [dict(it) for it in old_day_list]
-                existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == self.period_num), None)
-                existing_item = day_list[existing_idx] if existing_idx is not None else {}
-                cur_state = _lesson_source(user, self.day_num, self.period_num, existing_item)
-                if self._source != cur_state:
-                    status = "stale"
-                elif existing_idx is not None and (subj_raw, teacher_clean, room_clean) == (
-                    self._orig_subject, self._orig_teacher, self._orig_room,
-                ):
-                    # Confirming the preview must not turn inherited values
-                    # into permanent personal overrides or strip the raw slot.
-                    msg = tr(lang, "✅ 課堂資料沒有變更。", "✅ No lesson changes.")
-                else:
-                    day_tips = dict(user.get("day_tips") or {})
-                    cur_tip = str(day_tips.get(day_key) or "").strip()
-                    was_auto_tip = matches_auto_tip(cur_tip, old_day_list)
-
-                    if not subj_raw:
-                        if existing_idx is not None:
-                            day_list.pop(existing_idx)
-                            if day_list:
-                                cycle_days[day_key] = day_list
-                            else:
-                                cycle_days.pop(day_key, None)
-                            upd_kwargs: dict[str, Any] = {"cycle_days": cycle_days}
-                            if was_auto_tip:
-                                day_tips.pop(day_key, None)
-                                upd_kwargs["day_tips"] = day_tips
-                            is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
-                            synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, None, is_manager=is_mgr)
-                            if synced_tpl is not None:
-                                upd_kwargs["raw_class_template"] = synced_tpl
-                            self.db.upsert_user(self.user_id, **upd_kwargs)
-                            msg = tr(
-                                lang,
-                                f"🗑️ **已刪除 `{self.slot_label} P{self.period_num}`**（設為空堂）。",
-                                f"🗑️ **Deleted `{self.slot_label} P{self.period_num}`** (now a free period).",
-                            )
-                        else:
-                            msg = tr(
-                                lang,
-                                f"ℹ️ `{self.slot_label} P{self.period_num}` 本來就沒有排課哦。",
-                                f"ℹ️ `{self.slot_label} P{self.period_num}` was already empty.",
-                            )
-                    else:
-                        bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
-                        time_str = str(bell_reg.get(str(self.period_num)) or existing_item.get("time") or "")
-                        new_subj = _normalize_subject_code(subj_raw)
-                        new_room = room_clean
-                        old_note = str(existing_item.get("note") or "")
-                        if (old_note.startswith("特例課室 ") or old_note.startswith("特例课室 ")) and (
-                            new_subj != str(existing_item.get("subject") or "")
-                            or new_room != str(existing_item.get("room") or "")
-                        ):
-                            old_note = ""
-                        new_entry = {
-                            "period": self.period_num,
-                            "time": time_str,
-                            "subject": new_subj,
-                            "teacher": teacher_clean,
-                            "room": new_room,
-                            "note": old_note,
-                        }
-                        if existing_idx is not None:
-                            day_list[existing_idx] = new_entry
-                        else:
-                            day_list.append(new_entry)
-                        day_list.sort(key=lambda x: int(x["period"]))
-                        cycle_days[day_key] = day_list
-                        upd_kwargs = {"cycle_days": cycle_days}
-                        if was_auto_tip:
-                            day_tips.pop(day_key, None)
-                            upd_kwargs["day_tips"] = day_tips
-                        is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
-                        synced_tpl = _sync_raw_template_lesson(user, day_key, self.period_num, new_entry, is_manager=is_mgr)
-                        if synced_tpl is not None:
-                            upd_kwargs["raw_class_template"] = synced_tpl
-                        self.db.upsert_user(self.user_id, **upd_kwargs)
-                        detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
-                        if lang == "en":
-                            detail_s = f" ({' · '.join(detail_parts)})" if detail_parts else ""
-                        else:
-                            detail_s = f"（{' · '.join(detail_parts)}）" if detail_parts else ""
-                        msg = tr(
-                            lang,
-                            f"✅ **已更新 `{self.slot_label} P{self.period_num}`**：**{new_entry['subject']}**{detail_s}",
-                            f"✅ **Updated `{self.slot_label} P{self.period_num}`**: **{new_entry['subject']}**{detail_s}",
-                        )
-
-        if status == "missing":
+        result = save_lesson(
+            self.db, self.user_id, day_num=self.day_num, period_num=self.period_num,
+            subject=subj_raw, teacher=teacher_clean, room=room_clean, source=self._source, add_only=False,
+        )
+        if result == "missing":
             await interaction.response.send_message(
                 tr(lang, "請先匯入課表後再微調哦！", "Please import your timetable first!"),
                 ephemeral=True,
             )
             return
-        if status == "stale":
+        if result == "stale":
             await reject_stale_edit(interaction, lang)
             return
+
+        if result == "unchanged":
+            msg = tr(lang, "✅ 課堂資料沒有變更。", "✅ No lesson changes.")
+        elif result == "deleted":
+            msg = tr(
+                lang,
+                f"🗑️ **已刪除 `{self.slot_label} P{self.period_num}`**（設為空堂）。",
+                f"🗑️ **Deleted `{self.slot_label} P{self.period_num}`** (now a free period).",
+            )
+        elif result == "empty":
+            msg = tr(
+                lang,
+                f"ℹ️ `{self.slot_label} P{self.period_num}` 本來就沒有排課哦。",
+                f"ℹ️ `{self.slot_label} P{self.period_num}` was already empty.",
+            )
+        else:
+            detail_s = _lesson_details(result, lang)
+            msg = tr(
+                lang,
+                f"✅ **已更新 `{self.slot_label} P{self.period_num}`**：**{result['subject']}**{detail_s}",
+                f"✅ **Updated `{self.slot_label} P{self.period_num}`**: **{result['subject']}**{detail_s}",
+            )
 
         embed, _, _ = _build_day_editor_embed(self.db, self.user_id, self.day_num)
         await edit_or_send_modal_response(
@@ -532,59 +355,21 @@ class AddLessonModal(_OwnerScopedModal):
             )
             return
 
-        status = "ok"
-        new_entry: dict[str, Any] = {}
-        with self.db.transaction():
-            user = self.db.get_user(self.user_id)
-            if user is None:
-                status = "missing"
-            elif editor_context(user) != self._source:
-                status = "stale"
-            else:
-                day_key = str(self.day_num)
-                cycle_days = {str(k): list(v) for k, v in (user.get("cycle_days") or {}).items()}
-                old_day_list = [dict(it) for it in cycle_days.get(day_key, [])]
-                day_list = [dict(it) for it in old_day_list]
-                day_tips = dict(user.get("day_tips") or {})
-                cur_tip = str(day_tips.get(day_key) or "").strip()
-                was_auto_tip = matches_auto_tip(cur_tip, old_day_list)
-                existing_idx = next((i for i, it in enumerate(day_list) if int(it.get("period", -1)) == p_num), None)
-                if existing_idx is not None:
-                    status = "occupied"
-                else:
-                    bell_reg = ((user.get("bell_schedule") or {}).get("regular") or {}).get("periods") or {}
-                    time_str = str(bell_reg.get(str(p_num)) or "")
-                    new_entry = {
-                        "period": p_num,
-                        "time": time_str,
-                        "subject": subj,
-                        "teacher": self.teacher_input.value.strip(),
-                        "room": self.room_input.value.strip(),
-                        "note": "",
-                    }
-                    day_list.append(new_entry)
-                    day_list.sort(key=lambda x: int(x["period"]))
-                    cycle_days[day_key] = day_list
-                    upd_kwargs: dict[str, Any] = {"cycle_days": cycle_days}
-                    if was_auto_tip:
-                        day_tips.pop(day_key, None)
-                        upd_kwargs["day_tips"] = day_tips
-                    is_mgr = bool(self.db.list_managed_classes_by_manager(self.user_id))
-                    synced_tpl = _sync_raw_template_lesson(user, day_key, p_num, new_entry, is_manager=is_mgr)
-                    if synced_tpl is not None:
-                        upd_kwargs["raw_class_template"] = synced_tpl
-                    self.db.upsert_user(self.user_id, **upd_kwargs)
-
-        if status == "missing":
+        result = save_lesson(
+            self.db, self.user_id, day_num=self.day_num, period_num=p_num, subject=subj,
+            teacher=self.teacher_input.value.strip(), room=self.room_input.value.strip(),
+            source=self._source, add_only=True,
+        )
+        if result == "missing":
             await interaction.response.send_message(
                 tr(lang, "請先匯入課表後再新增節次哦！", "Please import your timetable first!"),
                 ephemeral=True,
             )
             return
-        if status == "stale":
+        if result == "stale":
             await reject_stale_edit(interaction, lang)
             return
-        if status == "occupied":
+        if result == "occupied":
             await interaction.response.send_message(
                 tr(lang, f"第 {p_num} 節已有課堂，請直接點選該節修改。",
                    f"Period {p_num} already has a lesson. Select it to edit."),
@@ -592,11 +377,7 @@ class AddLessonModal(_OwnerScopedModal):
             )
             return
 
-        detail_parts = [p for p in (new_entry["teacher"], new_entry["room"]) if p]
-        if lang == "en":
-            detail_s = f" ({' · '.join(detail_parts)})" if detail_parts else ""
-        else:
-            detail_s = f"（{' · '.join(detail_parts)}）" if detail_parts else ""
+        detail_s = _lesson_details(result, lang)
         embed, _, _ = _build_day_editor_embed(self.db, self.user_id, self.day_num)
         await edit_or_send_modal_response(
             interaction,
