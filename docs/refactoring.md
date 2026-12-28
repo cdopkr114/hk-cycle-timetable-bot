@@ -35,6 +35,7 @@ bot → ui_setup → _ui_calendar_menu → _ui_calendar_forms
 ui_setup_editors、ui_setup_library → ui_setup
 设置视图 → ui_setup_common → profile_guard → db
 设置视图 → timetable_service → class_sync_service → calendar_rules
+课节编辑器 → lesson_service → profile_guard
 校历表单 → calendar_service → profile_guard
 提醒设置、bot → notification_service → profile_guard
 schedule_engine → class_sync_service
@@ -59,10 +60,17 @@ db → _db_schools、_db_profiles、_db_classes → _db_core
 - 官网探测在数据库事务外完成。`calendar_service` 在同一事务中复核表单版本并保存校历，负责共享校历的私有副本、快照发布与采用。发布后无法采用时会回滚。
 - `notification_service` 负责提醒版本、推送时段和回执规则。官网刷新失败且没有可用循环日时保留重试机会，明确空课日跳过并记账。Discord 的发送、限流和取消处理留在 Bot 中。
 
+## 课节编辑与校历导入
+
+- 课节表单负责预填、输入提示和显示结果。`lesson_service.save_lesson` 在同一个事务内读取最新课表、检查冲突并同步课节、原始模板与自动提醒。新增时要检查目标节次是否已被占用。编辑时还要核对原课节及选科分组，允许同一天的其他课节独立修改。确认未更改的表单时不会写入个人覆盖值。
+- `calendar_parser.validate_calendar_json_with_weekday_crosscheck` 依次检查学校和学年、模式和长度、日期区间、循环日、基准日、星期声明。顺序影响用户最先看到的错误。假期与循环日的重叠按日期去重，区间包含起止两天。
+- `ics_utils.parse_ics_events` 先按 UID 和 RECURRENCE-ID 选取修订版本，再处理取消、单次修改和后续改期。重复事件使用原时区展开。查找后续改期规则时以原始发生时间为准，应用规则后才按显示窗口筛选。事件数量与文本长度上限对整份订阅生效。
+- 运行 `python -m unittest tests.test_lesson_updates tests.test_calendar_import_rules tests.test_ics_series_updates` 可检查上述流程。完整回归还包括选科继承、跨设备修改、夏令时和校历导入测试。
+
 ## 渐进式类型检查
 
 在开发虚拟环境中安装 `python -m pip install -r requirements.txt -r requirements-dev.txt`，然后运行 `python -m mypy`。CI 会按 Python 版本分别运行检查。生产环境继续只安装 `requirements.txt`。
 
 `models.py` 描述数据库解码结果、课节、校历事件和排课输出。通过 `kind` 区分未配置、错误、整周、循环日和单日结果。类型声明不改变运行时的字典，也不替代外部输入校验。
 
-首次纳入检查的模块列在 `mypy.ini`。检查器读取其余模块的接口，暂不报告那些文件内部的诊断。新增检查范围时应先解决对应模块的类型问题。运行 `tests/test_models.py` 对应的单元测试可以核对实际输出键与模型声明。
+纳入检查的模块列在 `mypy.ini`。检查器读取其余模块的接口，暂不报告那些文件内部的诊断。新增检查范围时应先解决对应模块的类型问题。运行 `tests/test_models.py` 对应的单元测试可以核对实际输出键与模型声明。
