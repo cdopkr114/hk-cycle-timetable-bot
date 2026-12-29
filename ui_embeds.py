@@ -20,7 +20,8 @@ import discord
 
 from hk_holidays import is_pe_subject, lookup_subject_meta
 from i18n import LANGUAGE_LABELS, normalize_lang, to_zh_hans, tr
-from schedule_engine import compact_lesson_chain, format_date_spans
+from calendar_rules import format_date_spans
+from lesson_status import compact_lesson_chain
 
 
 def _clamp(text: str, limit: int) -> str:

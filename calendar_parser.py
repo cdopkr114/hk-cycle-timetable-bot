@@ -15,19 +15,14 @@ from bisect import bisect_left, bisect_right
 from datetime import date
 from typing import Any, NamedTuple
 
-from cycle_labels import ROMAN_PATTERN, chinese_day_number
+from cycle_labels import LETTER_DAY_MAP, ROMAN_DAY_MAP, ROMAN_PATTERN, WEEKDAY_ZH, chinese_day_number
 from db import infer_academic_year
 from i18n import normalize_lang, to_zh_hans
 from json_import import load_import_json
 from models import CalendarEvent
-from schedule_engine import (
-    LETTER_DAY_MAP,
-    ROMAN_DAY_MAP,
-    WEEKDAY_ZH,
-    _classify_event_tags,
-    normalize_week_parity,
-    parse_flexible_date,
-)
+from calendar_rules import normalize_week_parity
+from ics_utils import _classify_event_tags
+from school_days import parse_flexible_date
 from timetable_parser import _strip_code_fences
 
 

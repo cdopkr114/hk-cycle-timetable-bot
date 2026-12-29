@@ -18,3 +18,17 @@ def chinese_day_number(label: str) -> int | None:
         return None
     token = match.group(1)
     return int(token) if token.isdigit() else ZH_DAY_MAP[token]
+
+
+LETTER_DAY_MAP: dict[str, int] = {
+    "A": 1,
+    "B": 2,
+    "C": 3,
+    "D": 4,
+    "E": 5,
+    "F": 6,
+    "G": 7,
+    "H": 8,
+}
+
+WEEKDAY_ZH = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]

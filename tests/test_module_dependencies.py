@@ -29,7 +29,8 @@ class ModuleDependencies(unittest.TestCase):
         self.assertNotIn("db", self.dependencies["ui_embeds"])
         core = {"schedule_engine", "profile_guard", "calendar_rules", "models", "db"}
         core.update({"ics_recurrence", "ics_utils", "school_days", "calendar_parser", "refresh_policy", "ops_metrics"})
-        core.update(name for name in self.dependencies if name.startswith("timetable_"))
+        core.update({"class_members", "class_templates", "class_pack", "lesson_status"})
+        core.update(name for name in self.dependencies if name.startswith(("timetable_", "calendar_", "schedule_")))
         core.update(name for name in self.dependencies if name.endswith("_service"))
         core.update(name for name in self.dependencies if name.startswith("_db_"))
         for name in sorted(core):
@@ -37,3 +38,14 @@ class ModuleDependencies(unittest.TestCase):
                 refs = self.dependencies[name]
                 self.assertFalse({"discord", "bot", "bot_commands"} & refs)
                 self.assertFalse([ref for ref in refs if ref.lstrip("_").startswith("ui_")])
+
+    def test_schedule_calculation_cannot_reach_network_or_persistence(self):
+        forbidden = {"db", "discord", "ssrf_guard", "sqlite3", "calendar_refresh", "calendar_discovery"}
+        pending = {"schedule_rules", "schedule_payload", "lesson_status"}
+        seen = set()
+        while pending:
+            name = pending.pop()
+            seen.add(name)
+            refs = self.dependencies[name]
+            self.assertFalse(forbidden & refs, name)
+            pending.update((refs & self.dependencies.keys()) - seen)

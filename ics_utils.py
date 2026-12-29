@@ -22,7 +22,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from cycle_labels import ROMAN_DAY_MAP, ROMAN_PATTERN, chinese_day_number
+from schedule_clock import get_tz, _lookup_iana_zoneinfo, WINDOWS_TZ_MAP
+from cycle_labels import LETTER_DAY_MAP, ROMAN_DAY_MAP, ROMAN_PATTERN, chinese_day_number
 from ics_recurrence import (
     expand_dates, _is_existent_local_time, _month_rule_candidates, _week_year_for_date,
     _week_year_start_ord, _year_byday_candidates, _year_weekno_dates, _year_yearday_dates,
@@ -135,17 +136,6 @@ NON_CYCLE_DAY_RE = re.compile(
     re.I,
 )
 
-LETTER_DAY_MAP: dict[str, int] = {
-    "A": 1,
-    "B": 2,
-    "C": 3,
-    "D": 4,
-    "E": 5,
-    "F": 6,
-    "G": 7,
-    "H": 8,
-}
-
 DISCOVER_TIME_BUDGET_SECONDS = 12.0
 
 _VENDOR_JS_SKIP_TOKENS = (
@@ -240,52 +230,7 @@ _CALENDAR_PDF_NOISE_TOKENS = (
 )
 
 
-WINDOWS_TZ_MAP: dict[str, str] = {
-    "GMT STANDARD TIME": "Europe/London",
-    "CHINA STANDARD TIME": "Asia/Hong_Kong",
-    "TAIPEI STANDARD TIME": "Asia/Hong_Kong",
-    "SINGAPORE STANDARD TIME": "Asia/Hong_Kong",
-    "EASTERN STANDARD TIME": "America/New_York",
-    "PACIFIC STANDARD TIME": "America/Los_Angeles",
-    "CENTRAL STANDARD TIME": "America/Chicago",
-    "TOKYO STANDARD TIME": "Asia/Tokyo",
-    "SE ASIA STANDARD TIME": "Asia/Bangkok",
-    "AUS EASTERN STANDARD TIME": "Australia/Sydney",
-}
-
 _RESERVED_SCHOOL_KEY_PREFIXES = ("snap-", "fork-", "offline-", "weekly-", "oddeven-", "demo-", "pack-", "usr-")
-def _lookup_iana_zoneinfo(raw_name: str) -> ZoneInfo | None:
-    """Resolve an IANA timezone name, handling leading-slash TZID prefixes without greedy over-matching."""
-    cand = (raw_name or "").strip().strip('"')
-    if not cand:
-        return None
-    if cand.startswith("/"):
-        segs = [s for s in cand.split("/") if s]
-        for k in (3, 2, 1):
-            if len(segs) >= k:
-                trial = "/".join(segs[-k:])
-                try:
-                    return ZoneInfo(trial)
-                except (ZoneInfoNotFoundError, ValueError, KeyError):
-                    continue
-        return None
-    try:
-        return ZoneInfo(cand)
-    except (ZoneInfoNotFoundError, ValueError, KeyError):
-        return None
-
-
-def get_tz(tz_name: str | None = None) -> timezone | ZoneInfo:
-    name = (tz_name or os.getenv("TIMEZONE") or "Asia/Hong_Kong").strip()
-    mapped = WINDOWS_TZ_MAP.get(name.upper(), name)
-    zi = _lookup_iana_zoneinfo(mapped)
-    if zi is not None:
-        return zi
-    if mapped != name:
-        zi = _lookup_iana_zoneinfo(name)
-        if zi is not None:
-            return zi
-    return timezone(timedelta(hours=8), name="HKT")
 
 
 def _unescape_ics_text(text: str) -> str:
