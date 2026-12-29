@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -29,22 +30,46 @@ class ClassIntegrityTests(unittest.TestCase):
         self.cid = self.cls["class_id"]
         join_managed_class(self.db, "student", self.cls["join_code"])
 
+    def test_publication_reads_by_page_and_preserves_personal_fields(self):
+        for i in range(39):
+            join_managed_class(self.db, f"s{i}", self.cls["join_code"])
+        self.db.upsert_user("s20", language="en", day_tips={"1": "Private"})
+        self.db.update_user_dm_push("s20", enabled=True, push_time="19:18")
+        apply_template_to_user(self.db, "manager", _sample_template("MATH"))
+        selects = []
+        self.db._conn.set_trace_callback(lambda q: selects.append(1) if q.strip().startswith("SELECT") else None)
+        try:
+            result = publish_class_from_manager(self.db, "manager", class_id=self.cid)
+        finally:
+            self.db._conn.set_trace_callback(None)
+        self.assertEqual(result["synced_students"], 40)
+        self.assertLessEqual(len(selects), 16)
+        tokens = set()
+        for uid in self.db.get_managed_class_member_ids(self.cid):
+            if uid == "manager":
+                continue
+            user = self.db.get_user(uid)
+            tokens.add(user["raw_class_template"]["import_nonce"])
+            self.assertEqual(user["synced_class_version"], result["class"]["version"])
+            self.assertEqual(user["day_tips"].get("1") == "Private", uid == "s20")
+        self.assertEqual(len(tokens), 40)
+        saved = self.db.get_user("s20")
+        self.assertEqual((saved["language"], saved["dm_push_time"], saved["dm_push_enabled"]), ("en", "19:18", True))
+
     def test_partial_publication_rolls_back_both_version_and_all_users(self):
         join_managed_class(self.db, "second", self.cls["join_code"])
         apply_template_to_user(self.db, "manager", _sample_template("MATH"))
         before_class = self.db.get_managed_class(self.cid)
         members = self.db.get_managed_class_member_ids(self.cid)
         before = [self.db.get_user(uid) for uid in members]
-        bind = self.db.bind_user_to_managed_class
-
-        def fail_second(uid, *args, **kwargs):
-            if uid == "second":
-                raise RuntimeError("interrupted")
-            return bind(uid, *args, **kwargs)
-
-        with patch.object(self.db, "bind_user_to_managed_class", side_effect=fail_second):
-            with self.assertRaisesRegex(RuntimeError, "interrupted"):
-                publish_class_from_manager(self.db, "manager", class_id=self.cid)
+        # Exercise a real mid-batch SQLite failure, after the first member was updated.
+        self.db._conn.execute("""
+            CREATE TEMP TRIGGER fail_late_member BEFORE UPDATE ON users
+            WHEN NEW.discord_user_id = 'student'
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END
+        """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted"):
+            publish_class_from_manager(self.db, "manager", class_id=self.cid)
         self.assertEqual(self.db.get_managed_class(self.cid), before_class)
         self.assertEqual([self.db.get_user(uid) for uid in members], before)
         self.assertFalse(self.db._conn.in_transaction)

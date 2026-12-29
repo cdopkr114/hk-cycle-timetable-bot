@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 from typing import Any
 
+from models import MemberChange, UserProfile
 from _db_core import (
     SHARE_ALPHABET,
     StoredRows,
@@ -71,6 +72,52 @@ class ClassStore(StoredRows):
                 (cid,),
             ).fetchone()
             return int(row[0]) if row is not None else 0
+
+    def class_page(self, class_id: str, after: str | None, limit: int) -> list[UserProfile]:
+        """Keyset pagination keeps large templates bounded during publication."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM users WHERE managed_class_id = ? "
+                "AND (? IS NULL OR discord_user_id > ?) ORDER BY discord_user_id LIMIT ?",
+                (class_id, after, after, limit),
+            )
+            return [user for row in rows if (user := self._row_to_user(row)) is not None]
+
+    def apply_member_changes(self, class_id: str, version: int, changes: list[MemberChange]) -> None:
+        """Write one page inside the publication transaction without touching DM or language fields."""
+        full: list[tuple[Any, ...]] = []
+        partial: list[tuple[Any, ...]] = []
+        retired: set[str] = set()
+        now = _utc_now_iso()
+        for change in changes:
+            cal = "" if change.calibration is None else _json_dumps(change.calibration)
+            common = (cal, change.source, version, now, change.user_id, class_id)
+            data = change.timetable
+            if data is None:
+                partial.append(common)
+                continue
+            key = data["school_key"] or None
+            if change.previous_school and change.previous_school != key:
+                retired.add(change.previous_school)
+            full.append((
+                key, data["class_name"], data["homeroom"], data["electives_summary"],
+                _json_dumps(data["bell_schedule"]), _json_dumps(data["subjects"]),
+                _json_dumps(data["cycle_days"]), _json_dumps(data["raw_class_template"]),
+                _json_dumps(data["day_tips"]), *common,
+            ))
+        suffix = """calibration_json=?, calibration_source=?, synced_class_version=?, updated_at=?
+                    WHERE discord_user_id=? AND managed_class_id=?"""
+        fields = """school_key=?, class_name=?, homeroom=?, electives_summary=?,
+                    bell_schedule_json=?, subjects_json=?, cycle_days_json=?,
+                    raw_class_template_json=?, day_tips_json=?, """
+        with self.transaction() as cur:
+            for columns, values in ((fields, full), ("", partial)):
+                if values:
+                    cur.executemany("UPDATE users SET " + columns + suffix, values)
+                    if cur.rowcount != len(values):
+                        raise RuntimeError("Membership changed during publication")
+            for old_key in retired:
+                self._cleanup_orphan_private_school_unlocked(cur, old_key)
 
     def get_managed_class_member_ids(self, class_id: str) -> list[str]:
         cid = (class_id or "").strip().upper()

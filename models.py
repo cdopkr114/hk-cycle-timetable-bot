@@ -4,6 +4,7 @@ These are ordinary dictionaries at runtime. Optional keys indicate absent data,
 whereas a required nullable key is always emitted by the corresponding builder.
 """
 
+from dataclasses import dataclass
 from typing import Any, Literal, NotRequired, TypedDict
 
 
@@ -66,6 +67,18 @@ class UserProfile(TypedDict):
     calibration_source: str
     created_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class MemberChange:
+    """A missing timetable means an update limited to version and calibration."""
+
+    user_id: str
+    previous_school: str | None
+    calibration: dict[str, Any] | None
+    source: str
+    preserved: bool
+    timetable: dict[str, Any] | None
 
 
 class DayInfo(TypedDict):
