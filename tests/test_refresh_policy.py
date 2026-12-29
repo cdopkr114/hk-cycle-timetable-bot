@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from db import TimetableDB
 from refresh_policy import RefreshBackoff
+from ssrf_guard import FetchBlockedError
 from schedule_engine import sync_school_calendar
 from tests.test_calendar_feeds import feed
 
@@ -16,6 +17,16 @@ class RefreshPolicyTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         for key in ("one", "two"):
             self.db.upsert_school(school_key=key, cycle_ics_url="https://example.org/a.ics")
+
+    def test_cached_error_translates_by_code_without_persisting_transport_text(self):
+        failure = FetchBlockedError("timeout", "arbitrary details from a server")
+        with patch("schedule_engine.safe_fetch_text", side_effect=failure) as fetch:
+            first = sync_school_calendar(self.db, "one", lang="en")
+            translated = sync_school_calendar(self.db, "one", lang="zh-Hant")
+        fetch.assert_called_once()
+        self.assertIn("timed out", first["last_error"])
+        self.assertIn("逾時", translated["last_error"])
+        self.assertEqual(self.db.get_school("one")["last_error"], "feed:timeout")
 
     def test_outage_and_recovery(self):
         with patch("schedule_engine.safe_fetch_text", side_effect=TimeoutError("secret detail")) as fetch, \

@@ -37,10 +37,40 @@ def _localize_synced_label(raw_label: str, lang: str) -> str:
     return txt
 
 
+# Persist stable reasons, never the transport exception for known fetch failures.
+_FEED_FAILURES = {
+    "cloudflare": ("學校官網啟用了 Cloudflare 防爬蟲保護，請改用公開 .ics 或離線循環。",
+                   "Blocked by school Cloudflare / anti-bot protection (HTTP 403/503)."),
+    "login_wall": ("學校內聯網需要登入，請改用公開 .ics 或離線循環。",
+                   "School intranet login required (no public .ics feed)."),
+    "timeout": ("連線逾時，請稍後再試。", "Connection timed out while contacting the school server."),
+    "forbidden": ("學校伺服器拒絕訪問。", "School server denied access (HTTP 401/403)."),
+    "too_large": ("校曆檔案超過大小上限。", "Calendar file exceeds the safety size limit."),
+    "url": ("校曆連結未通過安全檢查。", "URL blocked by HTTPS / SSRF security policy."),
+    "network_error": ("無法連線至學校伺服器。", "Unable to connect to the school server."),
+    "http_error": ("學校伺服器暫時無法提供校曆。", "School server fetch failed."),
+    "opt_out": ("此網站已退出校曆目錄。", "This site opted out of the calendar directory."),
+}
+
+
+def _failure_reason(error: Exception) -> str:
+    if isinstance(error, SSRFBlockedError):
+        return "feed:url"
+    if isinstance(error, FetchBlockedError):
+        code = error.reason_code if error.reason_code in _FEED_FAILURES else "network_error"
+        return f"feed:{code}"
+    if isinstance(error, TimeoutError):
+        return "feed:timeout"
+    return str(error)[:160] or "Calendar refresh failed"
+
+
 def _localize_sync_error(raw_err: str, lang: str) -> str:
     """Localize fetcher / SSRF error messages for zh-Hant, zh-Hans, and en refresh banners."""
     norm = normalize_lang(lang)
     txt = str(raw_err or "").strip()
+    if txt.startswith("feed:") and (labels := _FEED_FAILURES.get(txt[5:])):
+        return tr(lang, *labels)
+    # Unversioned caches contain plain messages from earlier releases.
     if not txt:
         return ""
     if norm == "zh-Hans":
@@ -217,7 +247,7 @@ def sync_school_calendar(
             synced_at = now_ts
             label = get_local_now().strftime("%Y-%m-%d %H:%M HKT")
         except (SSRFBlockedError, FetchBlockedError, ValueError, OverflowError, OSError) as err:
-            error = str(err)[:160] or "Calendar refresh failed"
+            error = _failure_reason(err)
             days, events = school["cache_cycle_days"], school["cache_events"]
             next_ext_events = school.get("cache_external_events")
             next_cycle_len = None
@@ -244,6 +274,3 @@ def sync_school_calendar(
         updated_len = max(int(school.get("cycle_length") or 6), next_cycle_len or 0)
         return _calendar_result({**school, "cycle_length": updated_len, "cache_cycle_days": days, "cache_events": events,
                                  "synced_at_ts": synced_at, "synced_at_local": label, "last_error": error}, lang)
-
-
-# ---------- Co-primary Offline Cycle Engine & Typhoon Calibration ----------
