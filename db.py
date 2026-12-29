@@ -435,6 +435,7 @@ from _db_core import (
     infer_academic_year,
     normalize_academic_year,
 )
+from refresh_policy import RefreshBackoff
 from _db_classes import ClassStore
 from _db_profiles import ProfileStore
 from _db_schools import SchoolStore
@@ -490,6 +491,10 @@ class TimetableDB(SQLiteStore, SchoolStore, ProfileStore, ClassStore):
     Only SQLiteStore owns a connection. The domain classes use its lock and
     nested transaction implementation on the same instance.
     """
+
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        super().__init__(db_path)
+        self.refresh_backoff = RefreshBackoff()
 
     def bind_existing_school(self, discord_user_id: str | int, school_key: str) -> dict[str, Any] | None:
         uid = str(discord_user_id)

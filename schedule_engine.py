@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from calendar_rules import calibration_cycle_length, format_date_spans
 from db import TimetableDB
+from ops_metrics import record_metrics
 from models import CalendarEvent, ConfiguredSchedule, DayInfo, Lesson, SchedulePayload, School, UserProfile
 from hk_holidays import (
     HIGHLIGHT_CHAIN_CODES,
@@ -554,6 +555,8 @@ def _calendar_result(school: School | None, lang: str) -> dict[str, Any]:
     elif mode in ("ics", "hybrid") and not row.get("cycle_ics_url") and not days and not error:
         error = tr(lang, "尚未設定循環日 .ics 連結", "Cycle-day .ics URL not configured")
     partial = error in (_PARTIAL_REFRESH, _PARTIAL_RRULE)
+    if error and not partial and row.get("synced_at_ts") and label:
+        label = tr(lang, f"⚠️ 沿用快取 {label}", f"⚠️ Cached as of {label}")
     if error == _PARTIAL_REFRESH:
         error = tr(lang, "循環日已更新，活動源暫時無法連線，部分活動可能未更新。",
                    "Cycle days updated. The events feed was unavailable and some events may be out of date.")
@@ -592,6 +595,13 @@ def sync_school_calendar(
         if not cycle_url and not events_url:
             return _calendar_result(school, lang)
 
+        # A source change clears last_error along with its cached data.
+        retrying = bool(school["last_error"] and school["last_error"] != _PARTIAL_RRULE)
+        if not retrying:
+            db.refresh_backoff.reset(school_key)
+        elif not force and db.refresh_backoff.waiting(school_key):
+            return _calendar_result(school, lang)
+
         now_ts = time.time()
         cache_usable = bool(school["synced_at_ts"] and (not cycle_url or school["cache_cycle_days"]))
         cache_fresh = bool(cache_usable and now_ts - school["synced_at_ts"] < school["cache_ttl_seconds"])
@@ -603,9 +613,10 @@ def sync_school_calendar(
                 return _calendar_result(school, lang)
             elif cache_usable:
                 return _calendar_result(school, lang)
-        elif not force and cache_fresh:
+        elif not force and cache_fresh and not retrying:
             return _calendar_result(school, lang)
 
+        started = time.perf_counter()
         # Activity-only refreshes must not erase a pack's explicit cycle dates.
         days = school["cache_cycle_days"] if not cycle_url else {}
         events: list[CalendarEvent] = []
@@ -662,6 +673,13 @@ def sync_school_calendar(
                 external_events=next_ext_events,
                 cycle_length=next_cycle_len,
             )
+        retry_in = 0
+        if error and error != _PARTIAL_RRULE:
+            retry_in = db.refresh_backoff.failed(school_key)
+        else:
+            db.refresh_backoff.reset(school_key)
+        record_metrics("calendar_refresh", started, failed=int(bool(retry_in)),
+                       retry_seconds=retry_in, partial=int(error in (_PARTIAL_REFRESH, _PARTIAL_RRULE)))
         updated_len = max(int(school.get("cycle_length") or 6), next_cycle_len or 0)
         return _calendar_result({**school, "cycle_length": updated_len, "cache_cycle_days": days, "cache_events": events,
                                  "synced_at_ts": synced_at, "synced_at_local": label, "last_error": error}, lang)
