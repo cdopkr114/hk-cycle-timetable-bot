@@ -78,8 +78,9 @@ class ClassStore(StoredRows):
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM users WHERE managed_class_id = ? "
-                "AND (? IS NULL OR discord_user_id > ?) ORDER BY discord_user_id LIMIT ?",
-                (class_id, after, after, limit),
+                + ("AND discord_user_id > ? " if after is not None else "")
+                + "ORDER BY discord_user_id LIMIT ?",
+                (class_id, after, limit) if after is not None else (class_id, limit),
             )
             return [user for row in rows if (user := self._row_to_user(row)) is not None]
 

@@ -29,6 +29,175 @@ DEFAULT_DB_PATH = BASE_DIR / "data" / "timetable.db"
 _BACKUP_NAME_RE = re.compile(r"timetable-[0-9]{8}-[0-9]{6}(?:-[0-9]{6}(?:-[0-9]+)?)?\.db")
 
 
+def _baseline_schema(cur: sqlite3.Cursor) -> None:
+    # execute() preserves the enclosing transaction, including all ALTER statements.
+    for statement in (
+        """
+        CREATE TABLE IF NOT EXISTS schools (
+            school_key TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            short_name TEXT NOT NULL DEFAULT '',
+            calendar_mode TEXT NOT NULL DEFAULT 'ics',
+            calendar_page_url TEXT NOT NULL DEFAULT '',
+            cycle_ics_url TEXT NOT NULL DEFAULT '',
+            events_ics_url TEXT NOT NULL DEFAULT '',
+            cycle_length INTEGER NOT NULL DEFAULT 6,
+            offline_config_json TEXT NOT NULL DEFAULT '{}',
+            cache_cycle_days_json TEXT NOT NULL DEFAULT '{}',
+            cache_events_json TEXT NOT NULL DEFAULT '[]',
+            cache_external_events_json TEXT NOT NULL DEFAULT '',
+            synced_at_ts REAL NOT NULL DEFAULT 0,
+            synced_at_local TEXT NOT NULL DEFAULT '',
+            last_error TEXT NOT NULL DEFAULT '',
+            cache_ttl_seconds INTEGER NOT NULL DEFAULT 21600,
+            updated_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            discord_user_id TEXT PRIMARY KEY,
+            school_key TEXT REFERENCES schools(school_key) ON DELETE SET NULL,
+            class_name TEXT NOT NULL DEFAULT '',
+            homeroom TEXT NOT NULL DEFAULT '',
+            electives_summary TEXT NOT NULL DEFAULT '',
+            bell_schedule_json TEXT NOT NULL DEFAULT '{}',
+            subjects_json TEXT NOT NULL DEFAULT '{}',
+            cycle_days_json TEXT NOT NULL DEFAULT '{}',
+            raw_class_template_json TEXT NOT NULL DEFAULT '{}',
+            day_tips_json TEXT NOT NULL DEFAULT '{}',
+            calibration_json TEXT NOT NULL DEFAULT '',
+            dm_push_enabled INTEGER NOT NULL DEFAULT 0,
+            dm_delivery_paused INTEGER NOT NULL DEFAULT 0,
+            dm_push_time TEXT NOT NULL DEFAULT '21:00',
+            dm_last_pushed_date TEXT NOT NULL DEFAULT '',
+            language TEXT NOT NULL DEFAULT 'zh-Hant',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS share_codes (
+            code TEXT PRIMARY KEY,
+            creator_user_id TEXT NOT NULL,
+            school_key TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            use_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS calendar_snapshots (
+            snapshot_id TEXT PRIMARY KEY,
+            school_name TEXT NOT NULL,
+            school_domain TEXT NOT NULL DEFAULT '',
+            academic_year TEXT NOT NULL,
+            source_url TEXT NOT NULL DEFAULT '',
+            source_sha256 TEXT NOT NULL DEFAULT '',
+            calendar_mode TEXT NOT NULL DEFAULT 'snapshot',
+            cycle_length INTEGER NOT NULL DEFAULT 6,
+            calendar_payload_json TEXT NOT NULL,
+            creator_user_id TEXT NOT NULL DEFAULT '',
+            adopt_count INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS managed_classes (
+            class_id TEXT PRIMARY KEY,
+            join_code TEXT NOT NULL UNIQUE,
+            manager_user_id TEXT NOT NULL,
+            school_key TEXT REFERENCES schools(school_key) ON DELETE SET NULL,
+            school_name TEXT NOT NULL DEFAULT '',
+            class_name TEXT NOT NULL DEFAULT '',
+            homeroom TEXT NOT NULL DEFAULT '',
+            template_json TEXT NOT NULL DEFAULT '{}',
+            class_calibration_json TEXT NOT NULL DEFAULT '',
+            version INTEGER NOT NULL DEFAULT 1,
+            last_change_note TEXT NOT NULL DEFAULT '',
+            join_count INTEGER NOT NULL DEFAULT 0,
+            query_count INTEGER NOT NULL DEFAULT 0,
+            sync_push_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS calendar_snapshot_adoptions (
+            snapshot_id TEXT NOT NULL,
+            user_hash TEXT NOT NULL,
+            PRIMARY KEY (snapshot_id, user_hash)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_users_school_key ON users(school_key)",
+        "CREATE INDEX IF NOT EXISTS idx_share_codes_creator ON share_codes(creator_user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_cal_snap_year ON calendar_snapshots(academic_year)",
+        "CREATE INDEX IF NOT EXISTS idx_cal_snap_domain ON calendar_snapshots(school_domain)",
+        "CREATE INDEX IF NOT EXISTS idx_cal_snap_sha ON calendar_snapshots(source_sha256)",
+        "CREATE INDEX IF NOT EXISTS idx_managed_classes_manager ON managed_classes(manager_user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_managed_classes_join_code ON managed_classes(join_code)",
+        "CREATE INDEX IF NOT EXISTS idx_managed_classes_school ON managed_classes(school_key)",
+    ):
+        cur.execute(statement)
+    # Backwards-compatible column migration for pre-v2.1 / pre-B2C2B / R4 databases
+    school_cols = {
+        row["name"]
+        for row in cur.execute("PRAGMA table_info(schools)").fetchall()
+    }
+    if "cache_external_events_json" not in school_cols:
+        cur.execute("ALTER TABLE schools ADD COLUMN cache_external_events_json TEXT NOT NULL DEFAULT ''")
+    cols = {
+        row["name"]
+        for row in cur.execute("PRAGMA table_info(users)").fetchall()
+    }
+    for col_name, col_def in (
+        ("class_name", "TEXT NOT NULL DEFAULT ''"),
+        ("homeroom", "TEXT NOT NULL DEFAULT ''"),
+        ("electives_summary", "TEXT NOT NULL DEFAULT ''"),
+        ("bell_schedule_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("subjects_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("cycle_days_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("raw_class_template_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("day_tips_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("calibration_json", "TEXT NOT NULL DEFAULT ''"),
+        ("dm_push_enabled", "INTEGER NOT NULL DEFAULT 0"),
+        ("dm_delivery_paused", "INTEGER NOT NULL DEFAULT 0"),
+        ("dm_push_time", "TEXT NOT NULL DEFAULT '21:00'"),
+        ("dm_last_pushed_date", "TEXT NOT NULL DEFAULT ''"),
+        ("language", "TEXT NOT NULL DEFAULT 'zh-Hant'"),
+        ("managed_class_id", "TEXT NOT NULL DEFAULT ''"),
+        ("synced_class_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("calibration_source", "TEXT NOT NULL DEFAULT 'personal'"),
+        ("created_at", "TEXT NOT NULL DEFAULT ''"),
+        ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col_name not in cols:
+            cur.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_users_managed_class ON users(managed_class_id)")
+    # Older databases acquire the reminder columns in the migration above.
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_due_reminders "
+        "ON users(dm_push_time, dm_last_pushed_date, discord_user_id) WHERE dm_push_enabled = 1"
+    )
+
+
+def _index_class_pages(cur: sqlite3.Cursor) -> None:
+    # The leading column retains the old membership lookup and count plans.
+    cur.execute("DROP INDEX IF EXISTS idx_users_managed_class")
+    cur.execute("CREATE INDEX idx_users_managed_class ON users(managed_class_id, discord_user_id)")
+
+
+_MIGRATIONS = (_baseline_schema, _index_class_pages)
+SCHEMA_VERSION = len(_MIGRATIONS)
+
+
+def _schema_version(cur: sqlite3.Cursor) -> int:
+    version = int(cur.execute("PRAGMA user_version").fetchone()[0])
+    if not 0 <= version <= SCHEMA_VERSION:
+        raise RuntimeError(f"Unsupported database version {version}, expected 0..{SCHEMA_VERSION}")
+    return version
+
+
 class SQLiteStore:
     """Connection lifecycle, schema, transactions and online backup."""
 
@@ -75,157 +244,20 @@ class SQLiteStore:
                     pass
 
     def _init_schema(self) -> None:
-        # executescript starts outside a transaction. Begin inside the script
-        # so a failure in a later ALTER/INDEX rolls back the entire migration.
+        # Keep this runner in db.py so standalone backup needs no domain modules.
         with self._lock, self._conn:
             cur = self._conn.cursor()
-            cur.execute("PRAGMA journal_mode=WAL;")
-            cur.execute("PRAGMA foreign_keys=ON;")
-            cur.execute("PRAGMA busy_timeout=5000;")
-            cur.executescript(
-                """
-                BEGIN IMMEDIATE;
-                CREATE TABLE IF NOT EXISTS schools (
-                    school_key TEXT PRIMARY KEY,
-                    name TEXT NOT NULL DEFAULT '',
-                    short_name TEXT NOT NULL DEFAULT '',
-                    calendar_mode TEXT NOT NULL DEFAULT 'ics',
-                    calendar_page_url TEXT NOT NULL DEFAULT '',
-                    cycle_ics_url TEXT NOT NULL DEFAULT '',
-                    events_ics_url TEXT NOT NULL DEFAULT '',
-                    cycle_length INTEGER NOT NULL DEFAULT 6,
-                    offline_config_json TEXT NOT NULL DEFAULT '{}',
-                    cache_cycle_days_json TEXT NOT NULL DEFAULT '{}',
-                    cache_events_json TEXT NOT NULL DEFAULT '[]',
-                    cache_external_events_json TEXT NOT NULL DEFAULT '',
-                    synced_at_ts REAL NOT NULL DEFAULT 0,
-                    synced_at_local TEXT NOT NULL DEFAULT '',
-                    last_error TEXT NOT NULL DEFAULT '',
-                    cache_ttl_seconds INTEGER NOT NULL DEFAULT 21600,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS users (
-                    discord_user_id TEXT PRIMARY KEY,
-                    school_key TEXT REFERENCES schools(school_key) ON DELETE SET NULL,
-                    class_name TEXT NOT NULL DEFAULT '',
-                    homeroom TEXT NOT NULL DEFAULT '',
-                    electives_summary TEXT NOT NULL DEFAULT '',
-                    bell_schedule_json TEXT NOT NULL DEFAULT '{}',
-                    subjects_json TEXT NOT NULL DEFAULT '{}',
-                    cycle_days_json TEXT NOT NULL DEFAULT '{}',
-                    raw_class_template_json TEXT NOT NULL DEFAULT '{}',
-                    day_tips_json TEXT NOT NULL DEFAULT '{}',
-                    calibration_json TEXT NOT NULL DEFAULT '',
-                    dm_push_enabled INTEGER NOT NULL DEFAULT 0,
-                    dm_delivery_paused INTEGER NOT NULL DEFAULT 0,
-                    dm_push_time TEXT NOT NULL DEFAULT '21:00',
-                    dm_last_pushed_date TEXT NOT NULL DEFAULT '',
-                    language TEXT NOT NULL DEFAULT 'zh-Hant',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS share_codes (
-                    code TEXT PRIMARY KEY,
-                    creator_user_id TEXT NOT NULL,
-                    school_key TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    use_count INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS calendar_snapshots (
-                    snapshot_id TEXT PRIMARY KEY,
-                    school_name TEXT NOT NULL,
-                    school_domain TEXT NOT NULL DEFAULT '',
-                    academic_year TEXT NOT NULL,
-                    source_url TEXT NOT NULL DEFAULT '',
-                    source_sha256 TEXT NOT NULL DEFAULT '',
-                    calendar_mode TEXT NOT NULL DEFAULT 'snapshot',
-                    cycle_length INTEGER NOT NULL DEFAULT 6,
-                    calendar_payload_json TEXT NOT NULL,
-                    creator_user_id TEXT NOT NULL DEFAULT '',
-                    adopt_count INTEGER NOT NULL DEFAULT 1,
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS managed_classes (
-                    class_id TEXT PRIMARY KEY,
-                    join_code TEXT NOT NULL UNIQUE,
-                    manager_user_id TEXT NOT NULL,
-                    school_key TEXT REFERENCES schools(school_key) ON DELETE SET NULL,
-                    school_name TEXT NOT NULL DEFAULT '',
-                    class_name TEXT NOT NULL DEFAULT '',
-                    homeroom TEXT NOT NULL DEFAULT '',
-                    template_json TEXT NOT NULL DEFAULT '{}',
-                    class_calibration_json TEXT NOT NULL DEFAULT '',
-                    version INTEGER NOT NULL DEFAULT 1,
-                    last_change_note TEXT NOT NULL DEFAULT '',
-                    join_count INTEGER NOT NULL DEFAULT 0,
-                    query_count INTEGER NOT NULL DEFAULT 0,
-                    sync_push_count INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS calendar_snapshot_adoptions (
-                    snapshot_id TEXT NOT NULL,
-                    user_hash TEXT NOT NULL,
-                    PRIMARY KEY (snapshot_id, user_hash)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_users_school_key ON users(school_key);
-                CREATE INDEX IF NOT EXISTS idx_share_codes_creator ON share_codes(creator_user_id);
-                CREATE INDEX IF NOT EXISTS idx_cal_snap_year ON calendar_snapshots(academic_year);
-                CREATE INDEX IF NOT EXISTS idx_cal_snap_domain ON calendar_snapshots(school_domain);
-                CREATE INDEX IF NOT EXISTS idx_cal_snap_sha ON calendar_snapshots(source_sha256);
-                CREATE INDEX IF NOT EXISTS idx_managed_classes_manager ON managed_classes(manager_user_id);
-                CREATE INDEX IF NOT EXISTS idx_managed_classes_join_code ON managed_classes(join_code);
-                CREATE INDEX IF NOT EXISTS idx_managed_classes_school ON managed_classes(school_key);
-                """
-            )
-            # Backwards-compatible column migration for pre-v2.1 / pre-B2C2B / R4 databases
-            school_cols = {
-                row["name"]
-                for row in cur.execute("PRAGMA table_info(schools)").fetchall()
-            }
-            if "cache_external_events_json" not in school_cols:
-                cur.execute("ALTER TABLE schools ADD COLUMN cache_external_events_json TEXT NOT NULL DEFAULT ''")
-            cols = {
-                row["name"]
-                for row in cur.execute("PRAGMA table_info(users)").fetchall()
-            }
-            for col_name, col_def in (
-                ("class_name", "TEXT NOT NULL DEFAULT ''"),
-                ("homeroom", "TEXT NOT NULL DEFAULT ''"),
-                ("electives_summary", "TEXT NOT NULL DEFAULT ''"),
-                ("bell_schedule_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("subjects_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("cycle_days_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("raw_class_template_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("day_tips_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("calibration_json", "TEXT NOT NULL DEFAULT ''"),
-                ("dm_push_enabled", "INTEGER NOT NULL DEFAULT 0"),
-                ("dm_delivery_paused", "INTEGER NOT NULL DEFAULT 0"),
-                ("dm_push_time", "TEXT NOT NULL DEFAULT '21:00'"),
-                ("dm_last_pushed_date", "TEXT NOT NULL DEFAULT ''"),
-                ("language", "TEXT NOT NULL DEFAULT 'zh-Hant'"),
-                ("managed_class_id", "TEXT NOT NULL DEFAULT ''"),
-                ("synced_class_version", "INTEGER NOT NULL DEFAULT 0"),
-                ("calibration_source", "TEXT NOT NULL DEFAULT 'personal'"),
-                ("created_at", "TEXT NOT NULL DEFAULT ''"),
-                ("updated_at", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if col_name not in cols:
-                    cur.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_users_managed_class ON users(managed_class_id)")
-            # Older databases acquire the reminder columns in the migration above.
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_due_reminders "
-                "ON users(dm_push_time, dm_last_pushed_date, discord_user_id) WHERE dm_push_enabled = 1"
-            )
+            cur.execute("PRAGMA busy_timeout=5000")
+            _schema_version(cur)
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA foreign_keys=ON")
+            cur.execute("BEGIN IMMEDIATE")
+            # A second process may have upgraded the file while this connection waited.
+            version = _schema_version(cur)
+            for target, migrate in enumerate(_MIGRATIONS, 1):
+                if version < target:
+                    migrate(cur)
+                    cur.execute(f"PRAGMA user_version={target}")
             # Clean up retired empty legacy table from pre-v2.2 paid AI API era
             if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'").fetchone():
                 legacy_cnt = int(cur.execute("SELECT COUNT(*) FROM ai_usage_log").fetchone()[0])
@@ -440,6 +472,7 @@ from _db_core import (
     infer_academic_year,
     normalize_academic_year,
 )
+from models import School
 from refresh_policy import RefreshBackoff
 from _db_classes import ClassStore
 from _db_profiles import ProfileStore
@@ -501,7 +534,7 @@ class TimetableDB(SQLiteStore, SchoolStore, ProfileStore, ClassStore):
         super().__init__(db_path)
         self.refresh_backoff = RefreshBackoff()
 
-    def bind_existing_school(self, discord_user_id: str | int, school_key: str) -> dict[str, Any] | None:
+    def bind_existing_school(self, discord_user_id: str | int, school_key: str) -> School | None:
         uid = str(discord_user_id)
         with self.transaction():
             school = self.get_school(school_key)
@@ -535,7 +568,7 @@ class TimetableDB(SQLiteStore, SchoolStore, ProfileStore, ClassStore):
 
             school_key = f"snap-{snap['snapshot_id'].lower()}"
             existing_user = self.get_user(uid)
-            prev_school_key = (existing_user or {}).get("school_key")
+            prev_school_key = existing_user["school_key"] if existing_user else None
 
             with self.transaction():
                 self._upsert_school_unlocked(

@@ -220,7 +220,7 @@ class ProfileStore(StoredRows):
         calibration: dict[str, Any] | None,
         *,
         source: str = "personal",
-    ) -> dict[str, Any] | None:
+    ) -> UserProfile | None:
         uid = str(discord_user_id)
         if calibration is not None:
             cal_src = source if source in ("personal", "class") else "personal"

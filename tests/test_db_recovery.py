@@ -7,7 +7,8 @@ import tempfile
 import threading
 import unittest
 
-from db import TimetableDB
+from db import SCHEMA_VERSION, TimetableDB
+from unittest.mock import patch
 
 
 class DatabaseRecoveryTests(unittest.TestCase):
@@ -56,6 +57,41 @@ class DatabaseRecoveryTests(unittest.TestCase):
                 self.assertTrue(snap.exists())
             db.backup_to(keep_count=1)
             self.assertFalse(snap.exists())
+
+    def test_current_schema_reopen_skips_already_applied_steps(self):
+        with closing(TimetableDB(self.path)) as db:
+            db.upsert_user(100, class_name="4A")
+            self.assertEqual(db._conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            before = db._conn.execute("PRAGMA schema_version").fetchone()[0]
+        with closing(TimetableDB(self.path)) as db:
+            self.assertEqual(db._conn.execute("PRAGMA schema_version").fetchone()[0], before)
+            self.assertEqual(db.get_user(100)["class_name"], "4A")
+            cols = [row[2] for row in db._conn.execute("PRAGMA index_info(idx_users_managed_class)")]
+            self.assertEqual(cols, ["managed_class_id", "discord_user_id"])
+
+    def test_future_version_is_not_downgraded(self):
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("PRAGMA user_version=999")
+        with self.assertRaisesRegex(RuntimeError, "Unsupported database version"):
+            TimetableDB(self.path)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 999)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0], 0)
+
+    def test_failure_after_version_increment_rolls_back_both_steps(self):
+        import db as storage
+        def fail(cur):
+            self.assertEqual(cur.execute("PRAGMA user_version").fetchone()[0], 1)
+            raise RuntimeError("interrupted index migration")
+
+        with patch.object(storage, "_MIGRATIONS", (storage._MIGRATIONS[0], fail)):
+            with self.assertRaisesRegex(RuntimeError, "interrupted index"):
+                TimetableDB(self.path)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0], 0)
+        with closing(TimetableDB(self.path)) as db:
+            self.assertEqual(db._conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
 
     def test_incomplete_migration_leaves_original_schema_and_can_retry(self):
         with closing(sqlite3.connect(self.path)) as conn:

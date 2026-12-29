@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from db import TimetableDB, atomic
+from models import School
 from profile_guard import current_profile, editor_context, timetable_revision
 
 
@@ -291,7 +292,7 @@ SnapshotAdoption = tuple[dict[str, Any], dict[str, Any]]
 
 def select_library_calendar(
     db: TimetableDB, user_id: str, revision: bytes, key: str, *, directory: bool,
-) -> tuple[dict[str, Any] | None, SnapshotAdoption | None, bytes]:
+) -> tuple[School | None, SnapshotAdoption | None, bytes]:
     """Return the post-selection revision while the same transaction is still held."""
     with current_profile(db, user_id, revision):
         bound = db.bind_existing_school(user_id, key) if directory else None

@@ -267,7 +267,7 @@ def calibration_revision(user: UserProfile | None) -> tuple[Any, ...]:
 @atomic
 def save_calibration(
     db: TimetableDB, user_id: str, expected_revision: tuple[Any, ...], calibration: dict[str, Any],
-) -> dict[str, Any] | None:
+) -> UserProfile | None:
     user = db.get_user(user_id)
     if user is None or calibration_revision(user) != expected_revision:
         return None

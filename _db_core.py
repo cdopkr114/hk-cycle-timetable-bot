@@ -8,7 +8,13 @@ import os
 import re
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import threading
+    import weakref
+    from contextlib import AbstractContextManager
+    from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from i18n import normalize_lang
@@ -130,6 +136,18 @@ _UNSET: Any = object()
 
 class StoredRows:
     """Convert storage records and clean up private schools shared across domains."""
+
+    if TYPE_CHECKING:
+        # Supplied by SQLiteStore on the composed TimetableDB instance.
+        _conn: sqlite3.Connection
+        _lock: threading.RLock
+        _dm_batch_lock: threading.Lock
+        _refresh_locks: weakref.WeakValueDictionary[str, threading.Lock]
+        _file_backed: bool
+        db_path: Path
+
+        def transaction(self) -> AbstractContextManager[sqlite3.Cursor]:
+            raise NotImplementedError
 
     @staticmethod
     def _row_to_school(row: sqlite3.Row | None) -> School | None:

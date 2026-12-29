@@ -41,7 +41,7 @@ class SchoolStore(StoredRows):
         finally:
             lock.release()
 
-    def find_directory_school_by_site(self, site_key: str) -> dict[str, Any] | None:
+    def find_directory_school_by_site(self, site_key: str) -> School | None:
         """Find an existing non-user-submitted directory school matching *site_key* in offline_config.directory_site."""
         sk = (site_key or "").strip()
         if not sk:
