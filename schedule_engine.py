@@ -26,13 +26,15 @@ from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from school_days import (
+    CalendarWindow, _prepare_calendar_context, _safe_parse_date, parse_flexible_date,
+)
 from calendar_rules import calibration_cycle_length, format_date_spans
 from db import TimetableDB
 from ops_metrics import record_metrics
 from models import CalendarEvent, ConfiguredSchedule, DayInfo, Lesson, SchedulePayload, School, UserProfile
 from hk_holidays import (
     HIGHLIGHT_CHAIN_CODES,
-    HK_PUBLIC_HOLIDAYS,
     build_auto_day_reminders,
     get_default_bell_schedule,
     lookup_subject_meta,
@@ -688,27 +690,6 @@ def sync_school_calendar(
 # ---------- Co-primary Offline Cycle Engine & Typhoon Calibration ----------
 
 
-def parse_flexible_date(raw: str) -> date:
-    """Parse YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD, YYYY年MM月DD日, or unpadded variants safely."""
-    s = (raw or "").strip()
-    m = re.fullmatch(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?", s)
-    if not m:
-        raise ValueError(f"日期格式無效：{raw!r}（請使用 YYYY-MM-DD，例如 2026-09-02）")
-    return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-
-
-def _safe_parse_date(raw: Any) -> date | None:
-    if isinstance(raw, date) and not isinstance(raw, datetime):
-        return raw
-    s = str(raw or "").strip()
-    if not s:
-        return None
-    try:
-        return parse_flexible_date(s)
-    except ValueError:
-        return None
-
-
 def parse_date_ranges_text(
     raw_text: str,
     default_label: str = "學校假期",
@@ -820,63 +801,6 @@ def _build_date_lookup(ranges: list[dict[str, str]], *, max_days_per_range: int 
     return out
 
 
-class _SchoolDays:
-    """Count teaching days in half-open intervals without iterating over calendar years."""
-
-    def __init__(
-        self,
-        cfg: dict[str, Any],
-        closures: list[tuple[int, int]],
-        *,
-        extra_school_days: set[int] | None = None,
-    ) -> None:
-        self.weekdays = set(cfg.get("school_weekdays") or range(5)) & set(range(7))
-        self.start = (_safe_parse_date(cfg.get("term_start")) or date.min).toordinal()
-        self.end = (_safe_parse_date(cfg.get("term_end")) or date.max).toordinal() + 1
-        self.closures: list[tuple[int, int]] = []
-        # Holidays, exams and suspensions frequently overlap. Count each date only once.
-        for start, end in sorted(closures):
-            if self.closures and start <= self.closures[-1][1]:
-                last_start, last_end = self.closures[-1]
-                self.closures[-1] = (last_start, max(last_end, end))
-            else:
-                self.closures.append((start, end))
-        # Explicit make-up teaching days outside standard weekdays (e.g., Saturday make-up class)
-        self.extra_days: tuple[int, ...] = tuple(
-            sorted(
-                n
-                for n in (extra_school_days or set())
-                if self.start <= n < self.end
-                and (n - 1) % 7 not in self.weekdays
-                and not any(left <= n < right for left, right in self.closures)
-            )
-        )
-
-    def __call__(self, d: date) -> bool:
-        n = d.toordinal()
-        if not (self.start <= n < self.end):
-            return False
-        if any(start <= n < end for start, end in self.closures):
-            return False
-        return d.weekday() in self.weekdays or n in self.extra_days
-
-    def _weekdays_between(self, start: int, end: int) -> int:
-        weeks, extra = divmod(max(0, end - start), 7)
-        # Ordinal 1 is Monday.
-        return weeks * len(self.weekdays) + sum((start - 1 + i) % 7 in self.weekdays for i in range(extra))
-
-    def offset(self, anchor: date, target: date) -> int:
-        start, end = sorted((anchor.toordinal(), target.toordinal()))
-        start, end = max(self.start, start), min(self.end, end)
-        count = self._weekdays_between(start, end)
-        for left, right in self.closures:
-            if right > start and left < end:
-                count -= self._weekdays_between(max(left, start), min(right, end))
-        if self.extra_days:
-            count += sum(1 for n in self.extra_days if start <= n < end)
-        return count if target >= anchor else -count
-
-
 def _to_local_dt(dt: datetime | None) -> datetime:
     if dt is None:
         return get_local_now()
@@ -885,74 +809,13 @@ def _to_local_dt(dt: datetime | None) -> datetime:
     return dt
 
 
-def _extract_explicit_makeup_ordinals(cycle_days: dict[str, Any] | None) -> set[int]:
-    """Collect ordinals for explicit weekend/non-standard make-up cycle days from a calendar map."""
-    out: set[int] = set()
-    if not isinstance(cycle_days, dict):
-        return out
-    for raw_d, raw_day in cycle_days.items():
-        if raw_day is None or isinstance(raw_day, bool):
-            continue
-        parsed = _safe_parse_date(raw_d)
-        if parsed is not None:
-            out.add(parsed.toordinal())
-    return out
-
-
-def _prepare_calendar_context(
-    target_date: date,
-    offline_cfg: dict[str, Any],
-    calibration: dict[str, Any] | None = None,
-    *,
-    ics_events: list[dict[str, Any]] | None = None,
-    extra_school_days: set[int] | None = None,
-) -> tuple[_SchoolDays, list[str], set[str]]:
-    """Collect labels only for the target day and keep closures as compact ranges."""
-    closures: list[tuple[int, int]] = []
-    events: list[str] = []
-    tags: set[str] = set()
-
-    def include(start: date, end: date, label: str, flags: set[str]) -> None:
-        if end < start:
-            start, end = end, start
-        if flags & {"holiday", "exam"}:
-            closures.append((start.toordinal(), end.toordinal() + 1))
-        if start <= target_date <= end:
-            if label and label not in events:
-                events.append(label)
-            tags.update(flags)
-
-    for raw in (calibration or {}).get("suspended_dates") or []:
-        suspended = _safe_parse_date(raw)
-        if suspended:
-            include(suspended, suspended, "🌀 颱風／黑雨／特別停課校準日", {"holiday"})
-
-    public = HK_PUBLIC_HOLIDAYS if offline_cfg.get("use_hk_holidays", True) else []
-    for ranges, tag in (
-        (public, "holiday"),
-        (offline_cfg.get("holidays"), "holiday"),
-        (offline_cfg.get("exams"), "exam"),
-        (offline_cfg.get("compressed"), "compressed"),
-        (ics_events, ""),
-    ):
-        for ev in ranges or []:
-            if not isinstance(ev, dict):
-                continue
-            start = _safe_parse_date(ev.get("start"))
-            end = _safe_parse_date(ev.get("end", ev.get("start")))
-            if start and end:
-                label = str(ev.get("label") or ev.get("summary") or "").strip()
-                include(start, end, label, {tag} if tag else set(ev.get("tags") or []))
-
-    return _SchoolDays(offline_cfg, closures, extra_school_days=extra_school_days), events, tags
-
-
 def compute_offline_cycle_day(
     target_date: date,
     offline_cfg: dict[str, Any],
     calibration: dict[str, Any] | None = None,
     *,
     ics_events: list[dict[str, Any]] | None = None,
+    _window: CalendarWindow | None = None,
     extra_school_days: set[int] | None = None,
 ) -> tuple[int | None, list[str], set[str]]:
     """
@@ -966,6 +829,7 @@ def compute_offline_cycle_day(
         offline_cfg,
         calibration=calibration,
         ics_events=ics_events,
+        _window=_window,
         extra_school_days=extra_school_days,
     )
 
@@ -1009,6 +873,7 @@ def compute_odd_even_day(
     calibration: dict[str, Any] | None = None,
     *,
     ics_events: list[dict[str, Any]] | None = None,
+    _window: CalendarWindow | None = None,
 ) -> tuple[int | None, list[str], set[str]]:
     """
     Compute fixed Odd/Even Week slot (1..5 = Week A Mon..Fri, 6..10 = Week B Mon..Fri).
@@ -1019,6 +884,7 @@ def compute_odd_even_day(
         offline_cfg,
         calibration=calibration,
         ics_events=ics_events,
+        _window=_window,
     )
     if not _is_school_day(target_date):
         return None, events, tags
@@ -1078,6 +944,7 @@ def compute_weekly_day(
     calibration: dict[str, Any] | None = None,
     *,
     ics_events: list[dict[str, Any]] | None = None,
+    _window: CalendarWindow | None = None,
 ) -> tuple[int | None, list[str], set[str]]:
     """
     Compute fixed Monday-Friday weekly slot (1=Mon .. 5=Fri), ideal for Hong Kong primary schools
@@ -1088,6 +955,7 @@ def compute_weekly_day(
         offline_cfg,
         calibration=calibration,
         ics_events=ics_events,
+        _window=_window,
     )
     if not _is_school_day(target_date) or target_date.weekday() >= 5:
         return None, events, tags
@@ -1235,6 +1103,7 @@ def get_day_info(
     config: dict[str, Any],
     target: date | str,
     cal: dict[str, Any] | None = None,
+    *, _window: CalendarWindow | None = None,
 ) -> DayInfo:
     if isinstance(target, datetime):
         d = _to_local_dt(target).date()
@@ -1259,11 +1128,8 @@ def get_day_info(
         offline_cfg = {**offline_cfg, "cycle_length": int(raw_school_len)}
     calibration = config.get("calibration")
     cal_data = cal if cal is not None else sync_calendar(config, force=False)
-    event_ranges = [
-        ev for ev in (cal_data.get("event_ranges") or [])
-        if isinstance(ev, dict) and isinstance(ev.get("start"), str) and isinstance(ev.get("end"), str)
-    ]
-    explicit_makeup_days = _extract_explicit_makeup_ordinals(cal_data.get("cycle_days"))
+    window = _window if _window is not None else CalendarWindow(cal_data, d, d)
+    explicit_makeup_days = window.makeup_days
 
     cal_suspended = set((calibration or {}).get("suspended_dates") or [])
     is_cal_suspended = iso in cal_suspended
@@ -1282,7 +1148,7 @@ def get_day_info(
             d,
             offline_cfg,
             calibration=calibration,
-            ics_events=event_ranges,
+            _window=window,
         )
         calibration_applied = bool(is_cal_suspended)
     elif calendar_mode == "odd_even":
@@ -1297,7 +1163,7 @@ def get_day_info(
                     same_week_parity_offset = 0 if peer_val <= 5 else 5
                     break
         if not is_cal_suspended and not is_cal_active and (iso in cal_cycle_days or same_week_parity_offset is not None):
-            school_days, events, tags = _prepare_calendar_context(d, offline_cfg, calibration=calibration, ics_events=event_ranges)
+            school_days, events, tags = _prepare_calendar_context(d, offline_cfg, calibration=calibration, _window=window)
             if iso in cal_cycle_days:
                 cycle_day = cal_cycle_days.get(iso)
             else:
@@ -1310,7 +1176,7 @@ def get_day_info(
                 d,
                 offline_cfg,
                 calibration=calibration,
-                ics_events=event_ranges,
+                _window=window,
             )
             cal_anchor_used = bool(
                 is_cal_active
@@ -1322,7 +1188,7 @@ def get_day_info(
             d,
             offline_cfg,
             calibration=calibration,
-            ics_events=event_ranges,
+            _window=window,
         )
         cal_anchor_used = bool(
             is_cal_active
@@ -1346,14 +1212,14 @@ def get_day_info(
                     d,
                     snap_off_merged,
                     calibration=calibration,
-                    ics_events=event_ranges,
+                    _window=window,
                 )
             else:
                 cycle_day, events, tags = compute_offline_cycle_day(
                     d,
                     snap_off_merged,
                     calibration=calibration,
-                    ics_events=event_ranges,
+                    _window=window,
                     extra_school_days=explicit_makeup_days,
                 )
             calibration_applied = True
@@ -1361,7 +1227,7 @@ def get_day_info(
             cycle_days = cal_data.get("cycle_days") or {}
             if iso in cycle_days:
                 _is_sch_d, events, tags = _prepare_calendar_context(
-                    d, snap_off_merged, calibration=calibration, ics_events=event_ranges,
+                    d, snap_off_merged, calibration=calibration, _window=window,
                     extra_school_days=explicit_makeup_days,
                 )
                 cycle_day = cycle_days.get(iso)
@@ -1377,20 +1243,20 @@ def get_day_info(
                     d,
                     snap_off_merged,
                     calibration=calibration,
-                    ics_events=event_ranges,
+                    _window=window,
                 )
             elif offline_cfg.get("anchor_date"):
                 cycle_day, events, tags = compute_offline_cycle_day(
                     d,
                     snap_off_merged,
                     calibration=calibration,
-                    ics_events=event_ranges,
+                    _window=window,
                     extra_school_days=explicit_makeup_days,
                 )
                 calibration_applied = bool(has_shifted_suspension)
             else:
                 _, events, tags = _prepare_calendar_context(
-                    d, snap_off_merged, calibration=calibration, ics_events=event_ranges,
+                    d, snap_off_merged, calibration=calibration, _window=window,
                     extra_school_days=explicit_makeup_days,
                 )
                 cycle_day = None
@@ -1412,7 +1278,7 @@ def get_day_info(
             d,
             cal_off_cfg,
             calibration=calibration,
-            ics_events=event_ranges,
+            _window=window,
             extra_school_days=explicit_makeup_days,
         )
         calibration_applied = True
@@ -1420,7 +1286,7 @@ def get_day_info(
         cycle_days = cal_data.get("cycle_days") or {}
         if iso in cycle_days:
             _is_sch_d, events, tags = _prepare_calendar_context(
-                d, offline_cfg, calibration=calibration, ics_events=event_ranges,
+                d, offline_cfg, calibration=calibration, _window=window,
                 extra_school_days=explicit_makeup_days,
             )
             cycle_day = cycle_days.get(iso)
@@ -1429,7 +1295,7 @@ def get_day_info(
                 cycle_day = None
         else:
             cycle_day, events, tags = compute_offline_cycle_day(
-                d, offline_cfg, calibration=calibration, ics_events=event_ranges,
+                d, offline_cfg, calibration=calibration, _window=window,
                 extra_school_days=explicit_makeup_days,
             )
             calibration_applied = bool(has_shifted_suspension)
@@ -1438,7 +1304,7 @@ def get_day_info(
         cycle_day = cycle_days.get(iso)
         events = []
         tags = set()
-        for ev in event_ranges:
+        for ev in window.events:
             if ev["start"] <= iso <= ev["end"]:
                 summary = str(ev.get("summary") or "").strip()
                 if summary:
@@ -1490,7 +1356,9 @@ def find_next_school_day(
     current = _to_local_dt(now_dt)
     today = current.date()
     cal_data = cal if cal is not None else sync_calendar(config, force=False)
-    today_info = get_day_info(config, today, cal=cal_data)
+    horizon = max(0, min(max_lookahead_days, (date.max - today).days))
+    window = CalendarWindow(cal_data, today, today + timedelta(days=horizon))
+    today_info = get_day_info(config, today, cal=cal_data, _window=window)
 
     def _coerce_hm(raw_hm: Any, default_hm: tuple[int, int] = (15, 35)) -> tuple[int, int]:
         if isinstance(raw_hm, (list, tuple)) and len(raw_hm) >= 2:
@@ -1524,9 +1392,9 @@ def find_next_school_day(
         }
 
     intervening: list[dict[str, Any]] = []
-    for offset in range(1, min(max_lookahead_days, (date.max - today).days) + 1):
+    for offset in range(1, horizon + 1):
         cand = today + timedelta(days=offset)
-        cand_info = get_day_info(config, cand, cal=cal_data)
+        cand_info = get_day_info(config, cand, cal=cal_data, _window=window)
         if cand_info["cycle_day"]:
             return {
                 "info": cand_info,
@@ -1535,7 +1403,7 @@ def find_next_school_day(
                 "intervening_events": intervening[:3],
                 "not_found": False,
             }
-        if cand_info["events"] and not cand_info["is_weekend"]:
+        if len(intervening) < 3 and cand_info["events"] and not cand_info["is_weekend"]:
             intervening.append(
                 {
                     "short_date": cand_info["date"][5:],
@@ -1757,6 +1625,25 @@ def compute_live_lesson_status(
     }
 
 
+def _week_payload(
+    config: dict[str, Any], cal: dict[str, Any], start: date, today: date,
+    lang: str, sync_banner: dict[str, Any] | None,
+) -> ConfiguredSchedule:
+    end = start + timedelta(days=6)
+    window = CalendarWindow(cal, start, end)
+    return {
+        "kind": "week",
+        "mode": "week",
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        "today_iso": today.isoformat(),
+        "days": [get_day_info(config, start + timedelta(days=i), cal=cal, _window=window) for i in range(7)],
+        "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
+        "sync_banner": sync_banner,
+        "language": lang,
+    }
+
+
 def _build_payload_with_cal(
     config: dict[str, Any],
     cal: dict[str, Any],
@@ -1779,17 +1666,7 @@ def _build_payload_with_cal(
         if m_wk_range:
             wk_start = _safe_parse_date(m_wk_range.group(1))
             if wk_start is not None and 1900 <= wk_start.year <= 2100:
-                return {
-                    "kind": "week",
-                    "mode": "week",
-                    "start_date": wk_start.isoformat(),
-                    "end_date": (wk_start + timedelta(days=6)).isoformat(),
-                    "today_iso": today.isoformat(),
-                    "days": [get_day_info(config, wk_start + timedelta(days=i), cal=cal) for i in range(7)],
-                    "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
-                    "sync_banner": sync_banner,
-                    "language": lang,
-                }
+                return _week_payload(config, cal, wk_start, today, lang, sync_banner)
             return {
                 "kind": "error",
                 "mode": "custom",
@@ -1997,17 +1874,7 @@ def _build_payload_with_cal(
 
     mode_key = (mode or "next_school").strip().lower()
     if mode_key == "week":
-        return {
-            "kind": "week",
-            "mode": "week",
-            "start_date": today.isoformat(),
-            "end_date": (today + timedelta(days=6)).isoformat(),
-            "today_iso": today.isoformat(),
-            "days": [get_day_info(config, today + timedelta(days=i), cal=cal) for i in range(7)],
-            "synced_at_local": cal.get("synced_at_local", tr(lang, "未知", "Unknown")),
-            "sync_banner": sync_banner,
-            "language": lang,
-        }
+        return _week_payload(config, cal, today, today, lang, sync_banner)
 
     if mode_key in ("today", "tomorrow", "day_after"):
         offset = {"today": 0, "tomorrow": 1, "day_after": 2}[mode_key]
