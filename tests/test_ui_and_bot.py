@@ -2333,7 +2333,7 @@ class TestUIAndBot(unittest.TestCase):
             await view_tt.publish_card_btn.callback(inter_pub2)
             self.assertTrue(inter_pub2.response.sent[0]["ephemeral"])
 
-            # #27a, #43b, #32a: Delete last lesson removes empty key; AddLesson accepts 节; EditTimetable deduplicates periods
+            # #27a, #43b, #32a: Delete last lesson marks day explicitly empty; AddLesson accepts 节; EditTimetable deduplicates periods
             self.db.upsert_user(
                 "u_ed5",
                 school_key="wk-step-sch",
@@ -2350,7 +2350,7 @@ class TestUIAndBot(unittest.TestCase):
             del_modal = EditLessonDetailModal(self.db, self.cooldowns, "u_ed5", day_num=2, period_num=1)
             del_modal.subject_input._value = ""
             await del_modal.on_submit(_MockInter("u_ed5"))
-            self.assertNotIn("2", self.db.get_user("u_ed5")["cycle_days"])
+            self.assertEqual(self.db.get_user("u_ed5")["cycle_days"]["2"], [])
 
             add_modal = AddLessonModal(self.db, self.cooldowns, "u_ed5", day_num=1)
             add_modal.period_input._value = "第3节"

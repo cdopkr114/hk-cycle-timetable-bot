@@ -56,13 +56,13 @@ class LessonUpdateTests(unittest.IsolatedAsyncioTestCase):
         row, = user["cycle_days"]["1"]
         self.assertEqual((row["note"], row["room"], row["time"]), ("Gym", "Hall", "09:00-09:35"))
 
-    async def test_delete_last_period_removes_day_from_both_grids(self):
+    async def test_delete_last_period_keeps_empty_day_in_both_grids(self):
         form = EditLessonDetailModal(*self.args, day_num=1, period_num=2)
         form.subject_input._value = ""
         await form.on_submit(_MockInter("student"))
         user = self.profile()
-        self.assertEqual(user["cycle_days"], {})
-        self.assertEqual(user["raw_class_template"]["grid"], {})
+        self.assertEqual(user["cycle_days"], {"1": []})
+        self.assertEqual(user["raw_class_template"]["grid"], {"1": []})
         self.assertEqual(user["day_tips"], {"2": "Bring a book"})
 
     async def test_delayed_add_cannot_overwrite_a_period_filled_from_another_device(self):
@@ -91,3 +91,33 @@ class LessonUpdateTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "interrupted save"):
                 await form.on_submit(_MockInter("student"))
         self.assertEqual(self.profile(), before)
+
+    async def test_cleared_day_stays_quiet_through_backup_and_class_sync(self):
+        from datetime import datetime
+        from class_sync_service import publish_class_from_manager, join_managed_class
+        from notification_service import delivery_decision
+        from schedule_engine import build_user_schedule_payload, get_tz
+        from timetable_parser import parse_ai_json_timetable
+        from timetable_service import apply_template_to_user
+        from ui_setup_editors import build_user_backup_json
+
+        self.db.upsert_school(school_key="weekly", calendar_mode="weekly", cycle_length=5,
+                              offline_config={"use_hk_holidays": False})
+        grid = {"1": [{"period": 1, "subject": "PE"}], "2": [{"period": 1, "subject": "ENG"}]}
+        apply_template_to_user(self.db, "student", {"grid": grid, "class_name": "4A", "cycle_length": 5},
+                               school_key="weekly")
+        form = EditLessonDetailModal(*self.args, day_num=1, period_num=1)
+        form.subject_input._value = ""
+        await form.on_submit(_MockInter("student"))
+        restored = parse_ai_json_timetable(build_user_backup_json(self.profile()))["template"]
+        apply_template_to_user(self.db, "restored", restored, school_key="weekly")
+        cls = publish_class_from_manager(self.db, "student")["class"]
+        join_managed_class(self.db, "member", cls["join_code"])
+        for uid in ("student", "restored", "member"):
+            for day, expected in ((7, "skip"), (9, "send")):
+                payload, _ = build_user_schedule_payload(
+                    self.db, uid, mode="today", now_dt=datetime(2026, 9, day, 8, tzinfo=get_tz()))
+                self.assertEqual(payload["info"]["explicitly_empty"], day == 7)
+                self.assertEqual(delivery_decision(payload, self.db.get_user(uid)), expected)
+        await self.add_form().on_submit(_MockInter("student"))
+        self.assertEqual(self.profile()["cycle_days"]["1"][0]["subject"], "ICT")

@@ -107,10 +107,7 @@ def _sync_raw_template_lesson(
         if idx is None:
             return None
         day_rows.pop(idx)
-        if day_rows:
-            grid_copy[day_key] = day_rows
-        else:
-            grid_copy.pop(day_key, None)
+        grid_copy[day_key] = day_rows
     else:
         entry_copy = dict(new_entry)
         if idx is not None:
@@ -193,10 +190,8 @@ def save_lesson(
         else:
             rows[idx] = entry
         rows.sort(key=lambda row: int(row["period"]))
-    if rows:
-        days[day_key] = rows
-    else:
-        days.pop(day_key, None)
+    # An intentional empty day suppresses reminders. Missing keys mean a partial import.
+    days[day_key] = rows
 
     tips = user.get("day_tips") or {}
     updated_tips = None
