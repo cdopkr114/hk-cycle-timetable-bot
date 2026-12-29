@@ -1,6 +1,8 @@
 """Plan and persist member changes, retaining the same policy for joins and bulk updates."""
 from __future__ import annotations
 
+from domain_errors import ErrorCode, InputError
+
 import secrets
 from typing import Any
 
@@ -102,7 +104,7 @@ def _plan_member(
             if isinstance(lessons, list)
             for item in lessons
         ):
-            raise ValueError("託管班別課表範本已損毀或為空，已中止同步以保護成員現有課表。")
+            raise InputError(ErrorCode.BAD_TEMPLATE, "託管班別課表範本已損毀或為空，已中止同步以保護成員現有課表。")
         elective_groups = tpl.get("elective_groups") or {}
         unconfirmed: set[str] = set()
         selected = match_elective_choices(elective_groups, existing, unconfirmed=unconfirmed)

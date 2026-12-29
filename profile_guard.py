@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from db import TimetableDB
+from domain_errors import ErrorCode, InputError
 
 STALE_FORM = "班別或課表已變更，請重新開啟 `/class` 後再試。"
 
@@ -21,8 +22,11 @@ def editor_context(user: Mapping[str, Any] | None) -> tuple[Any, ...]:
     )) + (raw_tpl.get("import_nonce"),)
 
 
-class StaleProfileError(ValueError):
+class StaleProfileError(InputError):
     """The profile changed while a form or file was pending."""
+
+    def __init__(self, message: str = STALE_FORM) -> None:
+        super().__init__(ErrorCode.STALE, message)
 
 
 def timetable_revision(user: Mapping[str, Any] | None) -> bytes:

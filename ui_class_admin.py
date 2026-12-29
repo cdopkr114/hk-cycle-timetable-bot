@@ -31,16 +31,11 @@ from class_sync_service import (
 )
 from calendar_rules import format_date_spans
 from db import CooldownManager, TimetableDB
-from i18n import normalize_lang, to_zh_hans, tr
-from profile_guard import STALE_FORM as _STALE_FORM
-from schedule_engine import (
-    calibration_cycle_length,
-    get_local_now,
-    normalize_week_parity,
-    parse_date_ranges_text,
-    expand_date_ranges,
-    parse_flexible_date,
-)
+from i18n import normalize_lang, tr
+from domain_errors import localized_error as _localize_sync_error
+from calendar_rules import calibration_cycle_length
+from calibration import parse_calibration
+from schedule_clock import get_local_now
 from ui_embeds import build_class_admin_embed, build_class_publish_preview
 from ui_setup import DEFAULT_SETUP, ElectivePickerView, SetupDependencies
 from ui_setup_common import _OwnerScopedSubMenu
@@ -68,47 +63,6 @@ from ui_setup_common import (
 )
 
 MAX_CLASS_PACK_BYTES = 512 * 1024
-
-_EN_SYNC_ERROR_MAP: tuple[tuple[str, str], ...] = (
-    (_STALE_FORM, "Class or timetable changed. Reopen `/class` and try again."),
-    ("尚未建立個人課表", "No personal timetable yet. Please finish `/setup` first."),
-    ("尚未匯入任何班別課表", "No class timetable imported yet — cannot publish a class template."),
-    ("找不到指定的託管班別", "Managed class not found."),
-    ("只有班別管理者可以發布班別更新", "Only the class manager can push timetable updates."),
-    ("只有班別管理者可以發布全班校準", "Only the class manager can broadcast class calibration."),
-    ("只有班別管理者可以匯出班別部署包", "Only the class manager can export the class deployment pack."),
-    ("你目前已管理自己的託管班別", "You already manage a class. Please disband it in `/class` before joining another."),
-    ("你目前已管理一個託管班別", "You already manage a class. Please disband it in `/class` before importing a new pack."),
-    ("班別部署包 JSON 是空的", "Class pack JSON is empty."),
-    ("超過 512 KB", "Class pack exceeds the 512 KB limit."),
-    ("JSON 格式有誤", "Invalid JSON format in class pack."),
-    ("最外層必須是 JSON 物件", "Class pack root must be a JSON object."),
-    ("不支援的部署包格式版本", "Unsupported class pack schema version (requires `b2c2b_class_pack_v1`)."),
-    ("缺少有效的 `template`", "Class pack is missing a valid `template` object."),
-    ("課表範本驗證失敗", "Timetable template validation failed."),
-    ("未通過安全檢查", "Calendar URL inside class pack failed SSRF security validation."),
-    ("class_calibration", "Invalid `class_calibration` fields in class pack."),
-    ("offline_config", "Invalid `offline_config` fields in class pack."),
-    ("格式無效或超過 1000 筆", "Invalid calendar data or too many entries. Limit 1000 dates and 1000 events per class pack."),
-    ("snapshot_cache", "Invalid `snapshot_cache` fields in class pack."),
-    ("suspended_dates", "Invalid `suspended_dates` entries in class pack."),
-)
-
-
-def _localize_sync_error(raw_msg: str, lang: str) -> str:
-    s = str(raw_msg or "")
-    norm = normalize_lang(lang)
-    if norm == "en":
-        for needle, en_msg in _EN_SYNC_ERROR_MAP:
-            if needle in s:
-                return en_msg
-        if any("\u4e00" <= ch <= "\u9fff" for ch in s):
-            return "Operation could not be completed. Please double-check your input and try again."
-        return s
-    if norm == "zh-Hans":
-        return to_zh_hans(s)
-    return s
-
 
 def _check_class_cooldown(
     cooldowns: CooldownManager | None,
@@ -192,7 +146,7 @@ class ConfirmPublishClassView(_OneShotConfirmation):
                 publish_current_draft, self.db, self.user_id, None, self._draft, "",
             )
         except (ValueError, PermissionError) as err:
-            await self._finish(interaction, f"⚠️ {_localize_sync_error(str(err), lang)}")
+            await self._finish(interaction, f"⚠️ {_localize_sync_error(err, lang)}")
             return
         code = result["class"]["join_code"]
         await self._finish(interaction, tr(
@@ -219,7 +173,7 @@ class ClassPublishNoteModal(_OwnerScopedModal):
     ) -> None:
         lang = _user_lang(db, user_id, fallback_lang=lang_override)
         if not class_id:
-            raise ValueError(_STALE_FORM)
+            raise StaleProfileError()
         title = tr(lang, "📢 推送班別課表更新給全班", "📢 Push Class Timetable Update")
         super().__init__(title=title[:45])
         self.db = db
@@ -274,7 +228,7 @@ class ClassPublishNoteModal(_OwnerScopedModal):
         cls = self.db.get_managed_class(self.class_id)
         if (not cls or cls["manager_user_id"] != self.user_id or cls["version"] != self._version
                 or self._draft != timetable_revision(user)):
-            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
             return
         note = self.note_input.value.strip()
         if self._changed_target:
@@ -303,7 +257,7 @@ class ClassPublishNoteModal(_OwnerScopedModal):
             res = await asyncio.to_thread(self._publish, note)
         except (ValueError, PermissionError) as err:
             await interaction.response.send_message(
-                f"⚠️ {_localize_sync_error(str(err), lang)}",
+                f"⚠️ {_localize_sync_error(err, lang)}",
                 ephemeral=True,
             )
             return
@@ -414,74 +368,14 @@ class ClassCalibrationModal(_OwnerScopedModal):
         try:
             raw_susp = ", ".join(field.value.strip() for field in [*self.current_fields, self.suspended_input]
                                  if field.value.strip())
-            if cal_mode == "weekly":
-                if raw_susp:
-                    susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
-                    if len(susp_dates) > 366:
-                        raise ValueError("`class_calibration.suspended_dates` 不可超過 366 天。")
-                    if susp_dates:
-                        calibration = {
-                            "anchor_date": "",
-                            "anchor_day": None,
-                            "cycle_length": 5,
-                            "suspended_dates": susp_dates,
-                            "note": "class_weekly_suspension",
-                        }
-            else:
-                raw_val = self.actual_input.value.strip()
-                if not raw_val and raw_susp:
-                    susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
-                    if len(susp_dates) > 366:
-                        raise ValueError("`class_calibration.suspended_dates` 不可超過 366 天。")
-                    if susp_dates:
-                        calibration = {
-                            "anchor_date": "",
-                            "anchor_day": None,
-                            "cycle_length": cycle_len,
-                            "suspended_dates": susp_dates,
-                            "note": "class_suspension",
-                        }
-                elif raw_val:
-                    a_date = parse_flexible_date((self.anchor_date.value or "").strip() or get_local_now().date().isoformat()).isoformat()
-                    susp_dates = expand_date_ranges(parse_date_ranges_text(raw_susp, strict=True))
-                    if len(susp_dates) > 366:
-                        raise ValueError("`class_calibration.suspended_dates` 不可超過 366 天。")
-                    if a_date in susp_dates:
-                        raise ValueError(
-                            tr(
-                                lang,
-                                f"生效日 {a_date} 不可同時列為停課日（請填復課當天）。",
-                                f"Effective date {a_date} cannot also be a suspended date.",
-                            )
-                        )
-                    anchor_week = ""
-                    is_oe = (cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
-                    if is_oe:
-                        anchor_week = normalize_week_parity(raw_val)
-                        d_val = 1 if anchor_week == "A" else 6
-                    else:
-                        m_day = re.fullmatch(r"(?:cycle\s*day|day|d|第)?\s*(\d{1,2})\s*[日天]?", raw_val, re.I)
-                        if not m_day:
-                            raise ValueError(
-                                tr(lang, f"請填 1 到 {cycle_len} 的數字或 `Day X`。", f"Enter a number 1–{cycle_len} or `Day X`.")
-                            )
-                        d_val = int(m_day.group(1))
-                        if not (1 <= d_val <= cycle_len):
-                            raise ValueError(
-                                tr(lang, f"Day 必須介於 1 到 {cycle_len}。", f"Day must be between 1 and {cycle_len}.")
-                            )
-                    calibration = {
-                        "anchor_date": a_date,
-                        "anchor_day": d_val,
-                        "cycle_length": cycle_len,
-                        "suspended_dates": susp_dates,
-                        "note": "class_calibration",
-                    }
-                    if anchor_week:
-                        calibration["anchor_week"] = anchor_week
+            calibration = parse_calibration(
+                mode=cal_mode, cycle_len=cycle_len, has_anchor_week=bool(((school or {}).get("offline_config") or {}).get("anchor_week")),
+                actual=self.actual_input.value, anchor=self.anchor_date.value.strip() or get_local_now().date().isoformat(),
+                suspended=raw_susp, for_class=True,
+            )
         except ValueError as err:
             await interaction.response.send_message(
-                tr(lang, f"⚠️ 格式有誤：{_localize_sync_error(str(err), lang)}", f"⚠️ Invalid format: {_localize_sync_error(str(err), lang)}"),
+                tr(lang, f"⚠️ 格式有誤：{_localize_sync_error(err, lang)}", f"⚠️ Invalid format: {_localize_sync_error(err, lang)}"),
                 ephemeral=True,
             )
             return
@@ -522,7 +416,7 @@ class ClassCalibrationModal(_OwnerScopedModal):
             res = await asyncio.to_thread(self._publish, calibration)
         except (ValueError, PermissionError) as err:
             await interaction.response.send_message(
-                f"⚠️ {_localize_sync_error(str(err), lang)}",
+                f"⚠️ {_localize_sync_error(err, lang)}",
                 ephemeral=True,
             )
             return
@@ -611,7 +505,7 @@ class JoinClassCodeModal(_ProfileChangeModal):
             )
         except ValueError as err:
             await interaction.response.send_message(
-                f"⚠️ {_localize_sync_error(str(err), lang)}",
+                f"⚠️ {_localize_sync_error(err, lang)}",
                 ephemeral=True,
             )
             return
@@ -730,7 +624,7 @@ class ImportClassPackModal(_ProfileChangeModal):
                 default_language=lang,
             )
         except ValueError as err:
-            err_msg = clamp_content(f"⚠️ {_localize_sync_error(str(err), lang)}")
+            err_msg = clamp_content(f"⚠️ {_localize_sync_error(err, lang)}")
             try:
                 await interaction.edit_original_response(content=err_msg)
             except discord.HTTPException:
@@ -778,7 +672,7 @@ class ConfirmDisbandClassView(_OneShotConfirmation):
             stale = current is None or self._class_revision(current) != self._revision
             res = None if stale else self.db.disband_managed_class(self.class_id, self.user_id)
         if stale:
-            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
             return
         if res is None:
             await interaction.response.send_message(
@@ -893,7 +787,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         user = self.db.get_user(self.user_id)
         lang = normalize_lang((user or {}).get("language") or self.lang)
         if (user or {}).get("managed_class_id") or self.db.list_managed_classes_by_manager(self.user_id):
-            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
             return
         try:
             template = strip_personal_template_fields(user or {})
@@ -944,7 +838,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         lang = _user_lang(self.db, self.user_id)
         cls = self.db.get_managed_class(self.class_id)
         if not cls or cls["manager_user_id"] != self.user_id:
-            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
             return
         url = build_bot_share_links(resolve_interaction_client_id(interaction))["user_install_url"]
         install = f"{url}\n" if url and len(url) <= 1500 else ""
@@ -959,7 +853,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         lang = _user_lang(self.db, self.user_id)
         cls = self.db.get_managed_class(self.class_id)
         if not cls or cls["manager_user_id"] != self.user_id or cls["join_code"] != self._join_code:
-            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
             return
         await interaction.response.edit_message(
             content=tr(lang, "輪換後，已發出的邀請及舊碼立即失效。已加入的同學不受影響。",
@@ -979,7 +873,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
             if cls and self._join_code == cls["join_code"]:
                 updated = self.db.rotate_managed_class_join_code(self.class_id, self.user_id)
         if updated is None:
-            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
             return
         role, metrics = resolve_class_console_state(self.db, self.user_id)
         await interaction.response.edit_message(
@@ -1002,7 +896,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
             raw_json = await asyncio.to_thread(export_class_pack_json, self.db, self.class_id, self.user_id)
         except (ValueError, PermissionError) as err:
             await interaction.response.send_message(
-                f"⚠️ {_localize_sync_error(str(err), lang)}",
+                f"⚠️ {_localize_sync_error(err, lang)}",
                 ephemeral=True,
             )
             return
@@ -1065,7 +959,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
                     lambda click: self._refresh_member(click, lang, result["version"])))
             return
         if result is None:
-            await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+            await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
             return
         version = result["user"]["synced_class_version"]
         role, metrics = resolve_class_console_state(self.db, self.user_id)
@@ -1087,7 +981,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
                 with current_profile(self.db, self.user_id, self._member_revision):
                     left = leave_managed_class_keep_personal(self.db, self.user_id, expected_class_id=self.class_id)
             except StaleProfileError:
-                await interaction.response.send_message(_localize_sync_error(_STALE_FORM, lang), ephemeral=True)
+                await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
                 return
         if not left:
             await interaction.response.send_message(

@@ -10,13 +10,11 @@ import discord
 from calendar_service import save_calendar_ranges
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, tr
-from schedule_engine import (
+from calibration import parse_calibration
+from calendar_rules import (
     calibration_cycle_length,
-    expand_date_ranges,
     format_date_spans,
-    normalize_week_parity,
     parse_date_ranges_text,
-    parse_flexible_date,
 )
 from timetable_service import calibration_revision, reset_calibration, save_calibration
 from ui_setup_common import (
@@ -139,36 +137,24 @@ class CalibrationModal(_OwnerScopedModal):
         cal_mode = (school or {}).get("calendar_mode", "offline")
         cycle_len = calibration_cycle_length(school, user.get("cycle_days") or {}, user.get("raw_class_template"))
 
+        try:
+            cal_payload = parse_calibration(
+                mode=cal_mode, cycle_len=cycle_len, has_anchor_week=bool(((school or {}).get("offline_config") or {}).get("anchor_week")),
+                actual=self.actual_day.value, anchor=self.anchor_date.value, suspended=self.suspended_dates.value,
+            )
+        except ValueError as err:
+            err_l = _localize_modal_err(err, lang)
+            await interaction.response.send_message(
+                tr(lang, f"⚠️ 格式有誤：{err_l}", f"⚠️ Invalid format: {err_l}"), ephemeral=True,
+            )
+            return
+        assert cal_payload is not None
+        updated = save_calibration(self.db, self.user_id, self._source, cal_payload)
+        if updated is None:
+            await reject_stale_edit(interaction, lang)
+            return
         if cal_mode == "weekly":
-            try:
-                susp_ranges = parse_date_ranges_text(self.suspended_dates.value, strict=True)
-                susp_dates = expand_date_ranges(susp_ranges)
-                if not susp_dates:
-                    raise ValueError(
-                        tr(lang, "請填寫至少一個停課日期（例如 2026-09-02）。", "Please enter at least one suspended date (YYYY-MM-DD).")
-                    )
-                if len(susp_dates) > 366:
-                    raise ValueError(
-                        tr(lang, "停課日期總數不可超過 366 天。", "Total suspended dates cannot exceed 366 days.")
-                    )
-            except ValueError as err:
-                err_l = _localize_modal_err(str(err), lang)
-                await interaction.response.send_message(
-                    tr(lang, f"⚠️ 格式有誤：{err_l}", f"⚠️ Invalid format: {err_l}"),
-                    ephemeral=True,
-                )
-                return
-            cal_payload_wk: dict[str, Any] = {
-                "anchor_date": "",
-                "anchor_day": None,
-                "cycle_length": 5,
-                "suspended_dates": susp_dates,
-                "note": "weekly_suspension",
-            }
-            updated = save_calibration(self.db, self.user_id, self._source, cal_payload_wk)
-            if updated is None:
-                await reject_stale_edit(interaction, lang)
-                return
+            susp_dates = cal_payload["suspended_dates"]
             span_s = format_date_spans(susp_dates)
             if self.from_setup:
                 embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -193,72 +179,9 @@ class CalibrationModal(_OwnerScopedModal):
             )
             return
 
-        try:
-            raw_val = self.actual_day.value.strip()
-            a_date = parse_flexible_date(self.anchor_date.value.strip()).isoformat()
-            susp_ranges = parse_date_ranges_text(self.suspended_dates.value, strict=True)
-            susp_dates = expand_date_ranges(susp_ranges)
-            if len(susp_dates) > 366:
-                raise ValueError(
-                    tr(lang, "停課日期總數不可超過 366 天。", "Total suspended dates cannot exceed 366 days.")
-                )
-            if a_date in susp_dates:
-                raise ValueError(
-                    tr(
-                        lang,
-                        f"校準生效日 {a_date} 不能同時列為停課日哦（請將校準生效日設為復課當天）！",
-                        f"Effective date {a_date} cannot also be in suspended dates (use the day classes resume)!",
-                    )
-                )
-
-            anchor_week = ""
-            is_odd_even = (cal_mode == "odd_even") or bool(((school or {}).get("offline_config") or {}).get("anchor_week"))
-            if is_odd_even:
-                try:
-                    anchor_week = normalize_week_parity(raw_val)
-                    d_val = 1 if anchor_week == "A" else 6
-                except ValueError:
-                    if raw_val.isdigit() and 3 <= int(raw_val) <= 10:
-                        d_val = int(raw_val)
-                        anchor_week = "A" if d_val <= 5 else "B"
-                    else:
-                        raise
-            else:
-                m_day = re.fullmatch(r"(?:cycle\s*day|day|d|第)?\s*(\d{1,2})\s*[日天]?", raw_val, re.I)
-                if not m_day:
-                    raise ValueError(
-                        tr(
-                            lang,
-                            f"請填 1 到 {cycle_len} 之間的數字或 `Day X`（例如 `3` 或 `Day 3`）。",
-                            f"Please enter a number 1–{cycle_len} or `Day X` (e.g. `3` or `Day 3`).",
-                        )
-                    )
-                d_val = int(m_day.group(1))
-                if not (1 <= d_val <= cycle_len):
-                    raise ValueError(
-                        tr(lang, f"Day 必須介於 1 到 {cycle_len} 之間。", f"Day must be between 1 and {cycle_len}.")
-                    )
-        except ValueError as err:
-            err_l = _localize_modal_err(str(err), lang)
-            await interaction.response.send_message(
-                tr(lang, f"⚠️ 格式有誤：{err_l}", f"⚠️ Invalid format: {err_l}"),
-                ephemeral=True,
-            )
-            return
-
-        cal_payload: dict[str, Any] = {
-            "anchor_date": a_date,
-            "anchor_day": d_val,
-            "cycle_length": cycle_len,
-            "suspended_dates": susp_dates,
-            "note": "manual_calibration",
-        }
-        if anchor_week:
-            cal_payload["anchor_week"] = anchor_week
-        updated = save_calibration(self.db, self.user_id, self._source, cal_payload)
-        if updated is None:
-            await reject_stale_edit(interaction, lang)
-            return
+        a_date = cal_payload["anchor_date"]
+        anchor_week = cal_payload.get("anchor_week")
+        d_val = cal_payload["anchor_day"]
         label_txt = f"Week {anchor_week}" if anchor_week else f"Day {d_val}"
         if self.from_setup:
             embed, _ = _dashboard_for_user(self.db, self.user_id)
@@ -429,7 +352,7 @@ class EditOfflineEventsModal(_OwnerScopedModal):
                 self.compressed_input.value, default_label=tr(lang, "壓縮時間表", "Compressed Timetable"), strict=True
             )
         except ValueError as err:
-            err_l = _localize_modal_err(str(err), lang)
+            err_l = _localize_modal_err(err, lang)
             await interaction.response.send_message(
                 tr(lang, f"⚠️ 日期格式有誤：{err_l}", f"⚠️ Invalid date format: {err_l}"),
                 ephemeral=True,

@@ -156,7 +156,7 @@ class OfflineCalendarModal(_ProfileChangeModal):
                 self.hk_holidays.value, self.custom_holidays.value, lang,
             )
         except ValueError as err:
-            err_l = _localize_modal_err(str(err), lang)
+            err_l = _localize_modal_err(err, lang)
             await interaction.response.send_message(
                 tr(lang, f"⚠️ 輸入格式有誤：{err_l}", f"⚠️ Invalid input: {err_l}"),
                 ephemeral=True,
@@ -273,7 +273,7 @@ class OddEvenCalendarModal(_ProfileChangeModal):
                 self.hk_holidays.value, self.custom_holidays.value, lang,
             )
         except ValueError as err:
-            err_l = _localize_modal_err(str(err), lang)
+            err_l = _localize_modal_err(err, lang)
             await interaction.response.send_message(
                 tr(lang, f"⚠️ 輸入格式有誤：{err_l}", f"⚠️ Invalid input: {err_l}"),
                 ephemeral=True,
@@ -363,7 +363,7 @@ class WeeklyCalendarModal(_ProfileChangeModal):
                 self.hk_holidays.value, self.custom_holidays.value, lang,
             )
         except ValueError as err:
-            err_l = _localize_modal_err(str(err), lang)
+            err_l = _localize_modal_err(err, lang)
             await interaction.response.send_message(
                 tr(lang, f"⚠️ 輸入格式有誤：{err_l}", f"⚠️ Invalid date format: {err_l}"),
                 ephemeral=True,

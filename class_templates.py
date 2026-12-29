@@ -1,6 +1,8 @@
 """Class templates and private overrides shared by imports and publications."""
 from __future__ import annotations
 
+from domain_errors import ErrorCode, InputError
+
 import re
 from collections.abc import Mapping
 from copy import deepcopy
@@ -159,7 +161,7 @@ def strip_personal_template_fields(user: Mapping[str, Any]) -> dict[str, Any]:
 
     cycle_days = user.get("cycle_days") or {}
     if not any(cycle_days.values()):
-        raise ValueError("尚未匯入任何班別課表，無法發布班別同步範本。")
+        raise InputError(ErrorCode.NO_LESSONS, "尚未匯入任何班別課表，無法發布班別同步範本。")
     day_nums = [int(k) for k in cycle_days.keys() if str(k).isdigit()]
     return {
         "class_name": str(user.get("class_name") or "").strip(),

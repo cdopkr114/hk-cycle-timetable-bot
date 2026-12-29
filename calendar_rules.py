@@ -1,6 +1,8 @@
 """Calendar parsing and calibration rules shared by UI, imports and calculation."""
 from __future__ import annotations
 
+from domain_errors import ErrorCode, InputError
+
 import re
 from collections.abc import Mapping
 from datetime import date, timedelta
@@ -63,7 +65,7 @@ def normalize_week_parity(raw: str) -> str:
         return "A"
     if tok in {"B", "2", "EVEN", "雙", "雙周", "雙週", "双", "双周"}:
         return "B"
-    raise ValueError(f"無法識別單雙周標記：{raw!r}（請填 Week A / Week B 或 單周 / 雙周）")
+    raise InputError(ErrorCode.WEEK, f"無法識別單雙周標記：{raw!r}（請填 Week A / Week B 或 單周 / 雙周）")
 
 
 def parse_date_ranges_text(
@@ -101,13 +103,13 @@ def parse_date_ranges_text(
                 d2 = parse_flexible_date(m.group(2))
             except ValueError as err:
                 if strict:
-                    raise ValueError(f"{str(err)[:120]}") from err
+                    raise InputError(ErrorCode.DATE_FORMAT, f"{str(err)[:120]}") from err
                 continue
             if d2 < d1:
                 d1, d2 = d2, d1
             if (d2 - d1).days > 180:
                 if strict:
-                    raise ValueError(f"日期區間 `{d1}..{d2}` 超過 180 天上限，請檢查年份是否輸入有誤。")
+                    raise InputError(ErrorCode.RANGE_LIMIT, f"日期區間 `{d1}..{d2}` 超過 180 天上限，請檢查年份是否輸入有誤。")
                 try:
                     d2 = d1 + timedelta(days=180)
                 except OverflowError:
@@ -121,18 +123,18 @@ def parse_date_ranges_text(
                 d1 = parse_flexible_date(m_single.group(1))
             except ValueError as err:
                 if strict:
-                    raise ValueError(f"{str(err)[:120]}") from err
+                    raise InputError(ErrorCode.DATE_FORMAT, f"{str(err)[:120]}") from err
                 continue
             raw_lbl = (m_single.group(2) or m_single.group(3) or "").strip()
             if re.match(r"^(?:\.\.|[-–—~～至到]|to\b)", raw_lbl, re.I):
                 if strict:
-                    raise ValueError(f"未能識別日期區間：{tok[:80]!r}（區間請用完整年份 YYYY-MM-DD..YYYY-MM-DD）")
+                    raise InputError(ErrorCode.DATE_RANGE, f"未能識別日期區間：{tok[:80]!r}（區間請用完整年份 YYYY-MM-DD..YYYY-MM-DD）")
                 continue
             lbl = raw_lbl or default_label
             items.append({"start": d1.isoformat(), "end": d1.isoformat(), "label": lbl})
             continue
         if strict:
-            raise ValueError(f"未能識別日期格式：{tok[:80]!r}（請填完整年份 YYYY-MM-DD，區間用 .. 連接）")
+            raise InputError(ErrorCode.DATE_FORMAT, f"未能識別日期格式：{tok[:80]!r}（請填完整年份 YYYY-MM-DD，區間用 .. 連接）")
     return items
 
 

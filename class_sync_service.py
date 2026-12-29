@@ -1,6 +1,8 @@
 """Publish, calibrate and manage classes. Member and pack APIs remain re-exported."""
 from __future__ import annotations
 
+from domain_errors import AccessError, ErrorCode, InputError
+
 import secrets
 from copy import deepcopy
 from typing import Any
@@ -21,13 +23,13 @@ def publish_current_draft(
     """A stale create request must never become an update of an existing class."""
     manager = db.get_user(user_id)
     if revision != timetable_revision(manager):
-        raise ValueError(STALE_FORM)
+        raise InputError(ErrorCode.STALE, STALE_FORM)
     if class_id and expected_version is not None:
         current = db.get_managed_class(class_id)
         if not current or current["version"] != expected_version or current["manager_user_id"] != user_id:
-            raise ValueError(STALE_FORM)
+            raise InputError(ErrorCode.STALE, STALE_FORM)
         if not manager:
-            raise ValueError(STALE_FORM)
+            raise InputError(ErrorCode.STALE, STALE_FORM)
         if ((manager.get("school_key") or "") == (current.get("school_key") or "")
                 and (not note or note == current.get("last_change_note"))
                 and strip_personal_template_fields(manager) == shared_template(current["template"])):
@@ -35,7 +37,7 @@ def publish_current_draft(
     if not class_id and (
         db.list_managed_classes_by_manager(user_id) or (manager and manager["managed_class_id"])
     ):
-        raise ValueError(STALE_FORM)
+        raise InputError(ErrorCode.STALE, STALE_FORM)
     return publish_class_from_manager(db, user_id, class_id=class_id, change_note=note)
 
 
@@ -46,7 +48,7 @@ def publish_current_calibration(
     """Use the same transaction for the version check and class-wide update."""
     current = db.get_managed_class(class_id)
     if not current or current["version"] != version:
-        raise ValueError(STALE_FORM)
+        raise InputError(ErrorCode.STALE, STALE_FORM)
     return publish_class_calibration(db, user_id, class_id, calibration)
 
 
@@ -65,7 +67,7 @@ def publish_class_from_manager(
     uid = str(manager_user_id)
     manager = db.get_user(uid)
     if manager is None:
-        raise ValueError("尚未建立個人課表，請先透過 `/setup` 綁定校曆與課表。")
+        raise InputError(ErrorCode.NO_PROFILE, "尚未建立個人課表，請先透過 `/setup` 綁定校曆與課表。")
     template = strip_personal_template_fields(manager)
     school_key = manager.get("school_key") or None
     school = db.get_school(school_key) if school_key else None
@@ -102,9 +104,9 @@ def publish_class_from_manager(
 
     existing_cls = db.get_managed_class(class_id)
     if existing_cls is None:
-        raise ValueError("找不到指定的託管班別。")
+        raise InputError(ErrorCode.NO_CLASS, "找不到指定的託管班別。")
     if str(existing_cls["manager_user_id"]) != uid:
-        raise PermissionError("只有班別管理者可以發布班別更新。")
+        raise AccessError(ErrorCode.PUBLISH_DENIED, "只有班別管理者可以發布班別更新。")
 
     school_changed = _calendar_changed(db, existing_cls.get("school_key"), school_key)
     upd_kwargs: dict[str, Any] = {
@@ -122,7 +124,7 @@ def publish_class_from_manager(
 
     updated = db.update_managed_class(class_id, uid, **upd_kwargs)
     if updated is None:
-        raise PermissionError("只有班別管理者可以發布班別更新。")
+        raise AccessError(ErrorCode.PUBLISH_DENIED, "只有班別管理者可以發布班別更新。")
     # Ensure manager stays attached as a member so counts remain accurate
     _bind_member(
         db, uid, updated,
@@ -152,9 +154,9 @@ def publish_class_calibration(
     uid = str(manager_user_id)
     existing_cls = db.get_managed_class(class_id)
     if existing_cls is None:
-        raise ValueError("找不到指定的託管班別。")
+        raise InputError(ErrorCode.NO_CLASS, "找不到指定的託管班別。")
     if str(existing_cls["manager_user_id"]) != uid:
-        raise PermissionError("只有班別管理者可以發布全班校準。")
+        raise AccessError(ErrorCode.CALIBRATE_DENIED, "只有班別管理者可以發布全班校準。")
 
     cls_school = db.get_school(existing_cls["school_key"]) if existing_cls.get("school_key") else None
     cls_mode = cls_school["calendar_mode"] if cls_school else "offline"
@@ -206,7 +208,7 @@ def publish_class_calibration(
         bump_version=True,
     )
     if updated is None:
-        raise PermissionError("只有班別管理者可以發布全班校準。")
+        raise AccessError(ErrorCode.CALIBRATE_DENIED, "只有班別管理者可以發布全班校準。")
 
     # Apply to manager whenever manager is still on the same logical school (including same-origin fork-*)
     manager = db.get_user(uid)
@@ -239,7 +241,7 @@ def join_managed_class(
         return None
     own_classes = db.list_managed_classes_by_manager(uid)
     if own_classes and all(str(c["class_id"]).upper() != str(cls["class_id"]).upper() for c in own_classes):
-        raise ValueError("你目前已管理自己的託管班別，請先在 `/class` 解散現有班別後再加入其他班別。")
+        raise InputError(ErrorCode.JOIN_CONFLICT, "你目前已管理自己的託管班別，請先在 `/class` 解散現有班別後再加入其他班別。")
     existing = db.get_user(uid)
     already_in = bool(existing and str(existing.get("managed_class_id") or "").upper() == str(cls["class_id"]).upper())
     if own_classes and already_in:
