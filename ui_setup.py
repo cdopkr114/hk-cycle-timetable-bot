@@ -20,6 +20,8 @@ from typing import Any
 
 import discord
 
+from panel_routes import Panel, mark_panel
+
 from db import CooldownManager, TimetableDB
 from i18n import LANGUAGE_LABELS, normalize_lang, tr
 from notification_service import DM_TIME_PRESETS, ReminderSettings, delivery_decision
@@ -754,6 +756,7 @@ class SetupDashboardView(discord.ui.View):
         )
         lang_btn.callback = self._on_open_language  # type: ignore[method-assign]
         self.add_item(lang_btn)
+        mark_panel(self, Panel.SETUP)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:

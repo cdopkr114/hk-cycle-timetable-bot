@@ -2317,7 +2317,7 @@ class TestUIAndBot(unittest.TestCase):
                 interaction_metadata=types.SimpleNamespace(user=types.SimpleNamespace(id="u_wkstep")),
             )
             inter_wstep = _MockInter("u_wkstep", message=msg_w1)
-            with patch("bot.get_local_now", return_value=datetime(2026, 12, 7, 8, 0, tzinfo=hkt)):
+            with patch("ui_timetable_views.get_local_now", return_value=datetime(2026, 12, 7, 8, 0, tzinfo=hkt)):
                 await view_tt._step_day(inter_wstep, 1)
             next_wk_emb = inter_wstep.orig_edits[0]["embed"]
             self.assertIn("📆 2026-12-14", next_wk_emb.footer.text or "")
@@ -3088,7 +3088,7 @@ class TestUIAndBot(unittest.TestCase):
                 message=types.SimpleNamespace(flags=types.SimpleNamespace(ephemeral=True)),
                 fail_edit=True,
             )
-            with patch("bot.get_local_now", return_value=datetime(2026, 12, 7, 9, 0, tzinfo=hkt)):
+            with patch("ui_timetable_views.get_local_now", return_value=datetime(2026, 12, 7, 9, 0, tzinfo=hkt)):
                 await ql_m.on_submit(inter_ql)
             self.assertEqual(len(inter_ql.followup_sent), 1)
             ql_select = [c for c in inter_ql.followup_sent[0]["view"].children if isinstance(c, discord.ui.Select)][0]

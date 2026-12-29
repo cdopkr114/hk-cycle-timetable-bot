@@ -7,6 +7,8 @@ from typing import Any
 
 import discord
 
+from panel_routes import Panel, mark_panel
+
 from calendar_service import save_calendar_ranges
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, tr
@@ -454,6 +456,7 @@ class CalibrationView(_SetupNavigation, discord.ui.View):
             )
             back_btn.callback = self._back_to_setup  # type: ignore[method-assign]
             self.add_item(back_btn)
+        mark_panel(self, Panel.CALIBRATE)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) != self.user_id:

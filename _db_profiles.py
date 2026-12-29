@@ -344,7 +344,7 @@ class ProfileStore(StoredRows):
                         due.append(record)
         return due
 
-    def record_dm_delivery(self, profile: dict[str, Any], target_date: str) -> None:
+    def record_dm_delivery(self, profile: UserProfile, target_date: str) -> None:
         """A successful in-flight send only counts for its original profile and slot."""
         with self.transaction() as cur:
             cur.execute(

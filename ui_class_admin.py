@@ -18,6 +18,8 @@ from typing import Any
 
 import discord
 
+from panel_routes import Panel, mark_panel
+
 from class_sync_service import (
     export_class_pack_json,
     get_class_deployment_metrics,
@@ -782,6 +784,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         home_btn = discord.ui.Button(label=tr(lang, "🏠 返回 /setup", "🏠 Back to /setup"), style=discord.ButtonStyle.secondary, row=2)
         home_btn.callback = self._on_home  # type: ignore[method-assign]
         self.add_item(home_btn)
+        mark_panel(self, Panel.CLASS)
 
     async def _on_create_class(self, interaction: discord.Interaction) -> None:
         user = self.db.get_user(self.user_id)

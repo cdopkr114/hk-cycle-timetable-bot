@@ -8,6 +8,8 @@ from typing import Any
 
 import discord
 
+from panel_routes import Panel, mark_panel
+
 from _ui_lesson_editor import build_user_backup_json
 from _ui_timetable_import import ShareCodeRedeemModal
 from class_sync_service import strip_personal_template_fields
@@ -147,6 +149,7 @@ class ShareBotView(_SetupNavigation, discord.ui.View):
                 )
                 back_btn.callback = self._on_back_more  # type: ignore[method-assign]
                 self.add_item(back_btn)
+        mark_panel(self, Panel.SHARE)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.public_card:
