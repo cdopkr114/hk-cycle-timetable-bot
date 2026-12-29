@@ -27,19 +27,23 @@ ui_embeds → schedule_engine ⇄ class_sync_service
 ## 拆分后的入口
 
 ```text
-bot → ui_setup → _ui_calendar_menu → _ui_calendar_forms
-                                   → _ui_calendar_library
-                                   → _ui_calibration
-               → _ui_sharing → _ui_lesson_editor
-                             → _ui_timetable_import
+bot → bot_commands、interaction_router、ui_timetable_views
+ui_setup → _ui_calendar_menu → _ui_calendar_forms
+                             → _ui_calendar_library
+                             → _ui_calibration
+         → _ui_sharing → _ui_lesson_editor
+                       → _ui_timetable_import
 ui_setup_editors、ui_setup_library → ui_setup
 设置视图 → ui_setup_common → profile_guard → db
 设置视图 → timetable_service → class_sync_service → calendar_rules
 课节编辑器 → lesson_service → profile_guard
 校历表单 → calendar_service → profile_guard
-提醒设置、bot → notification_service → profile_guard
-schedule_engine → class_sync_service
-                → calendar_rules
+bot → reminder_dispatcher → notification_service → profile_guard
+bot → background_tasks、bot_lifecycle
+schedule_engine → calendar_discovery、calendar_refresh → calendar_feed
+                → schedule_query → class_members → class_templates
+                                 → schedule_payload → schedule_rules → school_days
+class_sync_service → class_pack、class_members、class_templates
 db → _db_schools、_db_profiles、_db_classes → _db_core
 ```
 
@@ -77,10 +81,24 @@ db → _db_schools、_db_profiles、_db_classes → _db_core
 
 ## 查询、导入和运行维护
 
-- `bot_commands.SlashCommands` 负责五条指令的注册和频道限制，复用同一次读取的用户档案。课表卡片、公开预览和连接生命周期由 `bot.py` 处理。
+- `bot_commands.SlashCommands` 负责五条指令的注册和频道限制，复用同一次读取的用户档案。课表卡片和公开预览在 `ui_timetable_views`，连接和资源注册保留在 `bot.py`。进程信号和退出由 `bot_lifecycle` 处理。
 - `timetable_parser` 保留原导入入口。PDF 和 JSON 解析分别位于 `timetable_pdf` 和 `timetable_json`，共用的单元格、日期键、选科和钟点表规则由同名前缀的 `cells`、`keys`、`electives`、`bells` 模块维护。ICS 的重复事件规则由 `ics_recurrence` 展开，修订和取消仍在 `ics_utils` 处理。
 - 课表中缺失的日期键表示尚无该日资料，空列表表示已明确设为空课。删除最后一节课时保留该键，避免备份恢复、班别同步或提醒把空课误判成漏导。旧资料缺少的键保持原状。
 - `school_days.CalendarWindow` 在一次整周或下个上课日查询内复用假期、补课和活动区间。每次查询重新创建，避免不同用户的校准互相影响。星期、循环日和单双周查询共用课节与提示生成逻辑。
 - 学校订阅源失败后，自动刷新依次等待 60、120、240、480、900 秒，随后每次最多等待 900 秒。手动刷新仍受个人冷却限制，可以跳过自动等待。成功、换源或重启后清除等待状态。每个数据库实例最多记录 1,024 所学校，旧缓存保留上次同步时间。
 - SQLite 初始化时会在旧表补齐字段后创建 `idx_due_reminders`，只索引启用提醒的记录。跨午夜按两个时间区间查找。日志中的 `calendar_refresh` 和 `dm_batch` 分别记录刷新和提醒批次的耗时、重试或发送统计，不含学校、用户或订阅地址。
 - 运行 `python -m unittest tests.test_module_dependencies tests.test_refresh_policy tests.test_school_days_window tests.test_reminder_index tests.test_bot_lifecycle` 检查模块依赖、断网恢复、日期计算、提醒查询及命令权限。
+
+## 班级发布与导入
+
+- 全班发布从同一事务读取班级版本，按用户编号每页处理 16 名成员。每页用批量更新分别写入完整课表和纯校准变更。中途任一页失败会回滚整次发布，包括已写的成员资料和版本号。
+- 相同选科结果只在一次发布内复用，最多缓存 16 种组合。个人课节修改绕过缓存。成员身份标记、私人备注、校准来源、语言和私信设置分别保留。
+- `class_pack` 在事务外解析、校验和检查导出体积。保存时再检查管理权限与表单版本。导出先取得一致的班级和学校资料，再释放锁并生成 JSON。公开入口仍由 `class_sync_service` 提供。
+- `calibration.parse_calibration` 负责个人与班级的停课日期、单双周和循环日校验。班级表单可只填停课日期，也可通过原确认流程清除校准。个人表单保留单独的清除按钮。
+- `domain_errors` 按错误码选择译文。已知校历抓取错误保存原因码，旧缓存仍能显示原有提示。新面板使用带版本和随机后缀的组件标识恢复，旧消息回退到原来的标题匹配。恢复前仍检查面板归属和回复可见范围。
+
+## 数据库升级与验收
+
+`db.py` 中的 `_MIGRATIONS` 按顺序执行。未标记版本的数据库从 0 开始，版本 1 建立兼容基线，版本 2 将班级索引改为班级编号和用户编号的复合索引。结构修改和 `PRAGMA user_version` 一起提交，失败一起回滚。遇到超出支持范围的版本会停止打开数据库。以后追加迁移时保留既有条目的顺序。
+
+`python -m unittest tests.test_class_integrity tests.test_audit_pack_integrity tests.test_calibration_contract tests.test_panel_routes tests.test_db_recovery tests.test_module_dependencies` 覆盖查询次数、事务竞态、三语提示、重启恢复、升级回滚和排课模块的间接依赖限制。性能测试使用固定输入，并将查询次数与耗时分开统计。
