@@ -25,6 +25,7 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
+from bot_commands import SlashCommands, resolve_interaction_lang as _resolve_interaction_lang
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, to_zh_hans, tr
 from ops_metrics import record_metrics
@@ -49,7 +50,7 @@ from ui_setup import (
 )
 from ui_setup_common import (
     _OneShotConfirmation, _OwnerScopedModal, StaleProfileError, error_location, handle_ui_error, is_bot_dm,
-    is_interaction_handled, resolve_locale_lang, timetable_revision,
+    is_interaction_handled, timetable_revision,
 )
 
 TIMETABLE_MENU_OPTIONS: list[tuple[str, str, str, str]] = [
@@ -172,15 +173,6 @@ def _check_card_owner(interaction: discord.Interaction, fallback_owner_id: str |
 def _user_lang(db: TimetableDB, user_id: str | int) -> str:
     user = db.get_user(str(user_id))
     return normalize_lang((user or {}).get("language"))
-
-
-def _resolve_interaction_lang(db: TimetableDB, interaction: discord.Interaction | Any) -> str:
-    """Resolve saved user language, falling back to Discord client locale for first-time users."""
-    uid = str(getattr(getattr(interaction, "user", None), "id", "") or "")
-    user = db.get_user(uid) if uid else None
-    if user and user.get("language"):
-        return normalize_lang(user["language"])
-    return resolve_locale_lang(interaction)
 
 
 def _get_timetable_menu_options(lang: str = "zh-Hant") -> list[tuple[str, str, str, str]]:
@@ -707,6 +699,104 @@ class PersistentTimetableView(discord.ui.View):
         await handle_ui_error(self.db, interaction, error, source="PersistentTimetableView")
 
 
+class UnconfiguredView(discord.ui.View):
+    def __init__(self, db: TimetableDB, cooldowns: CooldownManager, owner_id: str, lang: str = "zh-Hant") -> None:
+        super().__init__(timeout=300)
+        self.db = db
+        self.cooldowns = cooldowns
+        self.owner_id = str(owner_id)
+        self.lang = normalize_lang(lang)
+        self.open_setup_btn.label = tr(self.lang, "🛠️ 開啟 20 秒設定精靈", "🛠️ Open 20s Setup")
+        self.load_demo_btn.label = tr(self.lang, "✨ 一鍵載入虛構示例體驗", "✨ Try Sample Timetable")
+
+        user = db.get_user(self.owner_id)
+        self._revision = timetable_revision(user)
+        if not can_try_demo(user):
+            self.remove_item(self.load_demo_btn)
+
+    @discord.ui.button(label="🛠️ 開啟 20 秒設定精靈", style=discord.ButtonStyle.primary)
+    async def open_setup_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        db, cooldowns = self.db, self.cooldowns
+        if str(interaction.user.id) != self.owner_id:
+            lang = _user_lang(db, interaction.user.id)
+            await interaction.response.send_message(
+                tr(lang, "請自行敲 `/setup` 開啟設定精靈哦！", "Run `/setup` to open your own setup wizard!"),
+                ephemeral=True,
+            )
+            return
+        user = db.get_user(self.owner_id)
+        school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
+        lang = _resolve_interaction_lang(db, interaction)
+        is_msg_ephemeral = _msg_is_ephemeral(interaction)
+        embed = build_setup_dashboard_embed(user, school, lang_override=lang)
+        view = SetupDashboardView(db, self.owner_id, cooldowns, lang_override=lang)
+        if not is_bot_dm(interaction) and not is_msg_ephemeral:
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="✨ 一鍵載入虛構示例體驗", style=discord.ButtonStyle.success)
+    async def load_demo_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        db, cooldowns = self.db, self.cooldowns
+        if str(interaction.user.id) != self.owner_id:
+            lang = _user_lang(db, interaction.user.id)
+            await interaction.response.send_message(
+                tr(lang, "請自行點擊體驗哦！", "Run `/timetable` to try it yourself!"),
+                ephemeral=True,
+            )
+            return
+        fallback_lang = _resolve_interaction_lang(db, interaction)
+        await interaction.response.defer()
+        stale_message = tr(
+            fallback_lang, "課表或校曆已變更，請重新執行 `/timetable`。",
+            "Your timetable or calendar changed. Run `/timetable` again.",
+        )
+        try:
+            demo = await asyncio.to_thread(
+                apply_demo_profile, db, self.owner_id, language=fallback_lang, expected_revision=self._revision,
+            )
+        except StaleProfileError:
+            await interaction.followup.send(stale_message, ephemeral=True)
+            return
+        payload, runtime_cfg = await asyncio.to_thread(
+            build_user_schedule_payload,
+            db,
+            self.owner_id,
+            mode="next_school",
+            now_dt=get_local_now(),
+        )
+        if timetable_revision(db.get_user(self.owner_id)) != timetable_revision(demo):
+            await interaction.followup.send(stale_message, ephemeral=True)
+            return
+        is_ephemeral = _msg_is_ephemeral(interaction)
+        user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
+        demo_view = PersistentTimetableView(
+            db=db,
+            cooldowns=cooldowns,
+            owner_id=self.owner_id,
+            active_mode="next_school",
+            calendar_mode="offline",
+            public_card=build_public_schedule(payload, user_lang),
+            show_publish=bool(not is_bot_dm(interaction) and is_ephemeral),
+            show_calibrate=True,
+            lang=user_lang,
+            timeout=900,
+        )
+        demo_content = tr(
+            user_lang,
+            "✨ **已載入示例課表！** 隨時可敲 `/setup` 換成你自己的學校與課表。",
+            "✨ **Loaded sample timetable!** Run `/setup` anytime to switch to your own school & timetable.",
+        )
+        demo_embed = build_timetable_embed(payload, runtime_cfg)
+        try:
+            await interaction.edit_original_response(content=demo_content, embed=demo_embed, view=demo_view)
+        except discord.HTTPException:
+            await interaction.followup.send(content=demo_content, embed=demo_embed, view=demo_view, ephemeral=is_ephemeral)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        await handle_ui_error(self.db, interaction, error, source="UnconfiguredView")
+
+
 class TimetableBotClient(discord.Client):
     """Discord client handling persistent views, idempotent slash sync, and desensitized error codes."""
 
@@ -774,331 +864,69 @@ class TimetableBotClient(discord.Client):
         return err_id
 
     def _register_commands(self) -> None:
-        db = self.db
-        cooldowns = self.cooldowns
+        SlashCommands(self.db, self.cooldowns, self._is_channel_allowed, self._send_timetable).register(self.tree)
 
-        class UnconfiguredView(discord.ui.View):
-            def __init__(self, owner_id: str, lang: str = "zh-Hant") -> None:
-                super().__init__(timeout=300)
-                self.owner_id = str(owner_id)
-                self.lang = normalize_lang(lang)
-                self.open_setup_btn.label = tr(self.lang, "🛠️ 開啟 20 秒設定精靈", "🛠️ Open 20s Setup")
-                self.load_demo_btn.label = tr(self.lang, "✨ 一鍵載入虛構示例體驗", "✨ Try Sample Timetable")
+    async def _send_timetable(
+        self, interaction: discord.Interaction, fallback_lang: str, mode_val: str, custom: str, private: bool | None,
+    ) -> None:
+        db, cooldowns = self.db, self.cooldowns
+        uid = str(interaction.user.id)
+        in_non_dm = not is_bot_dm(interaction)
+        # Even explicit publication starts with a private preview.
+        is_ephemeral = in_non_dm or private is True
 
-                user = db.get_user(self.owner_id)
-                self._revision = timetable_revision(user)
-                if not can_try_demo(user):
-                    self.remove_item(self.load_demo_btn)
-
-            @discord.ui.button(label="🛠️ 開啟 20 秒設定精靈", style=discord.ButtonStyle.primary)
-            async def open_setup_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-                if str(interaction.user.id) != self.owner_id:
-                    lang = _user_lang(db, interaction.user.id)
-                    await interaction.response.send_message(
-                        tr(lang, "請自行敲 `/setup` 開啟設定精靈哦！", "Run `/setup` to open your own setup wizard!"),
-                        ephemeral=True,
-                    )
-                    return
-                user = db.get_user(self.owner_id)
-                school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-                lang = _resolve_interaction_lang(db, interaction)
-                is_msg_ephemeral = _msg_is_ephemeral(interaction)
-                embed = build_setup_dashboard_embed(user, school, lang_override=lang)
-                view = SetupDashboardView(db, self.owner_id, cooldowns, lang_override=lang)
-                if not is_bot_dm(interaction) and not is_msg_ephemeral:
-                    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-                else:
-                    await interaction.response.edit_message(content=None, embed=embed, view=view)
-
-            @discord.ui.button(label="✨ 一鍵載入虛構示例體驗", style=discord.ButtonStyle.success)
-            async def load_demo_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-                if str(interaction.user.id) != self.owner_id:
-                    lang = _user_lang(db, interaction.user.id)
-                    await interaction.response.send_message(
-                        tr(lang, "請自行點擊體驗哦！", "Run `/timetable` to try it yourself!"),
-                        ephemeral=True,
-                    )
-                    return
-                fallback_lang = _resolve_interaction_lang(db, interaction)
-                await interaction.response.defer()
-                stale_message = tr(
-                    fallback_lang, "課表或校曆已變更，請重新執行 `/timetable`。",
-                    "Your timetable or calendar changed. Run `/timetable` again.",
+        if mode_val == "refresh":
+            wait_s = cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
+            if wait_s > 0:
+                await interaction.response.send_message(
+                    tr(fallback_lang, f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", f"⏳ Recently refreshed — please wait `{wait_s}`s!"),
+                    ephemeral=True,
                 )
-                try:
-                    demo = await asyncio.to_thread(
-                        apply_demo_profile, db, self.owner_id, language=fallback_lang, expected_revision=self._revision,
-                    )
-                except StaleProfileError:
-                    await interaction.followup.send(stale_message, ephemeral=True)
-                    return
-                payload, runtime_cfg = await asyncio.to_thread(
-                    build_user_schedule_payload,
-                    db,
-                    self.owner_id,
-                    mode="next_school",
-                    now_dt=get_local_now(),
-                )
-                if timetable_revision(db.get_user(self.owner_id)) != timetable_revision(demo):
-                    await interaction.followup.send(stale_message, ephemeral=True)
-                    return
-                is_ephemeral = _msg_is_ephemeral(interaction)
-                user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language"))
-                demo_view = PersistentTimetableView(
-                    db=db,
-                    cooldowns=cooldowns,
-                    owner_id=self.owner_id,
-                    active_mode="next_school",
-                    calendar_mode="offline",
-                    public_card=build_public_schedule(payload, user_lang),
-                    show_publish=bool(not is_bot_dm(interaction) and is_ephemeral),
-                    show_calibrate=True,
-                    lang=user_lang,
-                    timeout=900,
-                )
-                demo_content = tr(
-                    user_lang,
-                    "✨ **已載入示例課表！** 隨時可敲 `/setup` 換成你自己的學校與課表。",
-                    "✨ **Loaded sample timetable!** Run `/setup` anytime to switch to your own school & timetable.",
-                )
-                demo_embed = build_timetable_embed(payload, runtime_cfg)
-                try:
-                    await interaction.edit_original_response(content=demo_content, embed=demo_embed, view=demo_view)
-                except discord.HTTPException:
-                    await interaction.followup.send(content=demo_content, embed=demo_embed, view=demo_view, ephemeral=is_ephemeral)
+                return
 
-            async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
-                await handle_ui_error(db, interaction, error, source="UnconfiguredView")
+        await interaction.response.defer(thinking=True, ephemeral=is_ephemeral)
+        payload, runtime_cfg = await asyncio.to_thread(
+            build_user_schedule_payload,
+            db,
+            uid,
+            mode=mode_val,
+            custom=custom,
+            now_dt=get_local_now(),
+        )
+        if payload.get("kind") == "unconfigured":
+            payload = {**payload, "language": fallback_lang}
+            cfg_unconf = dict(runtime_cfg or {})
+            cfg_unconf.setdefault("language", fallback_lang)
+            embed = build_timetable_embed(payload, cfg_unconf)
+            await interaction.followup.send(embed=embed, view=UnconfiguredView(db, cooldowns, uid, lang=fallback_lang), ephemeral=True)
+            return
 
-        @self.tree.command(
-            name="setup",
-            description=app_commands.locale_str(
-                "開啟 20 秒手機設定精靈：綁定校曆、上傳課表 PDF／JSON、選修與分享碼全在選單內搞定",
-                key="setup_desc",
+        embed = build_timetable_embed(payload, runtime_cfg)
+        user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language") or fallback_lang)
+
+        active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
+        cal_mode = payload.get("calendar_mode")
+        if private is False and in_non_dm:
+            await _preview_public_card(interaction, db, cooldowns, build_public_schedule(payload, user_lang),
+                                       user_lang, deferred=True)
+            return
+        await interaction.followup.send(
+            embed=embed,
+            view=PersistentTimetableView(
+                db=db,
+                cooldowns=cooldowns,
+                owner_id=uid,
+                active_mode=active,
+                calendar_mode=cal_mode,
+                has_live_ics=bool(payload.get("has_live_ics")),
+                public_card=build_public_schedule(payload, user_lang),
+                show_publish=bool(is_ephemeral and not is_bot_dm(interaction)),
+                show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
+                lang=user_lang,
+                timeout=900,
             ),
+            ephemeral=is_ephemeral,
         )
-        @app_commands.allowed_installs(guilds=True, users=True)
-        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-        async def slash_setup(interaction: discord.Interaction) -> None:
-            uid = str(interaction.user.id)
-            lang = _resolve_interaction_lang(db, interaction)
-            if not self._is_channel_allowed(interaction):
-                await interaction.response.send_message(
-                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
-                    ephemeral=True,
-                )
-                return
-
-            # In private DMs, keep setup messages persistent so switching apps to ask AI never loses context
-            is_ephemeral = not is_bot_dm(interaction)
-            user = db.get_user(uid)
-            school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-            await interaction.response.send_message(
-                embed=build_setup_dashboard_embed(user, school, lang_override=lang),
-                view=SetupDashboardView(db, uid, cooldowns, lang_override=lang),
-                ephemeral=is_ephemeral,
-            )
-
-        @self.tree.command(
-            name="timetable",
-            description=app_commands.locale_str(
-                "即時校曆與循環課表卡片（預設下一個上課天；群組內預設僅自己可見，支援個人直裝）",
-                key="timetable_desc",
-            ),
-        )
-        @app_commands.allowed_installs(guilds=True, users=True)
-        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-        @app_commands.rename(
-            option=app_commands.locale_str("選項", key="param_option_name"),
-            custom=app_commands.locale_str("指定日期", key="param_custom_name"),
-            private=app_commands.locale_str("僅自己可見", key="param_private_name"),
-        )
-        @app_commands.describe(
-            option=app_commands.locale_str("下拉選擇視角（留空預設顯示「下一個上課天」）", key="param_option_desc"),
-            custom=app_commands.locale_str("可選：手動輸入 Day 3、週一、12-07 或 2027-01-05", key="param_custom_desc"),
-            private=app_commands.locale_str("留空時於群組預設僅自己可見（社恐友善）；設為 False 可預覽要公開的上課時間", key="param_private_desc"),
-        )
-        @app_commands.choices(
-            option=[
-                app_commands.Choice(name=app_commands.locale_str("🎒 下一個上課天（預設）", key="choice_next_school"), value="next_school"),
-                app_commands.Choice(name=app_commands.locale_str("📅 今天", key="choice_today"), value="today"),
-                app_commands.Choice(name=app_commands.locale_str("🌅 明天", key="choice_tomorrow"), value="tomorrow"),
-                app_commands.Choice(name=app_commands.locale_str("🗓️ 後天", key="choice_day_after"), value="day_after"),
-                app_commands.Choice(name=app_commands.locale_str("📆 本周（未來 7 天）", key="choice_week"), value="week"),
-                app_commands.Choice(name=app_commands.locale_str("🔄 刷新官網校曆", key="choice_refresh"), value="refresh"),
-            ]
-        )
-        async def slash_timetable(
-            interaction: discord.Interaction,
-            option: app_commands.Choice[str] | None = None,
-            custom: str | None = None,
-            private: bool | None = None,
-        ) -> None:
-            uid = str(interaction.user.id)
-            fallback_lang = _resolve_interaction_lang(db, interaction)
-            if not self._is_channel_allowed(interaction):
-                await interaction.response.send_message(
-                    tr(fallback_lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
-                    ephemeral=True,
-                )
-                return
-
-            mode_val = option.value if option is not None else "next_school"
-            in_non_dm = not is_bot_dm(interaction)
-            # Even explicit publication starts with a private preview.
-            is_ephemeral = in_non_dm or private is True
-
-            if mode_val == "refresh":
-                wait_s = cooldowns.check_and_touch(uid, "ics_refresh", 10.0)
-                if wait_s > 0:
-                    await interaction.response.send_message(
-                        tr(fallback_lang, f"⏳ 剛刷新過校曆啦，請 `{wait_s}` 秒後再試！", f"⏳ Recently refreshed — please wait `{wait_s}`s!"),
-                        ephemeral=True,
-                    )
-                    return
-
-            await interaction.response.defer(thinking=True, ephemeral=is_ephemeral)
-            payload, runtime_cfg = await asyncio.to_thread(
-                build_user_schedule_payload,
-                db,
-                uid,
-                mode=mode_val,
-                custom=(custom or "").strip(),
-                now_dt=get_local_now(),
-            )
-            if payload.get("kind") == "unconfigured":
-                payload = {**payload, "language": fallback_lang}
-                cfg_unconf = dict(runtime_cfg or {})
-                cfg_unconf.setdefault("language", fallback_lang)
-                embed = build_timetable_embed(payload, cfg_unconf)
-                await interaction.followup.send(embed=embed, view=UnconfiguredView(uid, lang=fallback_lang), ephemeral=True)
-                return
-
-            embed = build_timetable_embed(payload, runtime_cfg)
-            user_lang = normalize_lang((runtime_cfg or {}).get("language") or payload.get("language") or fallback_lang)
-
-            active = "next_school" if payload.get("mode") == "refresh" else payload.get("mode", mode_val)
-            cal_mode = payload.get("calendar_mode")
-            if private is False and in_non_dm:
-                await _preview_public_card(interaction, db, cooldowns, build_public_schedule(payload, user_lang),
-                                           user_lang, deferred=True)
-                return
-            await interaction.followup.send(
-                embed=embed,
-                view=PersistentTimetableView(
-                    db=db,
-                    cooldowns=cooldowns,
-                    owner_id=uid,
-                    active_mode=active,
-                    calendar_mode=cal_mode,
-                    has_live_ics=bool(payload.get("has_live_ics")),
-                    public_card=build_public_schedule(payload, user_lang),
-                    show_publish=bool(is_ephemeral and not is_bot_dm(interaction)),
-                    show_calibrate=bool(cal_mode and cal_mode not in ("unconfigured", "timetable_only")),
-                    lang=user_lang,
-                    timeout=900,
-                ),
-                ephemeral=is_ephemeral,
-            )
-
-        @self.tree.command(
-            name="calibrate",
-            description=app_commands.locale_str(
-                "🌀 颱風／黑雨／特別停課後一鍵手動校準今天是 Day X（或恢復跟隨官網）",
-                key="calibrate_desc",
-            ),
-        )
-        @app_commands.allowed_installs(guilds=True, users=True)
-        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-        async def slash_calibrate(interaction: discord.Interaction) -> None:
-            uid = str(interaction.user.id)
-            lang = _resolve_interaction_lang(db, interaction)
-            if not self._is_channel_allowed(interaction):
-                await interaction.response.send_message(
-                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
-                    ephemeral=True,
-                )
-                return
-            user = db.get_user(uid)
-            school = db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
-            if school is None:
-                await interaction.response.send_message(
-                    tr(
-                        lang,
-                        "你還沒有綁定學校校曆哦！請先輸入 `/setup` 綁定校曆後再校準。",
-                        "You haven't bound a school calendar yet! Run `/setup` first.",
-                    ),
-                    ephemeral=True,
-                )
-                return
-            await interaction.response.send_message(
-                tr(lang, "🌀 **颱風／黑雨後循環日校準面板**：", "🌀 **Typhoon / Rainstorm Day Calibration Panel**:"),
-                view=CalibrationView(db, uid),
-                ephemeral=True,
-            )
-
-        @self.tree.command(
-            name="share",
-            description=app_commands.locale_str(
-                "📣 分享香港中小學課表機器人給同班同學（附 1 秒個人直裝與邀請進班群連結）",
-                key="share_desc",
-            ),
-        )
-        @app_commands.allowed_installs(guilds=True, users=True)
-        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-        async def slash_share(interaction: discord.Interaction) -> None:
-            uid = str(interaction.user.id)
-            lang = _resolve_interaction_lang(db, interaction)
-            if not self._is_channel_allowed(interaction):
-                await interaction.response.send_message(
-                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
-                    ephemeral=True,
-                )
-                return
-            cid = resolve_interaction_client_id(interaction)
-            copy_text, embed, _ = build_share_bot_payload(lang=lang, client_id=cid, public_card=False)
-            await interaction.response.send_message(
-                content=copy_text,
-                embed=embed,
-                view=ShareBotView(
-                    db,
-                    cooldowns,
-                    uid,
-                    client_id=cid,
-                    in_guild=(not is_bot_dm(interaction)),
-                    from_setup=False,
-                    public_card=False,
-                    lang_override=lang,
-                ),
-                ephemeral=(not is_bot_dm(interaction)),
-            )
-
-        @self.tree.command(
-            name="class",
-            description=app_commands.locale_str(
-                "🏫 B2C2B 班別同步控制台：一次設定全班同步、停課校準廣播與部署統計",
-                key="class_desc",
-            ),
-        )
-        @app_commands.allowed_installs(guilds=True, users=True)
-        @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-        async def slash_class(interaction: discord.Interaction) -> None:
-            uid = str(interaction.user.id)
-            lang = _resolve_interaction_lang(db, interaction)
-            if not self._is_channel_allowed(interaction):
-                await interaction.response.send_message(
-                    tr(lang, "此頻道未啟用課表指令。", "Timetable commands are not enabled in this channel."),
-                    ephemeral=True,
-                )
-                return
-            role, metrics = resolve_class_console_state(db, uid)
-            embed = build_class_admin_embed(metrics, role=role, lang=lang)
-            view = ClassAdminDashboardView(db, cooldowns, uid, lang_override=lang)
-            await interaction.response.send_message(
-                embed=embed,
-                view=view,
-                ephemeral=(not is_bot_dm(interaction)),
-            )
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         """Gracefully revive expired or post-restart /setup panels & modals instead of 'did not respond'."""

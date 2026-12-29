@@ -24,6 +24,24 @@ class ClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.client.nightly_dm_push_loop = self.blocker.wait
         self.client.tree.sync = AsyncMock()
 
+    async def test_every_registered_command_respects_channel_restrictions(self):
+        self.client.allowed_channel_ids = {11}
+        commands = self.client.tree.get_commands()
+        self.assertEqual([cmd.name for cmd in commands], ["setup", "timetable", "calibrate", "share", "class"])
+        for command in commands:
+            with self.subTest(command=command.name):
+                interaction = SimpleNamespace(
+                    user=SimpleNamespace(id=12), guild=object(), channel_id=22,
+                    locale=discord.Locale.american_english, response=AsyncMock(),
+                )
+                await command.callback(interaction)
+                interaction.response.send_message.assert_awaited_once_with(
+                    "Timetable commands are not enabled in this channel.", ephemeral=True,
+                )
+                interaction.response.defer.assert_not_awaited()
+                interaction.guild = None
+                self.assertTrue(self.client._is_channel_allowed(interaction))
+
     async def test_parallel_setup_registers_once_and_reconnect_repairs_only_dead_loop(self):
         async def sync():
             await asyncio.sleep(0)

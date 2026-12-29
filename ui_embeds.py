@@ -12,6 +12,7 @@ Mobile-friendly trilingual Discord Embed builders for HK Primary & Secondary Tim
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -304,7 +305,7 @@ def static_dm_card(embed: discord.Embed, payload: dict[str, Any], lang: str) -> 
     return _enforce_embed_budget(embed)
 
 
-def reminder_status(user: dict[str, Any] | None, lang: str) -> str:
+def reminder_status(user: Mapping[str, Any] | None, lang: str) -> str:
     if user and user.get("dm_delivery_paused"):
         return tr(lang, "私訊無法送達，已暫停。請檢查 Discord 私訊權限，再開啟並試發。",
                   "Paused after DM delivery failed. Check Discord permissions, re-enable and send a test DM.")
@@ -922,8 +923,8 @@ def _add_empty_day(
 
 
 def build_setup_dashboard_embed(
-    user: dict[str, Any] | None,
-    school: dict[str, Any] | None,
+    user: Mapping[str, Any] | None,
+    school: Mapping[str, Any] | None,
     *,
     lang_override: str | None = None,
 ) -> discord.Embed:
@@ -946,7 +947,7 @@ def build_setup_dashboard_embed(
     )
     has_dm = bool(user and user.get("dm_push_enabled"))
 
-    def _bell_summary_part(usr: dict[str, Any] | None) -> str:
+    def _bell_summary_part(usr: Mapping[str, Any] | None) -> str:
         bell = (usr or {}).get("bell_schedule") or {}
         reg_p = (bell.get("regular") or {}).get("periods") or {}
         if not isinstance(reg_p, dict) or not reg_p:
@@ -963,7 +964,7 @@ def build_setup_dashboard_embed(
         cmp_tag = tr(lang, " · 含壓縮表", " · +Compressed") if (isinstance(cmp_p, dict) and cmp_p) else ""
         return tr(lang, f" · {len(items)} 節 `{start_s}–{end_s}`{cmp_tag}", f" · {len(items)}p `{start_s}–{end_s}`{cmp_tag}")
 
-    def _school_mode_desc(sch: dict[str, Any]) -> str:
+    def _school_mode_desc(sch: Mapping[str, Any]) -> str:
         mode = sch.get("calendar_mode")
         if mode == "weekly":
             return tr(lang, "固定星期一至五（小學／固定週）", "Fixed Weekly (Mon–Fri)")
