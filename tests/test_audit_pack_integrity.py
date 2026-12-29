@@ -1,6 +1,10 @@
 """Portable class packs must be complete, including the last calendar entry."""
 import json
 import unittest
+from unittest.mock import patch
+
+import class_pack
+from profile_guard import StaleProfileError, timetable_revision
 from datetime import date, timedelta
 
 from class_sync_service import (CLASS_PACK_SCHEMA_VERSION, export_class_pack_json,
@@ -34,6 +38,28 @@ class PackTests(unittest.IsolatedAsyncioTestCase):
 
     def export(self):
         return export_class_pack_json(self.db, self.cid, "mgr")
+
+    def test_codec_runs_outside_transactions_and_rechecks_form_revision(self):
+        encode = class_pack._serialize_class_pack_bounded
+        parse = class_pack._prepare_pack
+
+        def check_export(pack):
+            self.assertFalse(self.db._conn.in_transaction)
+            return encode(pack)
+
+        def concurrent_edit(raw):
+            self.assertFalse(self.db._conn.in_transaction)
+            result = parse(raw)
+            self.db.upsert_user("other", class_name="Newer")
+            return result
+
+        with patch.object(class_pack, "_serialize_class_pack_bounded", side_effect=check_export):
+            raw = self.export()
+        with patch.object(class_pack, "_prepare_pack", side_effect=concurrent_edit):
+            with self.assertRaises(StaleProfileError):
+                import_class_pack_json(self.db, "other", raw, expected_revision=timetable_revision(None))
+        self.assertEqual(self.db.get_user("other")["class_name"], "Newer")
+        self.assertEqual(self.db.list_managed_classes_by_manager("other"), [])
 
     def test_limit_round_trip_preserves_every_date_and_event(self):
         dates, ranges = days(1000), events(1000)

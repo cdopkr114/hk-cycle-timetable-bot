@@ -725,9 +725,8 @@ class ImportClassPackModal(_ProfileChangeModal):
             return
         try:
             res = await asyncio.to_thread(
-                self._apply_if_current,
-                import_class_pack_json,
-                raw_txt,
+                import_class_pack_json, self.db, self.user_id, raw_txt,
+                expected_revision=self._revision,
                 default_language=lang,
             )
         except ValueError as err:
@@ -1000,7 +999,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
         try:
-            raw_json = export_class_pack_json(self.db, self.class_id, self.user_id)
+            raw_json = await asyncio.to_thread(export_class_pack_json, self.db, self.class_id, self.user_id)
         except (ValueError, PermissionError) as err:
             await interaction.response.send_message(
                 f"⚠️ {_localize_sync_error(str(err), lang)}",
