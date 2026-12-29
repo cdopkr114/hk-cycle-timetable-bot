@@ -221,6 +221,11 @@ class SQLiteStore:
                 if col_name not in cols:
                     cur.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_users_managed_class ON users(managed_class_id)")
+            # Older databases acquire the reminder columns in the migration above.
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_due_reminders "
+                "ON users(dm_push_time, dm_last_pushed_date, discord_user_id) WHERE dm_push_enabled = 1"
+            )
             # Clean up retired empty legacy table from pre-v2.2 paid AI API era
             if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_usage_log'").fetchone():
                 legacy_cnt = int(cur.execute("SELECT COUNT(*) FROM ai_usage_log").fetchone()[0])

@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, to_zh_hans, tr
+from ops_metrics import record_metrics
 from notification_service import DeliverySlot, delivery_decision, record_unsent_dm
 from schedule_engine import (
     build_user_schedule_payload,
@@ -1311,6 +1312,8 @@ class TimetableBotClient(discord.Client):
                 return await self._dispatch_due_dm_pushes(now_dt)
 
     async def _dispatch_due_dm_pushes(self, now_dt: datetime | None) -> dict[str, int]:
+        started = time.perf_counter()
+        max_lag_minutes = 0
         current = now_dt or get_local_now()
         if current.tzinfo is not None:
             current = current.astimezone(get_tz())
@@ -1327,6 +1330,9 @@ class TimetableBotClient(discord.Client):
             uid = str(u["discord_user_id"])
             target_date = str(u.get("_push_target_date") or local_date_iso)
             slot = DeliverySlot(u["dm_push_time"], target_date)
+            hour, minute = map(int, slot.time.split(":"))
+            lag = current.hour * 60 + current.minute - hour * 60 - minute
+            max_lag_minutes = max(max_lag_minutes, lag % 1440)
 
             fresh = None
             try:
@@ -1423,6 +1429,8 @@ class TimetableBotClient(discord.Client):
             except Exception as err:
                 print(f"⚠️ Nightly DM push warning: {type(err).__name__}", file=sys.stderr)
                 stats["errors"] += 1
+        if due_users:
+            record_metrics("dm_batch", started, due=len(due_users), max_initial_lag_minutes=max_lag_minutes, **stats)
         return stats
 
     async def nightly_dm_push_loop(self) -> None:

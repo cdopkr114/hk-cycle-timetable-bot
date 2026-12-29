@@ -19,6 +19,19 @@ from _db_core import (
 )
 
 
+_DUE_REMINDERS = """
+    SELECT discord_user_id, dm_push_time, dm_last_pushed_date FROM users
+    WHERE dm_push_enabled = 1 AND dm_push_time BETWEEN ? AND ?
+      AND dm_last_pushed_date < ?
+    ORDER BY dm_push_time, dm_last_pushed_date, discord_user_id
+"""
+
+
+def _hm(minutes: int) -> str:
+    hour, minute = divmod(minutes, 60)
+    return f"{hour:02d}:{minute:02d}"
+
+
 class ProfileStore(StoredRows):
     # ---------- User operations ----------
 
@@ -309,38 +322,27 @@ class ProfileStore(StoredRows):
         except Exception:
             return []
 
-        local_date_iso = ref_date.isoformat()
-        yesterday_iso = (ref_date - timedelta(days=1)).isoformat() if ref_date > date.min else ""
+        if max_lag_minutes < 0:
+            return []
+        # Split a midnight crossing into disjoint indexed ranges. Give each
+        # slot the date of its scheduled send, even when catching up tomorrow.
+        start = cur_mins - min(max_lag_minutes, 1439)
+        windows = []
+        if start < 0 and ref_date > date.min:
+            windows.append((_hm(start + 1440), "23:59", (ref_date - timedelta(days=1)).isoformat()))
+        windows.append((_hm(max(start, 0)), hm_clean, ref_date.isoformat()))
+        due: list[dict[str, Any]] = []
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT discord_user_id, dm_push_time, dm_last_pushed_date FROM users WHERE dm_push_enabled = 1"
-            )
-            due: list[dict[str, Any]] = []
-            for r in rows:
-                if r is None:
-                    continue
-                p_time = str(r["dm_push_time"] or "").strip()
-                if not PUSH_TIME_RE.fullmatch(p_time):
-                    continue
-                ph, pm = (int(x) for x in p_time.split(":", 1))
-                p_mins = ph * 60 + pm
-                last_pushed = str(r["dm_last_pushed_date"] or "").strip()
-
-                target_push_date = ""
-                lag = cur_mins - p_mins
-                if 0 <= lag <= max_lag_minutes and last_pushed < local_date_iso:
-                    target_push_date = local_date_iso
-                elif cur_mins < max_lag_minutes and (not last_pushed or last_pushed < yesterday_iso):
-                    # Handle midnight rollover (e.g. scheduled 23:55, checked at 00:05) without re-pushing today's users
-                    wrap_lag = (cur_mins + 1440) - p_mins
-                    if 0 <= wrap_lag <= max_lag_minutes:
-                        target_push_date = yesterday_iso
-                if target_push_date:
-                    user_obj = dict(r) if lightweight else self.get_user(r["discord_user_id"])
-                    if user_obj is not None:
-                        user_obj["_push_target_date"] = target_push_date
-                        due.append(user_obj)
-            return due
+            for lower, upper, target in windows:
+                for row in self._conn.execute(_DUE_REMINDERS, (lower, upper, target)):
+                    if not PUSH_TIME_RE.fullmatch(row["dm_push_time"] or ""):
+                        continue
+                    user = dict(row) if lightweight else self.get_user(row["discord_user_id"])
+                    if user is not None:
+                        record = dict(user)
+                        record["_push_target_date"] = target
+                        due.append(record)
+        return due
 
     def record_dm_delivery(self, profile: dict[str, Any], target_date: str) -> None:
         """A successful in-flight send only counts for its original profile and slot."""
