@@ -54,10 +54,18 @@ class DeliveryDateTests(unittest.IsolatedAsyncioTestCase):
         self.db.upsert_school(school_key="school", calendar_mode="ics",
                               cycle_ics_url="https://example.org/c.ics")
         responses = [OSError("temporary"), _ics_feed(("20261208", "Day 2"))]
-        with patch("schedule_engine.safe_fetch_text", side_effect=responses):
+        # Advance the retry clock and the simulated dispatch clock together.
+        with patch("schedule_engine.safe_fetch_text", side_effect=responses) as fetch, \
+                patch("refresh_policy.monotonic", return_value=0) as clock:
             await self.client.dispatch_due_dm_pushes(self.late)
             self.receiver.send.assert_not_awaited()
+            clock.return_value = 59
+            await self.client.dispatch_due_dm_pushes(self.late + timedelta(seconds=59))
+            self.receiver.send.assert_not_awaited()
+            fetch.assert_called_once()
+            clock.return_value = 60
             await self.client.dispatch_due_dm_pushes(self.late + timedelta(minutes=1))
+            self.assertEqual(fetch.call_count, 2)
         self.receiver.send.assert_awaited_once()
         self.assertIn("CHEM", str(self.receiver.send.await_args.kwargs["embed"].to_dict()))
 
