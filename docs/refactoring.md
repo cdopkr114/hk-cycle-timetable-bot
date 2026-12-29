@@ -74,3 +74,13 @@ db → _db_schools、_db_profiles、_db_classes → _db_core
 `models.py` 描述数据库解码结果、课节、校历事件和排课输出。通过 `kind` 区分未配置、错误、整周、循环日和单日结果。类型声明不改变运行时的字典，也不替代外部输入校验。
 
 纳入检查的模块列在 `mypy.ini`。检查器读取其余模块的接口，暂不报告那些文件内部的诊断。新增检查范围时应先解决对应模块的类型问题。运行 `tests/test_models.py` 对应的单元测试可以核对实际输出键与模型声明。
+
+## 查询、导入和运行维护
+
+- `bot_commands.SlashCommands` 负责五条指令的注册和频道限制，复用同一次读取的用户档案。课表卡片、公开预览和连接生命周期由 `bot.py` 处理。
+- `timetable_parser` 保留原导入入口。PDF 和 JSON 解析分别位于 `timetable_pdf` 和 `timetable_json`，共用的单元格、日期键、选科和钟点表规则由同名前缀的 `cells`、`keys`、`electives`、`bells` 模块维护。ICS 的重复事件规则由 `ics_recurrence` 展开，修订和取消仍在 `ics_utils` 处理。
+- 课表中缺失的日期键表示尚无该日资料，空列表表示已明确设为空课。删除最后一节课时保留该键，避免备份恢复、班别同步或提醒把空课误判成漏导。旧资料缺少的键保持原状。
+- `school_days.CalendarWindow` 在一次整周或下个上课日查询内复用假期、补课和活动区间。每次查询重新创建，避免不同用户的校准互相影响。星期、循环日和单双周查询共用课节与提示生成逻辑。
+- 学校订阅源失败后，自动刷新依次等待 60、120、240、480、900 秒，随后每次最多等待 900 秒。手动刷新仍受个人冷却限制，可以跳过自动等待。成功、换源或重启后清除等待状态。每个数据库实例最多记录 1,024 所学校，旧缓存保留上次同步时间。
+- SQLite 初始化时会在旧表补齐字段后创建 `idx_due_reminders`，只索引启用提醒的记录。跨午夜按两个时间区间查找。日志中的 `calendar_refresh` 和 `dm_batch` 分别记录刷新和提醒批次的耗时、重试或发送统计，不含学校、用户或订阅地址。
+- 运行 `python -m unittest tests.test_module_dependencies tests.test_refresh_policy tests.test_school_days_window tests.test_reminder_index tests.test_bot_lifecycle` 检查模块依赖、断网恢复、日期计算、提醒查询及命令权限。
