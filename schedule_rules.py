@@ -363,6 +363,31 @@ def _feed_day(
     return cycle_day, events, tags, calibration_applied
 
 
+def _coerce_hm(raw_hm: Any, default_hm: tuple[int, int] = (15, 35)) -> tuple[int, int]:
+    if isinstance(raw_hm, (list, tuple)) and len(raw_hm) >= 2:
+        try:
+            hour, minute = int(raw_hm[0]), int(raw_hm[1])
+            if 0 <= hour < 24 and 0 <= minute < 60:
+                return hour, minute
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return default_hm
+
+
+def _compressed_end_pending(compressed: dict[str, Any], lessons: list[Lesson]) -> bool:
+    """An inferred end of P1 cannot dismiss a day with a scheduled, untimed P5."""
+    periods = compressed.get("periods") or {}
+    if not periods or not lessons or lessons[-1]["time"]:
+        return False
+    last_known = max((int(k) for k in periods if str(k).isdigit() and len(str(k)) <= 2), default=0)
+    if last_known >= lessons[-1]["period"]:
+        return False
+    span = _parse_time_span_minutes(str(periods.get(str(last_known)) or ""))
+    cutoff = _coerce_hm(compressed.get("dismissal_hm"), (0, 0))
+    # A separately configured later dismissal remains authoritative.
+    return not span or cutoff <= divmod(span[1], 60)
+
+
 def get_day_info(
     config: dict[str, Any],
     target: date | str,
@@ -477,6 +502,7 @@ def get_day_info(
     saved_tip = (config.get("day_tips") or {}).get(str(cycle_day), "") if cycle_day else ""
     tip = resolve_day_tip(saved_tip, lessons, lang=lang) if cycle_day else ""
     loc_events = [localize_event_text(ev, lang) for ev in events]
+    compressed = (config.get("bell_schedule") or {}).get("compressed") or {}
 
     return {
         "date": iso,
@@ -487,7 +513,8 @@ def get_day_info(
         "events": loc_events,
         "is_holiday": is_holiday,
         "is_compressed": is_compressed,
-        "compressed_times_set": bool(((config.get("bell_schedule") or {}).get("compressed") or {}).get("periods")),
+        "compressed_times_set": bool(compressed.get("periods")),
+        "compressed_end_pending": is_compressed and _compressed_end_pending(compressed, lessons),
         "explicitly_empty": bool(cycle_day and (config.get("cycle_days") or {}).get(str(cycle_day)) == []),
         "is_exam": is_exam,
         "lessons": lessons,
@@ -513,21 +540,13 @@ def find_next_school_day(
     window = CalendarWindow(cal_data, today, today + timedelta(days=horizon))
     today_info = get_day_info(config, today, cal=cal_data, _window=window)
 
-    def _coerce_hm(raw_hm: Any, default_hm: tuple[int, int] = (15, 35)) -> tuple[int, int]:
-        if isinstance(raw_hm, (list, tuple)) and len(raw_hm) >= 2:
-            try:
-                hour, minute = int(raw_hm[0]), int(raw_hm[1])
-                if 0 <= hour < 24 and 0 <= minute < 60:
-                    return hour, minute
-            except (TypeError, ValueError, OverflowError):
-                pass
-        return default_hm
-
     bell = config.get("bell_schedule") or {}
     reg_hm = _coerce_hm((bell.get("regular") or {}).get("dismissal_hm"), (15, 35))
     cmp_cfg = bell.get("compressed") or {}
     cmp_hm = _coerce_hm(cmp_cfg.get("dismissal_hm"), reg_hm) if cmp_cfg.get("dismissal_hm") else reg_hm
     cutoff_hm = cmp_hm if today_info["is_compressed"] else reg_hm
+    if today_info["compressed_end_pending"]:
+        cutoff_hm = max(cutoff_hm, reg_hm)
     # A per-day lesson can run past a preset bell (e.g. a period 10 lab).
     # Use the times resolved for this day, including compressed periods.
     for lesson in today_info["lessons"]:

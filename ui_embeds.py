@@ -793,7 +793,12 @@ def _calendar_notices(
     if info["events"]:
         desc_parts.append("\n".join(f"> 📌 **{_clamp(ev, 200)}**" for ev in info["events"][:8]))
 
-    if info["is_compressed"]:
+    if info.get("compressed_end_pending"):
+        desc_parts.append(tr(
+            lang, "⏱️ *壓縮課表缺少末節鐘點，放學時間待確認。暫按常規放學時間切換日期。*",
+            "⏱️ *The final compressed bell is missing. Using regular dismissal for day navigation.*",
+        ))
+    elif info["is_compressed"]:
         cmp_note = (bell_cfg.get("compressed") or {}).get("summary_note")
         if not cmp_note and info.get("compressed_times_set"):
             cmp_note = tr(lang, "已套用壓縮鐘點。", "Compressed timetable in effect.")
@@ -842,6 +847,8 @@ def _add_day_lessons(
             rows = [_format_lesson_row(x, cfg, live_status=live_status, lang=lang) for x in lessons if x["period"] in p_set]
             if rows:
                 sec_lbl = _localize_bell_label(sec.get("label", ""), sec.get("label", ""), f"⏱️ Session {idx_s}", lang)
+                if info.get("compressed_end_pending"):
+                    sec_lbl = tr(lang, f"⏱️ 壓縮課表 · 第 {idx_s} 段", f"⏱️ Compressed session {idx_s}")
                 _add_chunked_field(embed, name=sec_lbl, lines=rows)
         extra_rows = [
             _format_lesson_row(x, cfg, live_status=live_status, lang=lang)

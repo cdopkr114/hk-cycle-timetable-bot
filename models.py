@@ -91,6 +91,7 @@ class DayInfo(TypedDict):
     is_holiday: bool
     is_compressed: bool
     compressed_times_set: bool
+    compressed_end_pending: bool
     explicitly_empty: bool
     is_exam: bool
     lessons: list[Lesson]

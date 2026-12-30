@@ -445,12 +445,20 @@ class PersistentTimetableView(discord.ui.View):
             return
         kind, cur = _extract_card_cursor(interaction.message)
         next_active_mode = "custom"
-        if kind == "week" and isinstance(cur, date):
-            next_wk_start = cur + timedelta(days=7 * delta)
-            query = f"week:{next_wk_start.isoformat()}"
-            next_active_mode = "week" if next_wk_start == get_local_now().date() else "custom"
-        elif kind == "date" and isinstance(cur, date):
-            query = (cur + timedelta(days=delta)).isoformat()
+        if kind in ("week", "date") and isinstance(cur, date):
+            step = 7 * delta if kind == "week" else delta
+            ordinal = cur.toordinal() + step
+            if not date.min.toordinal() <= ordinal <= date.max.toordinal():
+                await interaction.response.send_message(
+                    tr(_user_lang(self.db, uid), "已到可查詢的日期邊界。", "No further dates are available."),
+                    ephemeral=True,
+                )
+                return
+            target = date.fromordinal(ordinal)
+            query = target.isoformat()
+            if kind == "week":
+                query = f"week:{query}"
+                next_active_mode = "week" if target == get_local_now().date() else "custom"
         elif kind == "cycle" and isinstance(cur, int):
             user = self.db.get_user(uid)
             school = self.db.get_school(user["school_key"]) if (user and user.get("school_key")) else None
