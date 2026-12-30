@@ -634,6 +634,17 @@ def validate_calendar_json_with_weekday_crosscheck(
                 mismatches,
             )
 
+        if mode == "odd_even":
+            # A missing weekday inherits parity from its peers, including the anchor.
+            weeks: dict[tuple[int, int], str] = {}
+            parities = [(day, _week_for_slot(value)) for day, value in days.items()]
+            if anchor.iso:
+                parities.append((anchor.iso, anchor.week))
+            for iso, parity in parities:
+                iso_year, iso_week, _ = date.fromisoformat(iso).isocalendar()
+                if weeks.setdefault((iso_year, iso_week), parity) != parity:
+                    raise ValueError(f"{iso} 所在星期同時標為 Week A 及 Week B，請檢查基準日和循環日。")
+
         events = _event_ranges(ranges)
         if not days and not anchor.iso and not events and mode != "weekly":
             raise ValueError("這份校曆 JSON 既沒有 `cycle_days`／`anchor_date`，也沒有假期或活動資料。")

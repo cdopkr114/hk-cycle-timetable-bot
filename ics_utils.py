@@ -67,6 +67,11 @@ HOLIDAY_KEYWORDS = (
     "補假",
 )
 
+_HOLIDAY_KEYWORD_RE = re.compile(
+    "|".join((r"(?<![a-z])" + re.escape(kw) + r"(?![a-z])") if kw.isascii() else re.escape(kw)
+             for kw in HOLIDAY_KEYWORDS), re.I,
+)
+
 _NON_HOLIDAY_SCHOOL_EVENT_RE = re.compile(
     r"\b(?:party|mass|service|assembly|celebration|fair|ceremony|concert|carnival|eve|rehearsal|competition"
     r"|no\s+school\s+uniform|dress\s+casual|casual\s+wear|homework|assignment|submission|briefing|results?|release)\b"
@@ -75,11 +80,13 @@ _NON_HOLIDAY_SCHOOL_EVENT_RE = re.compile(
 )
 
 _NON_HOLIDAY_FALSE_POSITIVE_RE = re.compile(
+    r"假期[後后]\s*(?:復課|复课|開課|开课|返校)|(?:復課|复课)日|\b(?:return to school|classes resume)\s+after\b|"
     r"\bno\s+school\s+uniform\b|\bholiday\s+(?:homework|assignment|assignments|reading|pack|booklet|revision|project|work)\b",
     re.I,
 )
 
 _NON_EXAM_FALSE_POSITIVE_RE = re.compile(
+    r"\b(?:dental|medical|physical|eye)\s+exam(?:ination)?s?\b|(?<!no )\bnormal (?:classes|lessons)\b|照常上課|照常上课|"
     r"\b(?:re-?)?exam(?:ination)?s?\s*(?:results?|release|briefing|talk|orientation|info(?:rmation)?|timetable|schedule|paper\s*check(?:ing)?|review|checking)\b"
     r"|放榜|成績公佈|成绩公布|派卷|對卷|对卷|試前簡介|试前简介|考試簡介|考试简介|考試時間表|考试时间表",
     re.I,
@@ -115,7 +122,7 @@ _MULTI_CYCLE_RANGE_RE = re.compile(
     r"(?:[1-9]|1[0-4])\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:[1-9]|1[0-4])(?!\s*[:/])|"
     rf"(?:{ROMAN_PATTERN})\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:{ROMAN_PATTERN})(?!\s*[:/])|"
     r"[A-H]\s*(?:[-–—~]|to|至)\s*(?:day\s*)?[A-H](?!\s*[:/])"
-    r")\b",
+    r")(?:\b|(?=[\u3400-\u9fff]))",
     re.I,
 )
 _PURE_CYCLE_MARKER_RE = re.compile(
@@ -1043,7 +1050,7 @@ def _classify_event_tags(summary: str) -> list[str]:
     is_compressed = any(kw in low for kw in COMPRESSED_KEYWORDS)
     if is_compressed:
         tags.append("compressed")
-    has_holiday_kw = any(kw in low for kw in HOLIDAY_KEYWORDS) or bool(_EXPLICIT_HOLIDAY_RE.search(summary))
+    has_holiday_kw = bool(_HOLIDAY_KEYWORD_RE.search(low)) or bool(_EXPLICIT_HOLIDAY_RE.search(summary))
     if has_holiday_kw and not is_compressed and not _NON_HOLIDAY_FALSE_POSITIVE_RE.search(summary):
         if _EXPLICIT_HOLIDAY_RE.search(summary) or not _NON_HOLIDAY_SCHOOL_EVENT_RE.search(summary):
             tags.append("holiday")
@@ -1073,7 +1080,7 @@ def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, i
         is_strong = False
 
         # Pattern 1: Explicit 'Day 1', 'Cycle Day 3', 'Cycle 2 Day 4' (excluding Sports Day / Exam Day etc.)
-        m_explicit = re.match(r"^(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*([1-9]|1[0-4])\b", summary, re.I)
+        m_explicit = re.match(r"^(?:Cycle\s*\d*\s*[-:/]?\s*)?Day\s*(1[0-4]|[1-9])(?:\b|(?=[\u3400-\u9fff]))", summary, re.I)
         zh_day = chinese_day_number(summary)
         if zh_day is not None:
             day_num = zh_day
@@ -1111,7 +1118,7 @@ def _extract_cycle_days_from_events(events: list[dict[str, str]]) -> dict[str, i
             else:
                 if NON_CYCLE_DAY_RE.search(summary):
                     continue
-                m = re.search(r"\bDay\s*([1-9]|1[0-4])\b", summary, re.I)
+                m = re.search(r"\bDay\s*(1[0-4]|[1-9])(?:\b|(?=[\u3400-\u9fff]))", summary, re.I)
                 if not m:
                     continue
                 day_num = int(m.group(1))

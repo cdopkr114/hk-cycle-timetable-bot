@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Literal
@@ -209,21 +210,34 @@ def save_calendar_ranges(
     if not school or source != (editor_context(user), school.get("offline_config") or {}):
         return False
     off_cfg = dict(school.get("offline_config") or {})
+    # Remove one mirrored occurrence per old editable range. A special event
+    # can have the same tag or even the same title as an editable range.
+    mirrors = Counter(
+        (row.get("start"), row.get("end"), row.get("label"), tag)
+        for key, tag in (("holidays", "holiday"), ("exams", "exam"), ("compressed", "compressed"))
+        for row in off_cfg.get(key) or [] if isinstance(row, dict)
+    )
     off_cfg["holidays"] = holidays_list
     off_cfg["exams"] = exams_list
     off_cfg["compressed"] = compressed_list
 
     has_live_ev_ics = bool((school.get("events_ics_url") or "").strip())
     raw_cached_ev = list(school.get("cache_events") or [])
-    next_cached_ev = (
-        raw_cached_ev
-        if has_live_ev_ics
-        else [
-            ev
-            for ev in raw_cached_ev
-            if not (set(ev.get("tags") or []) & {"holiday", "exam", "compressed"})
-        ]
-    )
+    # Subsequent saves edit only offline_config. The remaining cache now
+    # consists of independent events, even if a new manual range matches one.
+    if off_cfg.get("_separate_calendar_events"):
+        mirrors.clear()
+    if not has_live_ev_ics and raw_cached_ev:
+        off_cfg["_separate_calendar_events"] = True
+    next_cached_ev = []
+    for event in raw_cached_ev:
+        tags = event.get("tags") or []
+        if not has_live_ev_ics and len(tags) == 1:
+            identity = (event.get("start"), event.get("end"), event.get("summary"), tags[0])
+            if mirrors[identity]:
+                mirrors[identity] -= 1
+                continue
+        next_cached_ev.append(event)
 
     # Copy-on-write isolation: never mutate a shared HK directory school, snapshot, demo, or another user's school in place!
     if db.is_school_shared_or_directory(school["school_key"], exclude_user_id=user_id):
