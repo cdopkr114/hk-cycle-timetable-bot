@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from db import TimetableDB
 from models import SchedulePayload, UserProfile
-from profile_guard import StaleProfileError, timetable_revision
+from profile_guard import StaleProfileError, calendar_revision, timetable_revision
 
 DM_TIME_PRESETS = ["20:00", "20:30", "21:00", "21:30", "22:00", "22:30"]
 
@@ -110,11 +110,14 @@ def delivery_decision(
 
 def record_unsent_dm(
     db: TimetableDB, profile: UserProfile, target_date: str, *, disable: bool,
+    expected_calendar: bytes | None = None,
 ) -> bool:
     """Do not apply a stale skip or delivery failure to a newly edited profile."""
     uid = profile["discord_user_id"]
     with db.transaction():
         if db.get_user(uid) != profile:
+            return False
+        if expected_calendar is not None and calendar_revision(db, profile["school_key"]) != expected_calendar:
             return False
         if disable:
             db.update_user_dm_push(uid, enabled=False, delivery_failed=True)

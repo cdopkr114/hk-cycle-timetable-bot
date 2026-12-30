@@ -11,6 +11,7 @@ from db import TimetableDB
 from models import UserProfile, SchedulePayload
 from i18n import normalize_lang, tr
 from ops_metrics import record_metrics
+from profile_guard import calendar_revision
 from notification_service import DeliverySlot, delivery_decision, record_unsent_dm
 from schedule_engine import get_tz
 from ui_embeds import static_dm_card, build_timetable_embed
@@ -26,8 +27,17 @@ class ReminderDispatcher:
     clock: Callable[[], datetime]
     build: Callable[..., tuple[SchedulePayload, dict[str, Any] | None]]
 
-    def _record_unsent_dm(self, profile: UserProfile, target_date: str, *, disable: bool) -> bool:
-        return record_unsent_dm(self.db, profile, target_date, disable=disable)
+    def _delivery_state(self, uid: str) -> tuple[UserProfile | None, bytes]:
+        # Keep the transaction short. Neither refreshing a feed nor sending a
+        # Discord message may hold a database lock.
+        with self.db.transaction():
+            user = self.db.get_user(uid)
+            return user, calendar_revision(self.db, user["school_key"]) if user else b""
+
+    def _record_unsent_dm(self, profile: UserProfile, target_date: str, *, disable: bool,
+                          expected_calendar: bytes | None = None) -> bool:
+        return record_unsent_dm(self.db, profile, target_date, disable=disable,
+                                expected_calendar=expected_calendar)
 
     async def dispatch(self, now_dt: datetime | None) -> dict[str, int]:
         started = time.perf_counter()
@@ -54,12 +64,13 @@ class ReminderDispatcher:
 
             fresh = None
             try:
-                fresh = await asyncio.to_thread(self.db.get_user, uid)
+                fresh, revision = await asyncio.to_thread(self._delivery_state, uid)
                 if not fresh or not slot.still_due(fresh):
                     stats["skipped"] += 1
                     continue
                 if not fresh.get("managed_class_id") and not any((fresh.get("cycle_days") or {}).values()):
-                    await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=False)
+                    await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=False,
+                                            expected_calendar=revision)
                     stats["skipped"] += 1
                     continue
 
@@ -74,20 +85,22 @@ class ReminderDispatcher:
                     )
 
                 payload, runtime_cfg = await build_card()
-                post_sync = await asyncio.to_thread(self.db.get_user, uid)
-                if post_sync is not None and slot.class_advanced(fresh, post_sync):
-                    # A version bump may be lazy sync *or* a publication after
-                    # the builder read the old profile. Never attach the newer
-                    # revision to an older card. Retry once, then rely on the
-                    # final profile check (including on the quiet path).
-                    fresh = post_sync
+                post_sync, latest_revision = await asyncio.to_thread(self._delivery_state, uid)
+                # Lazy class sync, subscription refresh and in-place calendar edits
+                # can all change the source while the card is being built.
+                if post_sync is not None and (
+                    slot.class_advanced(fresh, post_sync)
+                    or (post_sync == fresh and revision != latest_revision)
+                ):
+                    fresh, revision = post_sync, latest_revision
                     payload, runtime_cfg = await build_card()
                 decision = delivery_decision(payload, fresh)
                 if decision == "retry":
                     stats["skipped"] += 1
                     continue
                 if decision == "skip":
-                    await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=False)
+                    await asyncio.to_thread(self._record_unsent_dm, fresh, target_date, disable=False,
+                                            expected_calendar=revision)
                     stats["skipped"] += 1
                     continue
 
@@ -102,8 +115,9 @@ class ReminderDispatcher:
                     discord_user = await self.client.fetch_user(uid_int)
                 # Both the calendar refresh and Discord lookup may take several
                 # seconds. Respect opt-outs, deletions and edits during that time.
-                latest = await asyncio.to_thread(self.db.get_user, uid)
-                if self.stopping() or self.client.is_closed() or not slot.still_due(latest) or latest != fresh:
+                latest, latest_revision = await asyncio.to_thread(self._delivery_state, uid)
+                if (self.stopping() or self.client.is_closed() or not slot.still_due(latest)
+                        or latest != fresh or latest_revision != revision):
                     stats["skipped"] += 1
                     continue
                 if now_dt is None and self.clock().date() != current.date():
