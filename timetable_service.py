@@ -181,7 +181,7 @@ def apply_template_to_user(
     new_bell = resolved["bell_schedule"]
     # An inferred preset from a previous import must not mask per-day clocks.
     # A deliberately edited school bell still takes precedence over a partial grid.
-    previous_template = (existing or {}).get("raw_class_template") or {}
+    previous_template = existing["raw_class_template"] if existing else {}
     replace_preset = not previous_template.get("bell_from_source") and any(
         normalize_time_range(str(item.get("time") or ""))
         for lessons in resolved["cycle_days"].values() for item in lessons
