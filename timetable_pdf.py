@@ -434,8 +434,8 @@ def parse_timetable_tables(
     # Build bell schedule directly from parsed PDF period times when complete up to max_period
     max_period = max((item["period"] for items in grid.values() for item in items), default=7)
     preset_key = "hk_9p" if max_period >= 9 else ("hk_8p" if max_period == 8 else "hk_7p")
-    bell, bell_from_source = _infer_grid_bell(regular_periods, conflicting_bell_periods, max_period, preset_key)
-    if regular_periods and not bell_from_source:
+    bell, bell_from_source = _infer_grid_bell(regular_periods, conflicting_bell_periods, max_period, preset_key, grid)
+    if (regular_periods or conflicting_bell_periods) and not bell_from_source:
         warnings.append("PDF 僅辨識到部分節次鐘點（未涵蓋末節），已保留預設放學時間，建議稍後核對鐘點。")
 
     cycle_length = max(header_days)

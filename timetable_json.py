@@ -250,8 +250,8 @@ def _resolve_bells(
                         inferred_reg[pk] = norm_t
         for pk in conflicting_inf:
             inferred_reg.pop(pk, None)
-        bell, bell_from_source = _infer_grid_bell(inferred_reg, conflicting_inf, max_p, preset_key)
-        if inferred_reg and not bell_from_source:
+        bell, bell_from_source = _infer_grid_bell(inferred_reg, conflicting_inf, max_p, preset_key, normalized_grid)
+        if (inferred_reg or conflicting_inf) and not bell_from_source:
             warnings.append("JSON 課表僅包含部分節次時間（未涵蓋末節），已保留預設放學時間。")
     return bell, bell_from_source, clear_compressed
 

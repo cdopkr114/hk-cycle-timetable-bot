@@ -13,6 +13,7 @@ from db import TimetableDB, atomic
 from hk_holidays import get_default_bell_schedule, matches_auto_tip
 from profile_guard import StaleProfileError, current_profile, editor_context, timetable_revision
 from schedule_engine import DEFAULT_CONFIG_PATH
+from timetable_bells import normalize_time_range
 from timetable_parser import (
     build_elective_option_entries,
     match_elective_choices,
@@ -178,7 +179,14 @@ def apply_template_to_user(
 
     existing_bell = (existing.get("bell_schedule") if existing else None) or {}
     new_bell = resolved["bell_schedule"]
-    if template.get("bell_from_source") or not existing_bell or school_changed:
+    # An inferred preset from a previous import must not mask per-day clocks.
+    # A deliberately edited school bell still takes precedence over a partial grid.
+    previous_template = (existing or {}).get("raw_class_template") or {}
+    replace_preset = not previous_template.get("bell_from_source") and any(
+        normalize_time_range(str(item.get("time") or ""))
+        for lessons in resolved["cycle_days"].values() for item in lessons
+    )
+    if template.get("bell_from_source") or not existing_bell or school_changed or replace_preset:
         keep_bell = dict(new_bell)
         if (
             not school_changed and not template.get("clear_compressed")

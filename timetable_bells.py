@@ -233,6 +233,8 @@ def _normalize_periods_dict(
     for k, v in raw_periods.items():
         m_p = re.fullmatch(r"(?:p|period)?\s*(\d{1,2})", str(k).strip(), re.I)
         if not m_p:
+            if strict:
+                raise ValueError(f"鐘點節次編號 `{str(k)[:20]}` 無效。")
             continue
         p_num = int(m_p.group(1))
         if not (1 <= p_num <= 16):
@@ -241,6 +243,8 @@ def _normalize_periods_dict(
             continue
         parts = _split_time_range_minutes(str(v or ""))
         if parts is None:
+            if strict:
+                raise ValueError(f"鐘點設定中第 {p_num} 節的時間無效，請填寫例如 08:30-09:15。")
             continue
         if p_num in seen_p:
             if strict:
@@ -538,6 +542,7 @@ def guard_partial_regular_bell(
 
 def _infer_grid_bell(
     times: dict[str, str], day_specific: set[str], last_period: int, preset_key: str,
+    grid: dict[str, list[dict[str, Any]]],
 ) -> tuple[dict[str, Any], bool]:
     """Keep only clocks which can safely apply to every day in a PDF or JSON grid."""
     known = _infer_afternoon_rollover(_normalize_periods_dict(times))
@@ -552,6 +557,16 @@ def _infer_grid_bell(
     if str(last_period) in shared:
         return build_bell_schedule_from_periods(shared), True
 
+    # Even though these times cannot be shared, a preset must be compatible
+    # with each day's actual lessons. Use the same rule for PDF and JSON.
+    constraints = [(k, start, end) for k, _, start, end, *_ in known]
+    for lessons in grid.values():
+        for item in lessons:
+            if str(item["period"]) in day_specific:
+                local_span = _split_time_range_minutes(str(item.get("time") or ""))
+                if local_span:
+                    constraints.append((int(item["period"]), local_span[0], local_span[1]))
+
     bell = get_default_bell_schedule(preset_key)
     regular = bell["regular"]
     # The renderer prefers global times. An incompatible preset would both
@@ -559,7 +574,7 @@ def _infer_grid_bell(
     for p, span, start, end, *_ in _normalize_periods_dict(regular["periods"]):
         if str(p) in local or str(p) in shared:
             continue
-        if all(end <= ks if p < k else start >= ke for k, _, ks, ke, *_ in known):
+        if all(end <= ks if p < k else start >= ke for k, ks, ke in constraints):
             shared[str(p)] = span
     regular["periods"] = shared
     return bell, False
