@@ -276,7 +276,11 @@ def save_calendar_ranges(
                 synced_at_local="",
                 last_error="",
             )
-        db.upsert_user(user_id, school_key=target_key, clear_calibration=False)
+        if user and user.get("managed_class_id"):
+            template = {**user["raw_class_template"], "personal_calendar": True}
+            db.upsert_user(user_id, school_key=target_key, raw_class_template=template, clear_calibration=False)
+        else:
+            db.upsert_user(user_id, school_key=target_key, clear_calibration=False)
     else:
         db.upsert_school(
             school_key=school["school_key"],

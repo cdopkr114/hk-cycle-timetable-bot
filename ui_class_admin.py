@@ -40,6 +40,7 @@ from calibration import parse_calibration
 from schedule_clock import get_local_now
 from ui_embeds import build_class_admin_embed, build_class_publish_preview
 from ui_setup import DEFAULT_SETUP, ElectivePickerView, SetupDependencies
+from profile_guard import calendar_revision
 from ui_setup_common import _OwnerScopedSubMenu
 from ui_setup_common import (
     _OneShotConfirmation,
@@ -928,7 +929,8 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
             view=ConfirmDisbandClassView(self.db, self.cooldowns, self.user_id, self.class_id),
         )
 
-    def _sync_current_member(self, confirmed_version: int | None = None) -> dict[str, Any] | None:
+    def _sync_current_member(self, confirmed_version: int | None = None,
+                             calendar_at_preview: bytes | None = None) -> dict[str, Any] | None:
         if self._member_revision is None:
             return None
         try:
@@ -936,7 +938,14 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
                 cls = self.db.get_managed_class(self.class_id)
                 if not cls or (confirmed_version is not None and confirmed_version != cls["version"]):
                     return None
-                return sync_member_to_class(self.db, self.user_id, cls, preview_changes=confirmed_version is None)
+                if confirmed_version is not None:
+                    user = self.db.get_user(self.user_id)
+                    if not user or calendar_revision(self.db, user["school_key"]) != calendar_at_preview:
+                        return None
+                return sync_member_to_class(
+                    self.db, self.user_id, cls, preview_changes=confirmed_version is None,
+                    reset_personal=confirmed_version is not None,
+                )
         except StaleProfileError:
             return None
 
@@ -949,17 +958,20 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         await self._refresh_member(interaction, lang)
 
     async def _refresh_member(self, interaction: discord.Interaction, lang: str,
-                              confirmed_version: int | None = None) -> None:
-        result = await asyncio.to_thread(self._sync_current_member, confirmed_version)
-        if result and result.get("conflicts"):
+                              confirmed_version: int | None = None, calendar_at_preview: bytes | None = None) -> None:
+        result = await asyncio.to_thread(self._sync_current_member, confirmed_version, calendar_at_preview)
+        if result and (result.get("conflicts") or result.get("settings")):
             changes = result["conflicts"]
-            affected = ", ".join(changes[:30]) + (" …" if len(changes) > 30 else "")
+            labels = {"school_key": tr(lang, "個人校曆", "Personal calendar"),
+                      "bell_schedule": tr(lang, "自訂鐘點", "Custom bell times")}
+            affected = [labels[key] for key in result["settings"]] + changes[:30]
+            details = ", ".join(affected) + (" …" if len(changes) > 30 else "")
             await interaction.response.edit_message(
-                content=tr(lang, f"⚠️ 重新同步會按班別課表重設 {len(changes)} 節，覆蓋個人修改。\n{affected}",
-                           f"⚠️ Sync will replace local edits in {len(changes)} class periods.\n{affected}"),
+                content=tr(lang, f"⚠️ 重新同步會用班別資料覆蓋以下個人修改。\n{details}",
+                           f"⚠️ Sync will replace the following personal settings and edits.\n{details}"),
                 embed=None, view=_ActionConfirmation(
                     self, tr(lang, "確認重新同步", "Confirm resync"),
-                    lambda click: self._refresh_member(click, lang, result["version"])))
+                    lambda click: self._refresh_member(click, lang, result["version"], result["calendar_revision"])))
             return
         if result is None:
             await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)

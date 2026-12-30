@@ -10,6 +10,7 @@ from class_templates import _migrate_personal_lesson_edits, shared_template
 from db import TimetableDB, atomic
 from hk_holidays import matches_auto_tip
 from models import MemberChange, UserProfile
+from profile_guard import calendar_revision
 from timetable_parser import match_elective_choices, resolve_template_with_electives
 
 def _calendar_changed(db: TimetableDB, previous: str | None, current: str | None) -> bool:
@@ -51,6 +52,7 @@ class _Publication:
 def _plan_member(
     db: TimetableDB, uid: str, existing: UserProfile | None, cls: dict[str, Any],
     publication: _Publication, force_apply_calibration: bool, calibration_only: bool,
+    *, reset_personal: bool = False,
 ) -> tuple[MemberChange, dict[str, str]]:
     target_school = str(cls.get("school_key") or "").strip()
     existing_school = str(existing["school_key"] or "").strip() if existing else ""
@@ -131,12 +133,22 @@ def _plan_member(
                 tip_clean = str(old_tip or "").strip()
                 if tip_clean and not matches_auto_tip(tip_clean, old_days.get(str(dk)) or []):
                     merged_tips[str(dk)] = tip_clean
+        # Automatic and lazy publications should retain deliberate local overrides.
+        # The manual reset path previews the class defaults before applying them.
+        bell = resolved["bell_schedule"]
+        if existing and not (reset_personal or class_changed or school_changed):
+            if previous_tpl.get("personal_calendar"):
+                target_school = existing_school
+                stored_tpl["personal_calendar"] = True
+            if previous_tpl.get("personal_bell"):
+                bell = existing["bell_schedule"]
+                stored_tpl.update(bell_schedule=bell, bell_from_source=True, personal_bell=True)
         timetable = dict(
             school_key=target_school,
             class_name=resolved["class_name"],
             homeroom=resolved["homeroom"],
             electives_summary=resolved["electives_summary"],
-            bell_schedule=resolved["bell_schedule"],
+            bell_schedule=bell,
             subjects=resolved["subjects"],
             cycle_days=resolved["cycle_days"],
             raw_class_template=stored_tpl,
@@ -156,6 +168,7 @@ def sync_member_to_class(
     calibration_only: bool = False,
     only_if_outdated: bool = False,
     preview_changes: bool = False,
+    reset_personal: bool = False,
     default_language: str | None = None,
 ) -> dict[str, Any] | None:
     """
@@ -191,6 +204,7 @@ def sync_member_to_class(
 
     change, selected = _plan_member(
         db, uid, existing, cls, _Publication(cls), force_apply_calibration, calibration_only,
+        reset_personal=preview_changes or reset_personal,
     )
     if change.timetable is not None:
         resolved = change.timetable
@@ -203,8 +217,11 @@ def sync_member_to_class(
             after = slots(resolved["cycle_days"])
             changed = [f"Day {d} P{p}" for d, p in sorted(before.keys() | after.keys())
                        if before.get((d, p)) != after.get((d, p))]
-            if changed:
-                return {"conflicts": changed, "version": cls["version"]}
+            settings = [key for key in ("school_key", "bell_schedule")
+                        if (existing.get(key) or None) != (resolved.get(key) or None)]
+            if changed or settings:
+                return {"conflicts": changed, "settings": settings, "version": cls["version"],
+                        "calendar_revision": calendar_revision(db, existing["school_key"])}
         db.upsert_user(
             uid, **change.timetable, calibration=change.calibration, clear_calibration=change.calibration is None,
             calibration_source=change.source, language=default_language if existing is None else None,

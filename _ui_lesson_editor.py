@@ -652,6 +652,8 @@ class CustomBellModal(_OwnerScopedModal):
                 if raw_tpl:
                     raw_tpl["bell_schedule"] = bell
                     raw_tpl["bell_from_source"] = True
+                    if user.get("managed_class_id") and bell != old_bell:
+                        raw_tpl["personal_bell"] = True
                     self.db.upsert_user(self.user_id, bell_schedule=bell, raw_class_template=raw_tpl)
                 else:
                     self.db.upsert_user(self.user_id, bell_schedule=bell)

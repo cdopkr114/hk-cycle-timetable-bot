@@ -130,9 +130,16 @@ def match_elective_choices(
                     if len(matches) == 1:
                         picked = matches[0]["option_id"]
                         break
-                if not picked and len(same_subject) == 1:
+                if not picked and old_entries == entries:
+                    picked = old["option_id"]
+                if not picked and len(same_subject) == 1 and sum(
+                    e["subject"] == old["subject"] for e in old_entries
+                ) == 1:
                     picked = same_subject[0]["option_id"]
                 if not picked:
+                    # An index can suggest a default, but cannot confirm a replacement section.
+                    if unconfirmed is not None:
+                        unconfirmed.add(g_name)
                     cand_entry = next((e for e in entries if e["option_id"].upper() == cand), None)
                     if cand_entry is not None and cand_entry["subject"] == old["subject"]:
                         picked = cand_entry["option_id"]

@@ -38,6 +38,18 @@ def timetable_revision(user: Mapping[str, Any] | None) -> bytes:
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).digest()
 
 
+def calendar_revision(db: TimetableDB, key: str | None) -> bytes:
+    """Track in-place calendar edits even if the user row is unchanged."""
+    school = db.get_school(key) if key else None
+    if not school:
+        return b""
+    state = tuple(school.get(k) for k in (
+        "school_key", "calendar_mode", "cycle_length", "offline_config",
+        "cycle_ics_url", "events_ics_url", "cache_cycle_days", "cache_events",
+    ))
+    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).digest()
+
+
 @contextmanager
 def current_profile(db: TimetableDB, uid: str, revision: bytes) -> Iterator[None]:
     """Compare and write in the same transaction, after all network I/O."""
