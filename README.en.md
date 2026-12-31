@@ -8,11 +8,12 @@ A Discord timetable for Hong Kong primary and secondary schools. Run `/timetable
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
-[繁體中文](README.md) · [Self-hosting](#self-hosting) · [Privacy and deletion](PRIVACY.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[**➕ Add to Discord (User Install)**](https://discord.com/oauth2/authorize?client_id=1579055736342716499&integration_type=1&scope=applications.commands) · [Add to Server](https://discord.com/oauth2/authorize?client_id=1579055736342716499&integration_type=0&scope=bot%20applications.commands) · [繁體中文](README.md) · [Self-hosting](#self-hosting) · [Privacy and deletion](PRIVACY.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Try it in Discord
 
-Use the install link from your operator or a classmate. Every instance has its own database. Redeem invitations on the bot that issued them.
+- **Hosted public instance (no setup required):** [**User Install (DMs & anywhere in Discord, recommended)**](https://discord.com/oauth2/authorize?client_id=1579055736342716499&integration_type=1&scope=applications.commands) | [**Add to a Discord Server**](https://discord.com/oauth2/authorize?client_id=1579055736342716499&integration_type=0&scope=bot%20applications.commands)
+- These links connect to the public instance operated by the project maintainer (data is stored on that host; see [Privacy and deletion](PRIVACY.md)). To keep data on your own host, follow [Self-hosting](#self-hosting) below. Every instance has its own database; redeem invitations on the bot that issued them.
 
 1. **Try the demo.** From a new account, DM the bot `/setup`, choose **Timetable → Try Demo**, then run `/timetable`. The demo uses a [fictional Class 4A timetable](examples/timetable.example.json).
 2. **Load your timetable.** Paste a classmate's invitation into **Enter Code**. To set up your own, select the calendar first and upload a PDF or JSON timetable. Check double periods, electives and afternoon times after import.

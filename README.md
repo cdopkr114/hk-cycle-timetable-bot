@@ -8,11 +8,12 @@
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
-[English](README.en.md) · [自行部署](#自行部署) · [私隱與刪除](PRIVACY.md) · [安全回報](SECURITY.md) · [參與貢獻](CONTRIBUTING.md)
+[**➕ 加入 Discord（個人直裝）**](https://discord.com/oauth2/authorize?client_id=1579055736342716499&integration_type=1&scope=applications.commands) · [加入伺服器](https://discord.com/oauth2/authorize?client_id=1579055736342716499&integration_type=0&scope=bot%20applications.commands) · [English](README.en.md) · [自行部署](#自行部署) · [私隱與刪除](PRIVACY.md) · [安全回報](SECURITY.md) · [參與貢獻](CONTRIBUTING.md)
 
 ## 在 Discord 試用
 
-先用營運者或同學提供的安裝連結加入機器人。每台機器人的資料分開儲存，邀請碼要在發碼的機器人使用。
+- **直接使用公益實例（免自架）**：[**個人直裝（私訊及任意頻道自用，推薦）**](https://discord.com/oauth2/authorize?client_id=1579055736342716499&integration_type=1&scope=applications.commands) ｜ [**加入班別／學校伺服器**](https://discord.com/oauth2/authorize?client_id=1579055736342716499&integration_type=0&scope=bot%20applications.commands)
+- 以上連結連向專案維護者營運的公益實例，資料由該主機管理（詳見[私隱與刪除](PRIVACY.md)）；如需獨立保管資料，亦可按下方教學[自行部署](#自行部署)。每台機器人的資料分開儲存，邀請碼要在發碼的機器人使用。
 
 1. **試看示例**　新用戶可在私訊輸入 `/setup`，選「課表匯入」→「體驗示例」，再輸入 `/timetable`。示例使用[虛構的 4A 班課表](examples/timetable.example.json)。
 2. **使用自己的課表**　有邀請碼可直接按「輸分享碼」貼上整段邀請。自行設定時，先選「校曆設定」，再用「課表匯入」或「更新課表」上傳 PDF 或 JSON。匯入後核對連堂、選修和午飯後的鐘點。
