@@ -1,30 +1,31 @@
-# HKTT 重构基线
+# HK Cycle Timetable Bot 架構與模組分工
 
-在 `148db0c` 上，Python 3.12 离线发现并通过 468 项 unittest。coverage.py 7.18.0 在主进程统计仓库内除 tests 以外的 Python 语句，共 12,011 条，覆盖 83.77%。其中 `ui_embeds.py` 覆盖 83.64%。此口径不统计分支覆盖率和子进程。
+本文件說明 **HK Cycle Timetable Bot** 現行的目錄佈局、模組邊界、依賴方向、型別檢查與資料庫遷移規則，供維護者與貢獻者參考。
 
-## 拆分前的依赖
+## 目錄結構
 
-箭头表示左侧模块导入右侧模块，包含函数内部的延迟导入。
+應用程式原始碼統一置於 `src/`，根目錄僅保留專案文件、部署設定與工具腳本：
 
 ```text
-bot → ui_setup ⇄ ui_setup_common
-              ⇄ ui_setup_editors
-              ⇄ ui_setup_library
-ui_embeds → schedule_engine ⇄ class_sync_service
-          → hk_holidays
-          → i18n
+.
+├── src/          # 全部應用程式模組（Discord 介面、排課引擎、校曆解析、SQLite 持久化）
+├── tests/        # 自動化單元測試與脫敏衛生檢查（tests/__init__.py 自動加入 src/ 路徑）
+├── deploy/       # Linux systemd 使用者服務與計時器範本
+├── examples/     # 虛構示例課表（4A 班）
+├── docs/         # 架構與維護文件
+├── bot_ctl.sh    # 本機 systemd 維運與備份腳本
+└── Dockerfile / docker-compose.yml
 ```
 
-三个设置模块回引主面板，编辑器还回引课表菜单。排课入口按需同步班别，班别同步服务借用排课模块的校准和日期格式化函数。
+主要執行入口如下：
 
-## 目标与验证
+- **Discord 機器人**：`python src/bot.py`（或 `./bot_ctl.sh start`）
+- **獨立 SQLite 在線冷備**：`python src/db.py backup`（或 `./bot_ctl.sh backup`，只載入連線與備份所需程式碼）
+- **選用全港校曆目錄掃描**：`python src/scan_hk_schools.py --workers 4`（或 `./bot_ctl.sh refresh-directory`）
 
-- 展示层按卡片类型分派，保持 `build_timetable_embed(payload, config)` 接口，不直接依赖数据库。
-- 设置界面通过业务服务写入。让导航由上层组合，共用规则由下层模块提供，避免子模块反向导入入口。
-- 先解除反向依赖，再按业务边界拆分设置界面和持久化逻辑。每步保留原有测试及断言。
-- `tests/test_timetable_snapshots.py` 固定时钟，用合成数据检查 29 份原版 `Embed.to_dict()` 输出，覆盖三语、同步提示、压缩课表、空课表和长度限制。测试只读快照，遇到差异先检查具体字段。
+## 核心模組依賴與入口
 
-## 拆分后的入口
+箭頭表示左側模組匯入右側模組（含函式內延遲匯入）；以下模組皆位於 `src/` 內：
 
 ```text
 bot → bot_commands、interaction_router、ui_timetable_views
@@ -34,71 +35,77 @@ ui_setup → _ui_calendar_menu → _ui_calendar_forms
          → _ui_sharing → _ui_lesson_editor
                        → _ui_timetable_import
 ui_setup_editors、ui_setup_library → ui_setup
-设置视图 → ui_setup_common → profile_guard → db
-设置视图 → timetable_service → class_sync_service → calendar_rules
-课节编辑器 → lesson_service → profile_guard
-校历表单 → calendar_service → profile_guard
+設定視圖 → ui_setup_common → profile_guard → db
+設定視圖 → timetable_service → class_sync_service → calendar_rules
+課節編輯器 → lesson_service → profile_guard
+校曆表單 → calendar_service → profile_guard
 bot → reminder_dispatcher → notification_service → profile_guard
 bot → background_tasks、bot_lifecycle
 schedule_engine → calendar_discovery、calendar_refresh → calendar_feed
                 → schedule_query → class_members → class_templates
                                  → schedule_payload → schedule_rules → school_days
+                                                                     → calendar_events
 class_sync_service → class_pack、class_members、class_templates
 db → _db_schools、_db_profiles、_db_classes → _db_core
 ```
 
-这张图只列出主要导入。`ui_setup` 在创建公开视图时提供冻结的 `SetupDependencies` 实例，子视图沿用同一组导航目标、时钟、PDF 解析器和校历接口。业务代码从 `ui_setup` 引用完整视图，原来的编辑器和校历库导入路径仍可用。`_ui_*` 文件是内部实现，不能单独用作应用入口。
+設計原則與邊界如下：
 
-数据库调用方继续构造 `db.TimetableDB`。连接、建表、事务及备份由 `SQLiteStore` 管理，学校、档案、班别操作共享同一个连接。跨表的校历采用、分享码与删档保留在 `TimetableDB`。独立备份继续使用 `bot_ctl.sh backup`，脚本调用 `db.py backup` 后仅加载连接与备份所需的代码。
+- **展示層與核心解耦**：`ui_embeds` 依卡片類型分派，維持 `build_timetable_embed(payload, config)` 介面，不直接存取資料庫；排課、校曆、解析與班別同步核心模組不依賴 `discord` 或任何 UI 模組。
+- **設定面板依賴注入**：`ui_setup` 建立公開視圖時提供凍結的 `SetupDependencies` 實例，子視圖沿用同一組導覽目標、時鐘、PDF 解析器與校曆介面。業務程式碼從 `ui_setup` 引用完整視圖（原有 `ui_setup_editors` 與 `ui_setup_library` 匯入路徑仍保留）。`_ui_*` 為內部實作，不得單獨作為應用入口。
+- **雙層持久化組合**：資料庫呼叫方繼續建構 `db.TimetableDB`。連線、建表、交易與在線冷備由 `SQLiteStore` 管理，學校、個人檔案與班別操作共享同一條連線；跨表的校曆採用、分享碼與刪檔邏輯保留在 `TimetableDB`。
 
-## 回归检查
+## 邊界與回歸檢查
 
-- `tests/test_module_dependencies.py` 遍历 `src/` 下的应用 Python 模块导入语句，含回调内的导入。它检查循环依赖、展示层直接访问数据库以及核心服务反向依赖界面的情况。
-- `tests/test_setup_navigation.py` 检查主页返回、课表菜单、语言和用户上下文。
-- `tests/test_storage_composition.py` 在一次事务中写入学校、用户和班别，主动中断，确认所有写入一起回滚且下一次写入正常。
-- 使用 `python -m unittest discover -s tests -t .` 在 Python 3.11、3.12 分别验收。覆盖率属于主进程语句覆盖率，独立备份子进程由运维脚本测试直接验证。
+- `tests/test_module_dependencies.py` 會掃描 `src/` 內所有應用程式 Python 模組的匯入語句（包含回呼函式內的匯入），強制驗證零循環依賴、展示層不直連資料庫、核心服務不反向依賴介面，以及排課計算層不觸及網路或持久化。
+- `tests/test_timetable_snapshots.py` 固定時鐘並以合成資料核對 29 份 `Embed.to_dict()` 快照輸出，涵蓋繁／簡／英三語、班別同步提示、壓縮課表、空課表與長度限制。
+- `tests/test_setup_navigation.py` 驗證主頁返回、課表選單、語言切換與用戶上下文隔離。
+- `tests/test_storage_composition.py` 在單一交易內同時寫入學校、用戶與班別並主動中斷，驗證所有寫入一併回滾且後續寫入正常。
+- 本機與 CI 在 Python 3.11、3.12 上均以 `python -m unittest discover -s tests -t .` 執行完整回歸與脫敏檢查，獨立備份子程序由 `tests/test_service_scripts.py` 直接驗證。
 
-## 设置与服务边界
+## 設定視圖與業務服務邊界
 
-- 使用原有公开构造函数即可获得默认依赖。测试可用 `dataclasses.replace(DEFAULT_SETUP, local_now=...)` 替换单个会话的时钟，再通过 `setup=` 传给视图。新增子视图时在 `ui_setup._SCREEN_TYPES` 中登记对应的公开类型。
-- 官网探测在数据库事务外完成。`calendar_service` 在同一事务中复核表单版本并保存校历，负责共享校历的私有副本、快照发布与采用。发布后无法采用时会回滚。
-- `notification_service` 负责提醒版本、推送时段和回执规则。官网刷新失败且没有可用循环日时保留重试机会，明确空课日跳过并记账。Discord 的发送、限流和取消处理留在 Bot 中。
+- 使用既有公開建構函式即可取得預設依賴；測試可用 `dataclasses.replace(DEFAULT_SETUP, local_now=...)` 替換單一工作階段的時鐘並透過 `setup=` 傳入視圖。新增子視圖時須於 `ui_setup._SCREEN_TYPES` 登記對應的公開型別。
+- 學校官網探測在資料庫交易外執行；`calendar_service` 在同一交易內複核表單版本並寫入校曆，同時負責共享校曆的私有副本、快照發布與採用（發布後無法採用時整體回滾）。
+- `notification_service` 負責提醒版本、推送時段與回執規則：官網刷新失敗且無可用循環日時保留重試機會，明確無課日則跳過並記帳；Discord 的傳送、限流與取消處理留在機器人層。
 
-## 课节编辑与校历导入
+## 課節編輯與校曆匯入
 
-- 课节表单负责预填、输入提示和显示结果。`lesson_service.save_lesson` 在同一个事务内读取最新课表、检查冲突并同步课节、原始模板与自动提醒。新增时要检查目标节次是否已被占用。编辑时还要核对原课节及选科分组，允许同一天的其他课节独立修改。确认未更改的表单时不会写入个人覆盖值。
-- `calendar_parser.validate_calendar_json_with_weekday_crosscheck` 依次检查学校和学年、模式和长度、日期区间、循环日、基准日、星期声明。顺序影响用户最先看到的错误。假期与循环日的重叠按日期去重，区间包含起止两天。
-- `ics_utils.parse_ics_events` 先按 UID 和 RECURRENCE-ID 选取修订版本，再处理取消、单次修改和后续改期。重复事件使用原时区展开。查找后续改期规则时以原始发生时间为准，应用规则后才按显示窗口筛选。事件数量与文本长度上限对整份订阅生效。
-- 运行 `python -m unittest tests.test_lesson_updates tests.test_calendar_import_rules tests.test_ics_series_updates` 可检查上述流程。完整回归还包括选科继承、跨设备修改、夏令时和校历导入测试。
+- 課節表單負責預填、輸入提示與顯示結果。`lesson_service.save_lesson` 在同一交易內讀取最新課表、檢查衝突並同步課節、原始範本與自動提醒。新增課節須檢查目標節次是否已被佔用；編輯時亦會核對原課節與選修分組，容許同日其他課節獨立修改；未變更內容的提交不會寫入個人覆蓋值。
+- `calendar_parser.validate_calendar_json_with_weekday_crosscheck` 依序檢查學校與學年、模式與循環長度、日期區間、循環日、基準日及星期交叉聲明（順序決定用戶最先看到的錯誤）。假期與循環日的重疊按日期去重，區間包含起止兩天。
+- `calendar_events` 負責依學生班別與年級解讀學校共享校曆活動，區分全校停課、年級限定停課／考試、暫停課後活動及派發成績表等情境，避免誤停其他年級的正常課堂。
+- `ics_utils.parse_ics_events` 先依 `UID` 與 `RECURRENCE-ID` 選取修訂版本，再處理取消、單次改期與後續系列改期。重複事件以原時區展開，查找後續改期規則時以原始發生時間為準，套用規則後才按顯示視窗篩選；事件數量與文字長度上限對整份訂閱生效。
+- 執行 `python -m unittest tests.test_lesson_updates tests.test_calendar_import_rules tests.test_ics_series_updates tests.test_school_events` 可針對上述流程做回歸檢查。
 
-## 渐进式类型检查
+## 漸進式型別檢查
 
-在开发虚拟环境中安装 `python -m pip install -r requirements.txt -r requirements-dev.txt`，然后运行 `python -m mypy`。CI 会按 Python 版本分别运行检查。生产环境继续只安装 `requirements.txt`。
+在開發虛擬環境執行 `python -m pip install -r requirements.txt -r requirements-dev.txt` 後，即可直接執行 `python -m mypy`。`mypy.ini` 已設定 `mypy_path = src` 並指定納入檢查的核心模組清單，CI 會分別以 Python 3.11 與 3.12 執行檢查；生產環境僅需安裝 `requirements.txt`。
 
-`models.py` 描述数据库解码结果、课节、校历事件和排课输出。通过 `kind` 区分未配置、错误、整周、循环日和单日结果。类型声明不改变运行时的字典，也不替代外部输入校验。
+`src/models.py` 描述資料庫解碼結果、課節、校曆事件與排課輸出，並以 `kind` 區分未設定、錯誤、整週、循環日與單日結果。型別宣告不改變執行期的字典結構，也不取代對外部輸入的驗證。執行 `python -m unittest tests.test_models` 可核對實際輸出鍵名與模型定義。
 
-纳入检查的模块列在 `mypy.ini`。检查器读取其余模块的接口，暂不报告那些文件内部的诊断。新增检查范围时应先解决对应模块的类型问题。运行 `tests/test_models.py` 对应的单元测试可以核对实际输出键与模型声明。
+## 查詢、匯入與維運設計
 
-## 查询、导入和运行维护
+- `bot_commands.SlashCommands` 負責五條斜槓指令的註冊與頻道限制，並複用同一次讀取的用戶檔案。課表卡片與公開預覽位於 `ui_timetable_views`，連線與資源註冊保留於 `src/bot.py`，程序訊號與優雅退出由 `bot_lifecycle` 處理。
+- `timetable_parser` 維持統一匯入入口；PDF 與 JSON 解析分別位於 `timetable_pdf` 與 `timetable_json`，共用的儲存格、日期鍵、選修與鐘點規則由 `timetable_cells`、`timetable_keys`、`timetable_electives` 與 `timetable_bells` 維護。ICS 重複規則由 `ics_recurrence` 展開，修訂與取消由 `ics_utils` 處理。
+- 課表資料中，缺少的日期鍵代表尚未匯入該日資料，空陣列代表已明確設為無課；刪除最後一節課時會保留該鍵，避免備份還原、班別同步或提醒誤將空課日當成漏導。
+- `school_days.CalendarWindow` 在單次整週或下個上課日查詢內複用假期、補課與活動區間，每次查詢重新建立，確保不同用戶的校準互不干擾。
+- 學校訂閱源抓取失敗後，自動刷新採指數退避（依序等待 60、120、240、480、900 秒，其後封頂 900 秒）；手動刷新受個人冷卻限制但可跳過自動等待，成功、換源或重啟後即清除等待狀態。每個資料庫實例最多快取 1,024 間學校。
+- SQLite 初始化補齊欄位後會建立部分索引 `idx_due_reminders`（僅索引已開啟私訊提醒的記錄），跨午夜時分兩個時間區間查詢。日誌中的 `calendar_refresh` 與 `dm_batch` 僅記錄耗時、重試與發送統計，不含學校名稱、用戶 ID 或訂閱網址。
+- 執行 `python -m unittest tests.test_module_dependencies tests.test_refresh_policy tests.test_school_days_window tests.test_reminder_index tests.test_bot_lifecycle` 可驗收模組依賴、斷網恢復、日期視窗、提醒索引與指令權限。
 
-- `bot_commands.SlashCommands` 负责五条指令的注册和频道限制，复用同一次读取的用户档案。课表卡片和公开预览在 `ui_timetable_views`，连接和资源注册保留在 `bot.py`。进程信号和退出由 `bot_lifecycle` 处理。
-- `timetable_parser` 保留原导入入口。PDF 和 JSON 解析分别位于 `timetable_pdf` 和 `timetable_json`，共用的单元格、日期键、选科和钟点表规则由同名前缀的 `cells`、`keys`、`electives`、`bells` 模块维护。ICS 的重复事件规则由 `ics_recurrence` 展开，修订和取消仍在 `ics_utils` 处理。
-- 课表中缺失的日期键表示尚无该日资料，空列表表示已明确设为空课。删除最后一节课时保留该键，避免备份恢复、班别同步或提醒把空课误判成漏导。旧资料缺少的键保持原状。
-- `school_days.CalendarWindow` 在一次整周或下个上课日查询内复用假期、补课和活动区间。每次查询重新创建，避免不同用户的校准互相影响。星期、循环日和单双周查询共用课节与提示生成逻辑。
-- 学校订阅源失败后，自动刷新依次等待 60、120、240、480、900 秒，随后每次最多等待 900 秒。手动刷新仍受个人冷却限制，可以跳过自动等待。成功、换源或重启后清除等待状态。每个数据库实例最多记录 1,024 所学校，旧缓存保留上次同步时间。
-- SQLite 初始化时会在旧表补齐字段后创建 `idx_due_reminders`，只索引启用提醒的记录。跨午夜按两个时间区间查找。日志中的 `calendar_refresh` 和 `dm_batch` 分别记录刷新和提醒批次的耗时、重试或发送统计，不含学校、用户或订阅地址。
-- 运行 `python -m unittest tests.test_module_dependencies tests.test_refresh_policy tests.test_school_days_window tests.test_reminder_index tests.test_bot_lifecycle` 检查模块依赖、断网恢复、日期计算、提醒查询及命令权限。
+## 班別發布與部署包
 
-## 班级发布与导入
+- 全班發布在同一交易內讀取班別版本，依用戶編號每頁處理 16 名成員，以批次更新分別寫入完整課表與純校準變更；中途任何一頁失敗會整體回滾，包含已更新的成員資料與版本號。
+- 相同選修組合的展開結果僅在單次發布內複用（最多快取 16 種組合），有個人課節微調的成員則略過快取，並完整保留成員身分、個人備註、校準來源、語言與私訊設定。
+- `class_pack` 在交易外完成解析、校驗與匯出體積檢查，儲存前再核對管理權限與表單版本；匯出時先取得一致的班別與學校快照再釋放鎖並序列化 JSON，公開入口仍由 `class_sync_service` 提供。
+- `calibration.parse_calibration` 負責個人與班別的停課日期、單雙周與循環日校驗。`domain_errors` 按錯誤碼選擇三語譯文；持久化互動面板使用帶版本與隨機後綴的元件識別碼恢復，舊訊息則回退至標題匹配，並於恢復前複核面板歸屬與可見範圍。
 
-- 全班发布从同一事务读取班级版本，按用户编号每页处理 16 名成员。每页用批量更新分别写入完整课表和纯校准变更。中途任一页失败会回滚整次发布，包括已写的成员资料和版本号。
-- 相同选科结果只在一次发布内复用，最多缓存 16 种组合。个人课节修改绕过缓存。成员身份标记、私人备注、校准来源、语言和私信设置分别保留。
-- `class_pack` 在事务外解析、校验和检查导出体积。保存时再检查管理权限与表单版本。导出先取得一致的班级和学校资料，再释放锁并生成 JSON。公开入口仍由 `class_sync_service` 提供。
-- `calibration.parse_calibration` 负责个人与班级的停课日期、单双周和循环日校验。班级表单可只填停课日期，也可通过原确认流程清除校准。个人表单保留单独的清除按钮。
-- `domain_errors` 按错误码选择译文。已知校历抓取错误保存原因码，旧缓存仍能显示原有提示。新面板使用带版本和随机后缀的组件标识恢复，旧消息回退到原来的标题匹配。恢复前仍检查面板归属和回复可见范围。
+## 資料庫版本升級與驗收
 
-## 数据库升级与验收
+`src/db.py` 內的 `_MIGRATIONS` 按版本號順序執行：未標記版本的資料庫由 0 開始，版本 1 建立相容基線，版本 2 將班別成員索引升級為「班別編號＋用戶編號」的複合索引。結構異動與 `PRAGMA user_version` 在同一交易提交，失敗即整體回滾；遇到高於程式支援範圍的版本號會停止開啟資料庫。日後新增遷移須嚴格保留既有項目順序。
 
-`db.py` 中的 `_MIGRATIONS` 按顺序执行。未标记版本的数据库从 0 开始，版本 1 建立兼容基线，版本 2 将班级索引改为班级编号和用户编号的复合索引。结构修改和 `PRAGMA user_version` 一起提交，失败一起回滚。遇到超出支持范围的版本会停止打开数据库。以后追加迁移时保留既有条目的顺序。
+執行以下命令可涵蓋查詢次數、交易競態、三語提示、重啟恢復、升級回滾與排課模組的間接依賴限制：
 
-`python -m unittest tests.test_class_integrity tests.test_audit_pack_integrity tests.test_calibration_contract tests.test_panel_routes tests.test_db_recovery tests.test_module_dependencies` 覆盖查询次数、事务竞态、三语提示、重启恢复、升级回滚和排课模块的间接依赖限制。性能测试使用固定输入，并将查询次数与耗时分开统计。
+```bash
+python -m unittest tests.test_class_integrity tests.test_audit_pack_integrity tests.test_calibration_contract tests.test_panel_routes tests.test_db_recovery tests.test_module_dependencies
+```
