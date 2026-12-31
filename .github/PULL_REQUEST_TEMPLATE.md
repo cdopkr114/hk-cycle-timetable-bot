@@ -11,7 +11,7 @@
 
 ## Checklist / 提交前檢查清單
 
-- [ ] `python -m unittest discover -s tests -v` passes completely
+- [ ] `python -m unittest discover -s tests -t . -v` passes completely
 - [ ] No real student data, tokens, `.env`, or hardcoded local paths included
 - [ ] User-facing copy updated consistently across `zh-Hant`, `zh-Hans`, and `en` (if applicable)
 - [ ] All outbound HTTP fetches use `ssrf_guard.py` (if applicable)

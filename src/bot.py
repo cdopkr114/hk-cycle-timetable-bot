@@ -291,7 +291,7 @@ class TimetableBotClient(discord.Client):
 
 
 def main() -> None:
-    load_dotenv(Path(__file__).resolve().parent / ".env")
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     rotate_log_file_if_needed()
     discord.utils.setup_logging()
     token = os.getenv("DISCORD_BOT_TOKEN", "").strip()

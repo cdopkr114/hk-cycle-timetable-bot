@@ -145,7 +145,7 @@ class CrossReviewRegressionTests(unittest.TestCase):
     # ---------- P0-01 ----------
     def test_p0_01_all_python_files_compile_under_python_311(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
-        py_files = sorted(list(repo_root.glob("*.py")) + list((repo_root / "tests").glob("*.py")))
+        py_files = sorted(list((repo_root / "src").glob("*.py")) + list((repo_root / "tests").glob("*.py")))
         self.assertGreater(len(py_files), 10)
         for p in py_files:
             src = p.read_text(encoding="utf-8")

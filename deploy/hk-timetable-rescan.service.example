@@ -10,6 +10,6 @@ UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 TimeoutStartSec=2h
-ExecStart="/path/to/hk-cycle-timetable-bot/.venv/bin/python" "/path/to/hk-cycle-timetable-bot/scan_hk_schools.py" --workers 4
+ExecStart="/path/to/hk-cycle-timetable-bot/.venv/bin/python" "/path/to/hk-cycle-timetable-bot/src/scan_hk_schools.py" --workers 4
 MemoryHigh=128M
 MemoryMax=160M

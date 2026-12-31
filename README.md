@@ -53,7 +53,7 @@ chmod 600 .env
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python bot.py
+.venv/bin/python src/bot.py
 ```
 
 看到 `HK Cycle Timetable Bot online` 後，用 Discord 的安裝連結加入機器人，私訊測試 `/setup`。Linux 如使用 systemd 使用者服務，完成安裝依賴後可用 `./bot_ctl.sh check` 和 `./bot_ctl.sh start` 代替前景程序。先停止已在前景運行的同一機器人。
@@ -69,7 +69,7 @@ docker compose logs --tail 30 hk-timetable-bot
 
 ### 備份、目錄與私隱
 
-- 機器人運行期間會定期備份 SQLite，預設保留最近 **7 份**。手動備份可用 `./bot_ctl.sh backup`，容器內則用 `docker compose exec hk-timetable-bot python db.py backup`。請保護資料庫、備份、匯出檔及日誌。
+- 機器人運行期間會定期備份 SQLite，預設保留最近 **7 份**。手動備份可用 `./bot_ctl.sh backup`，容器內則用 `docker compose exec hk-timetable-bot python src/db.py backup`。請保護資料庫、備份、匯出檔及日誌。
 - **選用**　`./bot_ctl.sh refresh-directory` 會連線讀取教育局資料和學校公開網站。使用 systemd 時，`./bot_ctl.sh install-timers` 會同時啟用每日備份和每週目錄更新。只需私人課表或離線校曆時可略過。
 - 在 `/setup` →「分享更多」可匯出個人課表或刪除檔案。刪除會移除現用資料庫中的個人資料，舊備份會保留至輪替，已分享的副本仍可存在。詳見[私隱政策](PRIVACY.md)。
 - 選用目錄工具採用香港特別行政區政府教育局經 `data.gov.hk` 發布的 `SCH_LOC_EDB.json`。本項目與教育局或任何學校均無隸屬關係。網管可用 School Calendar / Opt-Out 表格提出退出要求，營運者可在 `.env` 設定 `OPT_OUT_HOSTS`。
@@ -79,7 +79,7 @@ docker compose logs --tail 30 hk-timetable-bot
 安裝依賴後即可在專案根目錄執行測試，毋須提供 Discord Token。
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m unittest discover -s tests -t . -v
 ```
 
 [架構與模組分工](docs/refactoring.md) · [貢獻指南](CONTRIBUTING.md) · [更新日誌](CHANGELOG.md) · [使用條款](TERMS.md) · [行為準則](CODE_OF_CONDUCT.md) · [MIT 授權](LICENSE)

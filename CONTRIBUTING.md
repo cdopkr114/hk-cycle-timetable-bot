@@ -25,7 +25,7 @@ Before opening a Pull Request, please ensure the full unit test and repository s
 ```bash
 bash -n bot_ctl.sh
 python -m mypy
-python -m unittest discover -s tests -v
+python -m unittest discover -s tests -t . -v
 ```
 
 CI runs the suite on Python 3.11 and 3.12. To report a security or privacy issue, use [the private reporting instructions](SECURITY.md). For a public bug report, include a minimal fictional timetable and what you expected to see.
@@ -44,7 +44,7 @@ Please add or update unit tests in `tests/` whenever you fix a bug or introduce 
 
 1. Fork the repository and create a descriptive feature branch (`git checkout -b fix/pdf-header-edge-case`).
 2. Keep commits focused and use clear commit messages (e.g., `feat: ...`, `fix: ...`, `docs: ...`).
-3. Run `python -m unittest discover -s tests -v` and confirm all tests pass.
+3. Run `python -m unittest discover -s tests -t . -v` and confirm all tests pass.
 4. Open a Pull Request describing the motivation, behavior change, and test coverage.
 
 ## 5. Community Standards / 社群行為準則

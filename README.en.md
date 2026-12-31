@@ -53,7 +53,7 @@ Set `DISCORD_BOT_TOKEN` in `.env` with an editor. Leave `DEV_GUILD_ID` empty for
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python bot.py
+.venv/bin/python src/bot.py
 ```
 
 After `HK Cycle Timetable Bot online` appears, install the app from its Discord link and DM it `/setup`. For a Linux systemd user service, stop the foreground process and use `./bot_ctl.sh check` followed by `./bot_ctl.sh start`.
@@ -69,7 +69,7 @@ The default database is `data/timetable.db`. Compose mounts the `timetable_data`
 
 ### Backups, directory and privacy
 
-- The bot periodically backs up SQLite and normally keeps the **7 newest copies**. For a manual backup run `./bot_ctl.sh backup` or `docker compose exec hk-timetable-bot python db.py backup`. Protect the database, backups, logs and exports.
+- The bot periodically backs up SQLite and normally keeps the **7 newest copies**. For a manual backup run `./bot_ctl.sh backup` or `docker compose exec hk-timetable-bot python src/db.py backup`. Protect the database, backups, logs and exports.
 - **Optional directory.** `./bot_ctl.sh refresh-directory` contacts EDB and public school websites. On systemd, `./bot_ctl.sh install-timers` enables both daily backups and weekly directory updates. Skip it for personal or offline use.
 - **More** in `/setup` offers timetable export and profile deletion. Deletion removes the active profile. Earlier backups remain until rotation and others may keep shared copies. See [Privacy and retention](PRIVACY.md).
 - The optional scanner reads `SCH_LOC_EDB.json` from the Education Bureau of the Hong Kong SAR Government via `data.gov.hk`. This project is independent of the bureau and individual schools. Webmasters can use the School Calendar / Opt-Out form. Operators can set `OPT_OUT_HOSTS` in `.env`.
@@ -79,7 +79,7 @@ The default database is `data/timetable.db`. Compose mounts the `timetable_data`
 After installing dependencies, run the tests from the project root without a Discord token.
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m unittest discover -s tests -t . -v
 ```
 
 [Architecture (Chinese)](docs/refactoring.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Terms](TERMS.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [MIT License](LICENSE)

@@ -83,7 +83,7 @@ with db.dm_dispatch_slot() as acquired:
         async def try_in_child():
             result = await asyncio.to_thread(
                 subprocess.run, [sys.executable, "-B", "-c", code, str(self.path)],
-                cwd=Path(__file__).resolve().parents[1], timeout=10,
+                cwd=Path(__file__).resolve().parents[1] / "src", timeout=10,
             )
             return result.returncode
 

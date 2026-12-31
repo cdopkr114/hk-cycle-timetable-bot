@@ -35,7 +35,7 @@ from schedule_rules import compute_offline_cycle_day, compute_odd_even_day, comp
 from school_days import CalendarWindow, parse_flexible_date
 from ssrf_guard import safe_fetch_text, validate_public_https_url
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = BASE_DIR / "examples" / "timetable.example.json"
 CACHE_PATH = BASE_DIR / ".calendar_cache.json"
 

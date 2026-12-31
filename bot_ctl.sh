@@ -152,7 +152,7 @@ case "$ACTION" in
     systemctl --user list-timers 'hk-timetable-*' --all --no-pager || true
     ;;
   refresh-directory)
-    "$VENV_PY" "$APP_DIR/scan_hk_schools.py" --workers 4
+    "$VENV_PY" "$APP_DIR/src/scan_hk_schools.py" --workers 4
     ;;
   start)
     run_check
@@ -184,7 +184,7 @@ case "$ACTION" in
     ;;
   backup)
     lock_perms
-    "$VENV_PY" db.py backup
+    "$VENV_PY" "$APP_DIR/src/db.py" backup
     ;;
   *)
     echo "Usage: ./bot_ctl.sh {check|install-service|install-timers|timers-status|start|stop|restart|status|logs|backup|refresh-directory}"

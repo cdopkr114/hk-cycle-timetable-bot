@@ -18,7 +18,7 @@ def _imports(path):
 class ModuleDependencies(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        root = Path(__file__).resolve().parents[1]
+        root = Path(__file__).resolve().parents[1] / "src"
         cls.dependencies = {p.stem: set(_imports(p)) for p in root.glob("*.py")}
 
     def test_application_modules_have_no_import_cycle(self):

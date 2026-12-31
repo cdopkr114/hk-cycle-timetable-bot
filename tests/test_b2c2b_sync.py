@@ -152,7 +152,7 @@ class TestB2C2BSync(unittest.TestCase):
             "i18n.py",
         ]
         for fname in core_files:
-            src = (REPO_ROOT / fname).read_text(encoding="utf-8")
+            src = (REPO_ROOT / "src" / fname).read_text(encoding="utf-8")
             tree = ast.parse(src, filename=fname)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):

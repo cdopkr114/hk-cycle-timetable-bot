@@ -24,7 +24,7 @@ def rotate_log_file_if_needed(
     max_bytes: int = LOG_MAX_BYTES,
 ) -> bool:
     """Copy oversized bot.log to bot.log.1 and truncate in-place (with symlink guard and 0600 perms)."""
-    target = Path(log_path) if log_path is not None else (Path(__file__).resolve().parent / "bot.log")
+    target = Path(log_path) if log_path is not None else (Path(__file__).resolve().parents[1] / "bot.log")
     try:
         if target.is_symlink() or not target.exists() or target.stat().st_size <= max_bytes:
             return False

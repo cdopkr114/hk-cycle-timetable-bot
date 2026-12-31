@@ -32,7 +32,7 @@ from ics_utils import make_school_key
 from schedule_engine import discover_school_ics, get_local_now
 from ssrf_guard import FetchBlockedError, SSRFBlockedError, safe_fetch_text
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parents[1]
 OPT_OUT_PATH = BASE_DIR / "opt_out_hosts.json"
 GENERIC_HK_HOLIDAY_TOKEN = "holiday%40group.v.calendar.google.com"
 

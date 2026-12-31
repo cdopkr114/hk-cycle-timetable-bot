@@ -21,8 +21,9 @@ class ServiceScriptTests(unittest.TestCase):
         self.app = self.root / "HKTT 100% & demo"
         self.app.mkdir()
         shutil.copy(ROOT / "bot_ctl.sh", self.app)
-        shutil.copy(ROOT / "db.py", self.app)
-        shutil.copy(ROOT / "i18n.py", self.app)
+        (self.app / "src").mkdir()
+        shutil.copy(ROOT / "src" / "db.py", self.app / "src")
+        shutil.copy(ROOT / "src" / "i18n.py", self.app / "src")
         shutil.copytree(ROOT / "deploy", self.app / "deploy")
         bindir = self.app / ".venv/bin"
         bindir.mkdir(parents=True)
@@ -69,7 +70,7 @@ class ServiceScriptTests(unittest.TestCase):
         self.assertNotIn("After=default.target", unit)
         self.assertNotIn("/path/to/", unit)
         path = str(self.app).replace("%", "%%")
-        self.assertIn(f'ExecStart="{path}/.venv/bin/python" "{path}/bot.py"', unit)
+        self.assertIn(f'ExecStart="{path}/.venv/bin/python" "{path}/src/bot.py"', unit)
 
     def test_backup_from_custom_working_directory(self):
         self.run_script("backup")

@@ -53,10 +53,10 @@ db → _db_schools、_db_profiles、_db_classes → _db_core
 
 ## 回归检查
 
-- `tests/test_module_dependencies.py` 遍历项目根目录 Python 模块的导入语句，含回调内的导入。它检查循环依赖、展示层直接访问数据库以及核心服务反向依赖界面的情况。
+- `tests/test_module_dependencies.py` 遍历 `src/` 下的应用 Python 模块导入语句，含回调内的导入。它检查循环依赖、展示层直接访问数据库以及核心服务反向依赖界面的情况。
 - `tests/test_setup_navigation.py` 检查主页返回、课表菜单、语言和用户上下文。
 - `tests/test_storage_composition.py` 在一次事务中写入学校、用户和班别，主动中断，确认所有写入一起回滚且下一次写入正常。
-- 使用 `python -m unittest discover -s tests` 在 Python 3.11、3.12 分别验收。覆盖率属于主进程语句覆盖率，独立备份子进程由运维脚本测试直接验证。
+- 使用 `python -m unittest discover -s tests -t .` 在 Python 3.11、3.12 分别验收。覆盖率属于主进程语句覆盖率，独立备份子进程由运维脚本测试直接验证。
 
 ## 设置与服务边界
 

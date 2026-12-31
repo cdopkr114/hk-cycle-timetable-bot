@@ -252,8 +252,10 @@ class Round6UltraIcsCalOpsTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         app = Path(tmp.name) / "app"
         app.mkdir()
-        for name in ("bot_ctl.sh", "db.py", "i18n.py"):
-            shutil.copy(ROOT / name, app)
+        shutil.copy(ROOT / "bot_ctl.sh", app)
+        (app / "src").mkdir()
+        for name in ("db.py", "i18n.py"):
+            shutil.copy(ROOT / "src" / name, app / "src")
         bindir = app / ".venv/bin"
         bindir.mkdir(parents=True)
         py = bindir / "python"

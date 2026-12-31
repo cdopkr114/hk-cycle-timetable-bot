@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_DB_PATH = BASE_DIR / "data" / "timetable.db"
 _BACKUP_NAME_RE = re.compile(r"timetable-[0-9]{8}-[0-9]{6}(?:-[0-9]{6}(?:-[0-9]+)?)?\.db")
 

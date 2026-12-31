@@ -5,7 +5,7 @@ Description=HK Cycle Timetable Bot (Discord + SQLite Single-Process Service)
 Type=simple
 WorkingDirectory=/path/to/hk-cycle-timetable-bot
 Environment=PYTHONUNBUFFERED=1
-ExecStart="/path/to/hk-cycle-timetable-bot/.venv/bin/python" "/path/to/hk-cycle-timetable-bot/bot.py"
+ExecStart="/path/to/hk-cycle-timetable-bot/.venv/bin/python" "/path/to/hk-cycle-timetable-bot/src/bot.py"
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15

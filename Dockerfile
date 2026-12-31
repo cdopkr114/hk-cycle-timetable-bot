@@ -19,4 +19,4 @@ USER botuser
 
 STOPSIGNAL SIGTERM
 
-CMD ["python", "bot.py"]
+CMD ["python", "src/bot.py"]
