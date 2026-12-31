@@ -15,7 +15,9 @@ BREAK_BANNER_RE = re.compile(
     re.I,
 )
 NON_LESSON_RE = re.compile(
-    r"\b(?:break|recess|lunch|morning\s*assembly|assembly|form\s*period)\b|小息|午膳|午飯|午饭|早會|早会",
+    r"\b(?:break|recess|lunch|morning\s*assembly|assembly|form\s*period|"
+    r"class\s*(?:teacher\s*)?period|homeroom|roll\s*call|morning\s*reading)\b|"
+    r"小息|小休|午膳|午飯|午饭|午休|早會|早会|班主任(?:[課课節节]|時段|时段|時間|时间)?|早讀|早读",
     re.I,
 )
 

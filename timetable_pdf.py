@@ -10,7 +10,7 @@ from typing import Any
 
 from hk_holidays import DEFAULT_SUBJECTS
 from timetable_bells import (
-    BREAK_BANNER_RE, NON_LESSON_RE, _infer_grid_bell, _parse_period_range_and_time,
+    BREAK_BANNER_RE, NON_LESSON_RE, _FULLWIDTH_TRANS, _infer_grid_bell, _parse_period_range_and_time,
     _split_time_range_minutes, normalize_time_range, parse_period_and_time,
 )
 from timetable_cells import _parse_elective_legend_table, _parse_lesson_cell
@@ -249,6 +249,47 @@ def _period_hints(table: _Table, day_col_map: dict[int, int], hdr_idx: int) -> t
     return table_has_explicit_periods, typical_dur
 
 
+_TIME_STRIP_RE = re.compile(
+    r"(?:上午|下午)?\s*\d{1,2}[:.]\d{2}\s*(?:a\.?m\.?|p\.?m\.?)?"
+    r"(?:\s*(?:[-~至到]|to)?\s*(?:上午|下午)?\s*\d{1,2}[:.]\d{2}\s*(?:a\.?m\.?|p\.?m\.?)?)?",
+    re.I,
+)
+_ZERO_PERIOD_MARKER_RE = re.compile(
+    r"^(?:(?:P|Period|第)\s*(?:0|零)\s*[節节]?|0\s*[節节]?)(?!\s*[-/]\s*\d)(?:\b|[\s:：]|$)",
+    re.I,
+)
+
+
+def _is_uniform_banner_cells(cell_map: dict[int, str]) -> bool:
+    if not cell_map:
+        return True
+    normalized = {re.sub(r"\s+", " ", txt).strip().lower() for txt in cell_map.values() if txt.strip()}
+    return len(normalized) <= 1
+
+
+def _is_zero_period_banner(meta_text: str, cell_map: dict[int, str], next_p: int) -> bool:
+    norm_meta = (meta_text or "").translate(_FULLWIDTH_TRANS).strip()
+    no_time = _TIME_STRIP_RE.sub(" ", norm_meta).strip().rstrip(":：").strip()
+    if not _ZERO_PERIOD_MARKER_RE.match(no_time):
+        return False
+    if NON_LESSON_RE.search(norm_meta):
+        return True
+    if not cell_map or all(NON_LESSON_RE.search(c) for c in cell_map.values()):
+        return True
+    return next_p == 1 and _is_uniform_banner_cells(cell_map)
+
+
+def _has_explicit_period_ahead(rows: list[list[str | None]], first_day_col: int, target_p: int) -> bool:
+    for future_row in rows:
+        if not future_row or not any(str(c or "").strip() for c in future_row):
+            continue
+        future_meta = "\n".join(str(c).strip() for c in future_row[:first_day_col] if c)
+        fp, _, _, f_bad = _parse_period_range_and_time(future_meta)
+        if not f_bad and fp == target_p:
+            return True
+    return False
+
+
 def _stitch_rows(
     main_grid_tables: list[_GridTable], strict_periods: bool, warnings: list[str],
 ) -> tuple[list[_StitchedRow], dict[str, str], set[str]]:
@@ -264,7 +305,7 @@ def _stitch_rows(
         last_raw_meta = ""
         can_stitch = False
         table_has_explicit_periods, typical_dur = _period_hints(table, day_col_map, hdr_idx)
-        for row in table[hdr_idx + 1:]:
+        for row_idx, row in enumerate(table[hdr_idx + 1:], start=hdr_idx + 1):
             if not row or not any(str(c or "").strip() for c in row):
                 continue
             if row == table[hdr_idx]:
@@ -272,7 +313,14 @@ def _stitch_rows(
                 continue
             meta_text = "\n".join(str(c).strip() for c in row[:first_day_col] if c)
             p_num, p_end, p_time, bad_explicit_p = _parse_period_range_and_time(meta_text)
+            cell_map = {
+                day: str(row[col]).strip() for col, day in day_col_map.items()
+                if col < len(row) and row[col] and str(row[col]).strip()
+            }
             if bad_explicit_p:
+                if _is_zero_period_banner(meta_text, cell_map, next_p):
+                    can_stitch = False
+                    continue
                 if strict_periods:
                     raise _TableError(f"PDF 課表出現無效節次編號（`{meta_text[:30]}`），僅支援 1–16 節。")
                 warnings.append(f"已略過無效節次編號行（`{meta_text[:30]}`），請核對課表。")
@@ -281,16 +329,12 @@ def _stitch_rows(
             if p_num is None and NON_LESSON_RE.search(meta_text):
                 can_stitch = False
                 continue
-            cell_map = {
-                day: str(row[col]).strip() for col, day in day_col_map.items()
-                if col < len(row) and row[col] and str(row[col]).strip()
-            }
             if p_num is None and cell_map and all(NON_LESSON_RE.search(c) for c in cell_map.values()):
                 can_stitch = False
                 continue
 
             if p_num is None and (p_time or first_day_col == 0):
-                # Skip unlabelled recess/lunch break rows without disturbing genuine free-period slots
+                # Skip unlabelled recess/lunch/homeroom banner rows without disturbing genuine lessons
                 if not cell_map:
                     is_break_row = table_has_explicit_periods
                     if not is_break_row and p_time:
@@ -304,6 +348,13 @@ def _stitch_rows(
                     if is_break_row:
                         can_stitch = False
                         continue
+                elif (
+                    table_has_explicit_periods
+                    and _is_uniform_banner_cells(cell_map)
+                    and _has_explicit_period_ahead(table[row_idx + 1:], first_day_col, next_p)
+                ):
+                    can_stitch = False
+                    continue
                 # The same time range may reappear on a repeated or overlapping page.
                 p_num = next((int(p) for p, t in regular_periods.items() if p_time and t == p_time), next_p)
                 p_end = p_num

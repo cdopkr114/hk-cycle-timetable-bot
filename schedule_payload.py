@@ -5,7 +5,7 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Any
 from school_days import CalendarWindow, _safe_parse_date
-from models import ConfiguredSchedule
+from models import ConfiguredSchedule, DayInfo
 from hk_holidays import resolve_day_tip
 from cycle_labels import ROMAN_PATTERN, chinese_day_number, LETTER_DAY_MAP, ROMAN_DAY_MAP
 from i18n import normalize_lang, tr
@@ -122,12 +122,12 @@ def _cycle_payload(
     }
 
 
-def _date_payload(
-    config: dict[str, Any], cal: dict[str, Any], target: date, current: datetime, mode_key: str,
-    prefix: str, lang: str, sync_banner: dict[str, Any] | None,
-) -> ConfiguredSchedule:
-    info = get_day_info(config, target, cal=cal)
-    live_status = compute_live_lesson_status(
+def _live_status_for_day(
+    info: DayInfo, config: dict[str, Any], current: datetime, lang: str,
+) -> dict[str, Any] | None:
+    if info.get("is_compressed") and not info.get("compressed_times_set"):
+        return None
+    return compute_live_lesson_status(
         info.get("lessons") or [],
         info["date"],
         current,
@@ -135,6 +135,14 @@ def _date_payload(
         homeroom=(config.get("student") or {}).get("homeroom", ""),
         lang=lang,
     )
+
+
+def _date_payload(
+    config: dict[str, Any], cal: dict[str, Any], target: date, current: datetime, mode_key: str,
+    prefix: str, lang: str, sync_banner: dict[str, Any] | None,
+) -> ConfiguredSchedule:
+    info = get_day_info(config, target, cal=cal)
+    live_status = _live_status_for_day(info, config, current, lang)
     return {
         "kind": "single",
         "mode": mode_key,
@@ -240,14 +248,7 @@ def _build_payload_with_cal(
         return _date_payload(config, cal, today + timedelta(days=offset), current, mode_key, prefix, lang, sync_banner)
 
     res = find_next_school_day(config, now_dt=current, cal=cal)
-    live_status = compute_live_lesson_status(
-        res["info"].get("lessons") or [],
-        res["info"]["date"],
-        current,
-        subjects_cfg=config.get("subjects"),
-        homeroom=(config.get("student") or {}).get("homeroom", ""),
-        lang=lang,
-    )
+    live_status = _live_status_for_day(res["info"], config, current, lang)
     if res["is_today_ongoing"]:
         ls_state = (live_status or {}).get("state")
         if ls_state == "before":

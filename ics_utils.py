@@ -46,6 +46,7 @@ HOLIDAY_KEYWORDS = (
     "boxing day",
     "new year's day",
     "new year day",
+    "the first day of january",
     "lunar new year",
     "good friday",
     "easter monday",
@@ -53,18 +54,64 @@ HOLIDAY_KEYWORDS = (
     "ching ming",
     "labour day",
     "staff development",
+    "teacher development",
+    "teachers' development",
+    "teacher's development",
+    "teachers development",
     "birthday of the buddha",
     "tuen ng",
     "establishment day",
     "chung yeung",
     "national day",
+    "元旦",
+    "一月一日",
+    "農曆年初一",
+    "农历年初一",
+    "農曆年初二",
+    "农历年初二",
+    "農曆年初三",
+    "农历年初三",
+    "農曆年初四",
+    "农历年初四",
+    "耶穌受難節",
+    "耶稣受难节",
+    "復活節星期一",
+    "复活节星期一",
+    "清明節",
+    "清明节",
+    "勞動節",
+    "劳动节",
+    "佛誕",
+    "佛诞",
+    "端午節",
+    "端午节",
+    "香港特別行政區成立紀念日",
+    "香港特别行政区成立纪念日",
+    "回歸紀念日",
+    "回归纪念日",
+    "國慶日",
+    "国庆日",
+    "重陽節",
+    "重阳节",
+    "聖誕節",
+    "圣诞节",
+    "聖誕節後第一個周日",
+    "圣诞节后第一个周日",
+    "聖誕節後第一個週日",
     "中秋節翌日",
     "中秋节翌日",
     "假期",
     "放假",
     "公眾假期",
+    "公众假期",
     "教師發展日",
+    "教师发展日",
+    "教師專業發展日",
+    "教师专业发展日",
+    "教職員發展日",
+    "教职员发展日",
     "補假",
+    "补假",
 )
 
 _HOLIDAY_KEYWORD_RE = re.compile(
@@ -75,27 +122,35 @@ _HOLIDAY_KEYWORD_RE = re.compile(
 _NON_HOLIDAY_SCHOOL_EVENT_RE = re.compile(
     r"\b(?:party|mass|service|assembly|celebration|fair|ceremony|concert|carnival|eve|rehearsal|competition"
     r"|no\s+school\s+uniform|dress\s+casual|casual\s+wear|homework|assignment|submission|briefing|results?|release)\b"
-    r"|聯歡|联欢|崇拜|早會|早会|典禮|典礼|慶祝|庆祝|晚會|晚会|嘉年華|嘉年华|花市|升旗|便服日|功課|功课|作業|作业",
+    r"|聯歡|联欢|崇拜|早會|早会|典禮|典礼|慶祝|庆祝|晚會|晚会|嘉年華|嘉年华|花市|升旗|便服日|功課|功课|作業|作业"
+    r"|前夕|預演|预演|彩排|比賽|比赛",
     re.I,
 )
 
 _NON_HOLIDAY_FALSE_POSITIVE_RE = re.compile(
     r"假期[後后]\s*(?:復課|复课|開課|开课|返校)|(?:復課|复课)日|\b(?:return to school|classes resume)\s+after\b|"
+    r"(?<!no )\bnormal (?:classes|lessons)\b|照常上課|照常上课|"
     r"\bno\s+school\s+uniform\b|\bholiday\s+(?:homework|assignment|assignments|reading|pack|booklet|revision|project|work)\b",
     re.I,
 )
 
 _NON_EXAM_FALSE_POSITIVE_RE = re.compile(
     r"\b(?:dental|medical|physical|eye)\s+exam(?:ination)?s?\b|(?<!no )\bnormal (?:classes|lessons)\b|照常上課|照常上课|"
-    r"\b(?:re-?)?exam(?:ination)?s?\s*(?:results?|release|briefing|talk|orientation|info(?:rmation)?|timetable|schedule|paper\s*check(?:ing)?|review|checking)\b"
-    r"|放榜|成績公佈|成绩公布|派卷|對卷|对卷|試前簡介|试前简介|考試簡介|考试简介|考試時間表|考试时间表",
+    r"\b(?:(?:re-?)?exam(?:ination)?s?|uniform\s+tests?|mid-?term\s+tests?|term\s+tests?)\s*"
+    r"(?:results?|release|briefing|talk|orientation|info(?:rmation)?|timetable|schedule|paper\s*check(?:ing)?|review|checking)\b"
+    r"|放榜|成績公佈|成绩公布|派卷|對卷|对卷|試前簡介|试前简介|考試簡介|考试简介|考試時間表|考试时间表"
+    r"|統測時間表|统测时间表|統一測驗時間表|统一测验时间表|測驗時間表|测验时间表|測驗範圍|测验范围",
     re.I,
 )
 
 _EXPLICIT_HOLIDAY_RE = re.compile(
     r"\b(?:holidays?|vacation|(?:summer|winter|spring|autumn|term|easter|christmas|new year|school)\s+break"
-    r"|day\s+after|day\s+following|no\s+school(?!\s+uniform)|school\s+(?:closed|closure|off)|classes\s+suspended|staff\s+development)\b"
-    r"|假期|放假|補假|补假|公眾假期|公众假期|教師發展日|教师发展日|停課|停课",
+    r"|day\s+after|day\s+following|no\s+school(?!\s+uniform)|school\s+(?:closed|closure|off)|classes\s+suspended"
+    r"|staff\s+development|teacher(?:s'?|'s)?\s+(?:professional\s+)?development)\b"
+    r"|假期|放假|補假|补假|公眾假期|公众假期|停課|停课"
+    r"|教(?:師|师|職|职)(?:員|员)?(?:專業|专业)?(?:發展|发展)日"
+    r"|(?:中秋(?:節|节)?|家長日|家长日|陸運會|陆运会|水運會|水运会|運動會|运动会|開放日|开放日|校慶|校庆"
+    r"|學?習慶祝會|学习庆祝会|耶穌受難節|耶稣受难节|佛誕|佛诞|重陽節|重阳节|聖誕節|圣诞节)翌日",
     re.I,
 )
 
@@ -114,9 +169,17 @@ EXAM_KEYWORDS = (
     "考试",
     "統測",
     "统测",
+    "統一測驗",
+    "统一测验",
     "測驗週",
+    "測驗周",
+    "测验週",
+    "测验周",
 )
-_EXAM_WORD_RE = re.compile(r"\b(?:re-?)?exam(?:ination)?s?\b|\bmid-?term\s+test\b|\bterm\s+test\b", re.I)
+_EXAM_WORD_RE = re.compile(
+    r"\b(?:re-?)?exam(?:ination)?s?\b|\buniform\s+tests?\b|\bmid-?term\s+test\b|\bterm\s+test\b",
+    re.I,
+)
 _MULTI_CYCLE_RANGE_RE = re.compile(
     r"\bday\s*(?:"
     r"(?:[1-9]|1[0-4])\s*(?:[-–—~]|to|至)\s*(?:day\s*)?(?:[1-9]|1[0-4])(?!\s*[:/])|"

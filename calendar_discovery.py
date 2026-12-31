@@ -59,85 +59,99 @@ def discover_school_ics(
             raise FetchBlockedError("timeout", "連線逾時，請稍後再試。")
         return fetch(page_url, timeout=timeout, max_bytes=MAX_ICS_BYTES, is_excluded=is_excluded)
 
-    try:
-        res = _fetch_page(url)
-    except (SSRFBlockedError, FetchBlockedError) as first_err:
-        err_msg = str(first_err)
-        can_try_www = (
-            isinstance(first_err, FetchBlockedError) and first_err.reason_code in ("network_error", "timeout", "http_error")
-        ) or ("無法解析網域" in err_msg)
-        www_url = _build_www_fallback_url(url) if can_try_www else None
-        if not www_url:
-            raise
-        try:
-            res = _fetch_page(www_url)
-        except SSRFBlockedError as second_err:
-            if "無法解析網域" in str(second_err):
-                orig_host = urllib.parse.urlsplit(url).hostname or url
-                raise SSRFBlockedError(
-                    f"無法解析網域 `{orig_host}`（已自動嘗試 `www.{orig_host}`），請檢查網址是否拼寫正確。"
-                ) from second_err
-            raise
-        except FetchBlockedError:
-            raise first_err from None
-
-    final_url = res.final_url
-    body = res.body
-
-    # Case 1: URL directly returned an iCalendar feed
-    if "BEGIN:VCALENDAR" in body[:2000].upper():
-        return _direct_feed(body, final_url, include_partial)
-
     def candidates_for(page_url: str, text: str) -> list[str]:
         return _ics_extract_candidate_ics_urls(page_url, text, validator=validate)
 
-    candidates = candidates_for(final_url, body)
-    calendar_pdfs = _find_calendar_pdf_links(final_url, body, on_calendar_subpage=False, limit=2)
+    direct_candidates = candidates_for(url, "")
+    calendar_pdfs: list[str] = []
     found_calendar_subpages: list[str] = []
 
-    def _scan_promising_scripts(page_u: str, page_html: str, limit: int) -> None:
-        for abs_js in _filter_promising_script_urls(page_u, page_html, limit=limit):
-            if len(candidates) >= 2:
-                break
-            js_to = _remaining_timeout(4)
-            if js_to is None:
-                break
+    if direct_candidates:
+        if is_excluded and is_excluded(url):
+            raise FetchBlockedError("opt_out", "此網站已退出校曆目錄。")
+        validate(url, resolve_dns=False)
+        # Google Calendar share/embed links (?cid= / ?src=) often redirect unauthenticated
+        # requests to accounts.google.com; probe their derived public basic.ics feeds directly.
+        final_url = url
+        body = ""
+        candidates = list(direct_candidates)
+    else:
+        try:
+            res = _fetch_page(url)
+        except (SSRFBlockedError, FetchBlockedError) as first_err:
+            err_msg = str(first_err)
+            can_try_www = (
+                isinstance(first_err, FetchBlockedError) and first_err.reason_code in ("network_error", "timeout", "http_error")
+            ) or ("無法解析網域" in err_msg)
+            www_url = _build_www_fallback_url(url) if can_try_www else None
+            if not www_url:
+                raise
             try:
-                js_res = fetch(abs_js, timeout=js_to, is_excluded=is_excluded)
-                for c in candidates_for(js_res.final_url, js_res.body):
+                res = _fetch_page(www_url)
+            except SSRFBlockedError as second_err:
+                if "無法解析網域" in str(second_err):
+                    orig_host = urllib.parse.urlsplit(url).hostname or url
+                    raise SSRFBlockedError(
+                        f"無法解析網域 `{orig_host}`（已自動嘗試 `www.{orig_host}`），請檢查網址是否拼寫正確。"
+                    ) from second_err
+                raise
+            except FetchBlockedError:
+                raise first_err from None
+
+        final_url = res.final_url
+        body = res.body
+
+        # Case 1: URL directly returned an iCalendar feed
+        if "BEGIN:VCALENDAR" in body[:2000].upper():
+            return _direct_feed(body, final_url, include_partial)
+
+        candidates = candidates_for(final_url, body)
+        calendar_pdfs = _find_calendar_pdf_links(final_url, body, on_calendar_subpage=False, limit=2)
+        found_calendar_subpages = []
+
+        def _scan_promising_scripts(page_u: str, page_html: str, limit: int) -> None:
+            for abs_js in _filter_promising_script_urls(page_u, page_html, limit=limit):
+                if len(candidates) >= 2:
+                    break
+                js_to = _remaining_timeout(4)
+                if js_to is None:
+                    break
+                try:
+                    js_res = fetch(abs_js, timeout=js_to, is_excluded=is_excluded)
+                    for c in candidates_for(js_res.final_url, js_res.body):
+                        if c not in candidates:
+                            candidates.append(c)
+                except Exception:
+                    continue
+
+        # Scan up to 4 promising same-origin external JS files (skipping jQuery/Bootstrap/vendor bundles)
+        if len(candidates) < 2:
+            _scan_promising_scripts(final_url, body, limit=4)
+
+        # If user pasted a school homepage, follow up to 2 same-origin "School Calendar / 校曆表" subpages
+        if not candidates:
+            for sub_url in _find_same_origin_calendar_subpages(final_url, body, limit=2):
+                sub_to = _remaining_timeout(5)
+                if sub_to is None:
+                    break
+                try:
+                    sub_res = fetch(sub_url, timeout=sub_to, is_excluded=is_excluded)
+                except Exception:
+                    continue
+                if sub_res.final_url not in found_calendar_subpages:
+                    found_calendar_subpages.append(sub_res.final_url)
+                for c in candidates_for(sub_res.final_url, sub_res.body):
                     if c not in candidates:
                         candidates.append(c)
-            except Exception:
-                continue
-
-    # Scan up to 4 promising same-origin external JS files (skipping jQuery/Bootstrap/vendor bundles)
-    if len(candidates) < 2:
-        _scan_promising_scripts(final_url, body, limit=4)
-
-    # If user pasted a school homepage, follow up to 2 same-origin "School Calendar / 校曆表" subpages
-    if not candidates:
-        for sub_url in _find_same_origin_calendar_subpages(final_url, body, limit=2):
-            sub_to = _remaining_timeout(5)
-            if sub_to is None:
-                break
-            try:
-                sub_res = fetch(sub_url, timeout=sub_to, is_excluded=is_excluded)
-            except Exception:
-                continue
-            if sub_res.final_url not in found_calendar_subpages:
-                found_calendar_subpages.append(sub_res.final_url)
-            for c in candidates_for(sub_res.final_url, sub_res.body):
-                if c not in candidates:
-                    candidates.append(c)
-            for pdf_u in _find_calendar_pdf_links(sub_res.final_url, sub_res.body, on_calendar_subpage=True, limit=2):
-                if pdf_u not in calendar_pdfs:
-                    calendar_pdfs.append(pdf_u)
-            if not candidates:
-                _scan_promising_scripts(sub_res.final_url, sub_res.body, limit=2)
-            if candidates:
-                final_url = sub_res.final_url
-                body = sub_res.body
-                break
+                for pdf_u in _find_calendar_pdf_links(sub_res.final_url, sub_res.body, on_calendar_subpage=True, limit=2):
+                    if pdf_u not in calendar_pdfs:
+                        calendar_pdfs.append(pdf_u)
+                if not candidates:
+                    _scan_promising_scripts(sub_res.final_url, sub_res.body, limit=2)
+                if candidates:
+                    final_url = sub_res.final_url
+                    body = sub_res.body
+                    break
 
     if not candidates:
         if calendar_pdfs:
