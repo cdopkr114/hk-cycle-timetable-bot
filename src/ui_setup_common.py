@@ -14,7 +14,6 @@ import os
 import re
 import secrets
 import traceback
-import urllib.parse
 from collections.abc import Awaitable, Callable
 from collections import deque
 from dataclasses import dataclass
@@ -28,6 +27,7 @@ from db import CooldownManager, TimetableDB
 from profile_guard import StaleProfileError, current_profile, editor_context, timetable_revision
 from i18n import normalize_lang, to_zh_hans, tr
 from ui_embeds import build_setup_dashboard_embed
+from ui_links import safe_link_url as _sanitize_share_url
 
 _UI_LOGGER = logging.getLogger(__name__)
 
@@ -168,30 +168,6 @@ async def edit_or_send_modal_response(
         await interaction.followup.send(**kwargs)
     else:
         await interaction.response.send_message(**kwargs)
-
-
-def _sanitize_share_url(raw_url: str, *, max_length: int = 512) -> str:
-    """Return a Discord-safe https:// URL within Discord's 512-char button URL ceiling, or '' if invalid."""
-    s = (raw_url or "").strip()
-    if not s or len(s) > max_length or any(ch.isspace() or ord(ch) < 32 for ch in s):
-        return ""
-    if "://" not in s and "." in s:
-        s = "https://" + s
-        if len(s) > max_length:
-            return ""
-    try:
-        parsed = urllib.parse.urlsplit(s)
-    except ValueError:
-        return ""
-    if (
-        parsed.scheme.lower() == "https"
-        and parsed.netloc
-        and parsed.username is None
-        and parsed.password is None
-        and "." in (parsed.hostname or "")
-    ):
-        return s
-    return ""
 
 
 def build_bot_share_links(client_id: str | int | None = None) -> dict[str, str]:

@@ -22,6 +22,7 @@ from hk_holidays import is_pe_subject, lookup_subject_meta
 from i18n import LANGUAGE_LABELS, normalize_lang, to_zh_hans, tr
 from calendar_rules import format_date_spans
 from lesson_status import compact_lesson_chain
+from ui_links import policy_url
 
 
 def _clamp(text: str, limit: int) -> str:
@@ -1091,14 +1092,20 @@ def build_setup_dashboard_embed(
             "💡 Tap any category button below to update your setup or switch language!",
         )
 
+    # Keep both links intact on first use and after the profile is configured.
+    privacy = tr(lang, "私隱政策", "Privacy policy", "隐私政策")
+    terms = tr(lang, "使用條款", "Terms of service", "使用条款")
+    privacy_url = policy_url("PRIVACY_POLICY_URL", "PRIVACY.md")
+    terms_url = policy_url("TERMS_OF_SERVICE_URL", "TERMS.md")
+    links = f"\n\n[{privacy}]({privacy_url}) · [{terms}]({terms_url})"
     embed = discord.Embed(
         title=tr(lang, "📱 香港中小學課表機器人 — 20 秒手機設定精靈", "📱 HK School Timetable Bot — 20s Setup Wizard"),
         description=_clamp(
             tr(lang, "所有設定均只對你自己可見（不會洗版群組）！\n\n", "Private setup panel — only visible to you!\n\n")
             + "\n".join(lines)
             + f"\n\n{hint_line}",
-            3500,
-        ),
+            3500 - len(links),
+        ) + links,
         color=0x22C55E if (has_school and has_timetable and not pending) else 0x5865F2,
     )
     embed.set_footer(

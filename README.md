@@ -46,7 +46,11 @@ umask 077
 chmod 600 .env
 ```
 
-用編輯器在 `.env` 填寫 `DISCORD_BOT_TOKEN`。一般部署將 `DEV_GUILD_ID` 留空。下列方式選一種運行，每個資料庫只啟動一個機器人程序。
+用編輯器在 `.env` 填寫 `DISCORD_BOT_TOKEN`。一般部署將 `DEV_GUILD_ID` 留空。
+
+`/setup` 首頁預設連到本項目的[私隱政策](PRIVACY.md)和[使用條款](TERMS.md)。如自行營運，請按實際資料處理方式撰寫文件，把兩個公開 HTTPS 網址填入 `PRIVACY_POLICY_URL` 和 `TERMS_OF_SERVICE_URL`，並另行在 [Discord Developer Portal](https://discord.com/developers/applications) 設定。修改 `.env` 只會更新機器人內的連結。
+
+下列方式選一種運行，每個資料庫只啟動一個機器人程序。
 
 ### Python
 

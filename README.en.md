@@ -46,7 +46,11 @@ umask 077
 chmod 600 .env
 ```
 
-Set `DISCORD_BOT_TOKEN` in `.env` with an editor. Leave `DEV_GUILD_ID` empty for global commands. Choose one method below and run one bot process per database.
+Set `DISCORD_BOT_TOKEN` in `.env` with an editor. Leave `DEV_GUILD_ID` empty for global commands.
+
+`/setup` links to the project's [privacy policy](PRIVACY.md) and [terms of service](TERMS.md) by default. For your own instance, publish documents that describe your practices. Set `PRIVACY_POLICY_URL` and `TERMS_OF_SERVICE_URL` to their public HTTPS addresses. Enter the same links separately in the [Discord Developer Portal](https://discord.com/developers/applications). Changes to `.env` affect only the in-app links.
+
+Choose one method below and run one bot process per database.
 
 ### Python
 
