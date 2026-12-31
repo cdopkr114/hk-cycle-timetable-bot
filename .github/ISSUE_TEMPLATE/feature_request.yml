@@ -3,6 +3,9 @@ description: Suggest a new feature or UX improvement for HK Cycle Timetable Bot
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: This form is public. Use fictional examples and omit real timetables, IDs and invitation links. 請使用虛構例子，勿貼上個人資料或分享碼。
   - type: textarea
     id: problem
     attributes:

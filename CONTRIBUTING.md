@@ -12,19 +12,23 @@ cd hk-cycle-timetable-bot
 
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-
-cp .env.example .env
-# Edit .env with a development DISCORD_BOT_TOKEN and optional DEV_GUILD_ID
+python -m pip install -r requirements.txt -r requirements-dev.txt
+python -m pip check
 ```
+
+Tests use synthetic data and work without a bot token. For a live test, follow the [self-hosting guide](README.en.md#self-hosting) with a separate development application and an optional `DEV_GUILD_ID`. Keep your working database and backups outside any attachments.
 
 ## 2. Running Tests / 執行自動化測試
 
 Before opening a Pull Request, please ensure the full unit test and repository security hygiene suite passes:
 
 ```bash
+bash -n bot_ctl.sh
+python -m mypy
 python -m unittest discover -s tests -v
 ```
+
+CI runs the suite on Python 3.11 and 3.12. To report a security or privacy issue, use [the private reporting instructions](SECURITY.md). For a public bug report, include a minimal fictional timetable and what you expected to see.
 
 Please add or update unit tests in `tests/` whenever you fix a bug or introduce new parsing/calendar logic.
 

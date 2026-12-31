@@ -1,10 +1,10 @@
 # Terms of Service / 使用條款與公益免責說明
 
-*Last updated: 2026-12-14*
+*Last updated 2026-12-31*
 
 By installing or using **HK Cycle Timetable Bot** ("the Bot") in a Discord server or via Discord User Install, you agree to the following simple terms:
 
-## 1. Educational & Personal Use Only / 僅供個人學業與公益用途
+## 1. Purpose of the service / 服務用途
 
 - The Bot is a free, open-source, community-oriented timetable helper for Hong Kong primary and secondary school students.
 - The Bot is **not** affiliated with, endorsed by, or officially operated by the Hong Kong Education Bureau (EDB) or any individual school.
@@ -24,8 +24,8 @@ By installing or using **HK Cycle Timetable Bot** ("the Bot") in a Discord serve
 ## 4. School Webmaster Opt-Out / 學校網站管理員退出收錄說明
 
 - The Bot only fetches publicly accessible school calendar pages or `.ics` feeds with rate limits, strict timeouts, and a transparent `User-Agent` pointing to this repository.
-- If you are a school administrator or webmaster and prefer that your school's public website or `.ics` feed not be probed or listed in community-hosted directories, please open an issue on GitHub (using the School Calendar / Opt-Out template) and it will be promptly removed and excluded.
+- School administrators may request exclusion through the School Calendar / Opt-Out issue form using only public information. Independently hosted directories are managed by their own operators. Contact the relevant operator to remove an existing listing and exclude the host from future directory scans.
 
 ## 5. Open-Source License / 開源協議
 
-This software is provided **"AS IS"**, without warranty of any kind, under the [**MIT License**](LICENSE).
+These terms describe use of the bot service. The [MIT License](LICENSE) governs use, modification and distribution of the source code. The software is provided **"AS IS"**, without warranty.

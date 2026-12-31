@@ -34,10 +34,10 @@ class ConfirmDeleteView(_OneShotConfirmation):
     def __init__(self, db: TimetableDB, cooldowns: CooldownManager, user_id: str) -> None:
         super().__init__(db, cooldowns, user_id)
         self._revision = db.deletion_revision(self.user_id)
-        self.confirm_delete_btn.label = tr(self.lang, "⚠️ 確認徹底刪除我的全部資料", "⚠️ Permanently Delete All My Data")
+        self.confirm_delete_btn.label = tr(self.lang, "⚠️ 確認刪除個人資料", "⚠️ Delete My Profile")
         self.cancel_btn.label = tr(self.lang, "取消", "Cancel")
 
-    @discord.ui.button(label="⚠️ 確認徹底刪除我的全部資料", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="⚠️ 確認刪除個人資料", style=discord.ButtonStyle.danger)
     async def confirm_delete_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if not await self._claim(interaction):
             return
@@ -55,16 +55,16 @@ class ConfirmDeleteView(_OneShotConfirmation):
         await interaction.response.edit_message(
             content=tr(
                 lang,
-                "🗑️ **你的全部個人資料已從資料庫徹底清除！**\n"
+                "🗑️ **已從機器人的資料庫刪除你的個人資料。**\n"
                 f"- 已移除個人課表：`{stats['deleted_users']}` 筆\n"
                 f"- 已撤銷你建立的分享碼：`{stats['deleted_share_codes']}` 個{mc_line_zh}\n"
                 f"- 已清理孤立學校快取：`{stats['cleaned_orphan_schools']}` 間\n\n"
-                "隨時想重新使用，再敲 `/setup` 就好！",
-                "🗑️ **All your personal data has been permanently deleted!**\n"
+                "舊備份會按主機的保留設定輪替。輸入 `/setup` 可重新開始。",
+                "🗑️ **Your profile has been removed from the live database.**\n"
                 f"- Removed timetable profile: `{stats['deleted_users']}`\n"
                 f"- Revoked share codes: `{stats['deleted_share_codes']}`{mc_line_en}\n"
                 f"- Cleaned orphan school caches: `{stats['cleaned_orphan_schools']}`\n\n"
-                "Run `/setup` anytime if you want to start fresh!",
+                "Earlier backups expire on the host's rotation schedule. Use `/setup` to start fresh.",
             ),
             embed=None,
             view=None,
@@ -406,8 +406,12 @@ class MoreMenuView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=tr(
                 lang,
-                f"⚠️ **確定要刪除你在本機器人內的全部個人課表、校準與分享碼嗎？**（此操作無法復原）{warn_zh}\n個人課表備份不會還原校曆、校準、私訊設定或班別關係。",
-                f"⚠️ **Permanently delete all your timetable, calibration, and share-code data?** (Cannot be undone){warn_en}\nTimetable backups do not restore calendars, calibration, DMs or class relationships.",
+                f"⚠️ **確定刪除你的個人課表、校準和分享碼嗎？** 此操作無法復原。{warn_zh}\n"
+                "舊備份會保留至輪替。其他人已取得的副本會保留，仍有人使用的校曆會移除建立者 ID。\n"
+                "個人課表匯出檔不會還原校曆、校準、私訊設定或班別關係。",
+                f"⚠️ **Delete your profile, calibration and share codes?** This cannot be undone.{warn_en}\n"
+                "Earlier backups remain until rotation. Others keep their copies. Shared calendars still in use lose your creator ID.\n"
+                "Timetable exports do not restore calendars, calibration, DM settings or class relationships.",
             ),
             embed=None,
             view=self._open(ConfirmDeleteView, self.db, self.cooldowns, self.user_id),

@@ -1,10 +1,6 @@
-<div align="center">
-
 # 📅 HK Cycle Timetable Bot
 
-### B2C2B, Zero-PC, Trilingual Cycle Timetable Synchronization System for Hong Kong Schools
-
-*Managers configure the school calendar and base class timetable once via `/class`; students join with a `CLS-XXXXXX` code, keep personal electives and reminders, and automatically stay in sync with timetable changes and typhoon calibrations. Discord is the current delivery adapter over a decoupled Python + SQLite core.*
+A Discord timetable for Hong Kong primary and secondary schools. Run `/timetable` to see the next school day, lesson times and rooms. A class representative can publish updates while students keep their own electives, reminders and calendar adjustments.
 
 [![CI](https://github.com/cdopkr114/hk-cycle-timetable-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/cdopkr114/hk-cycle-timetable-bot/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -12,68 +8,77 @@
 [![SQLite](https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
-[**繁體中文 README**](README.md) · [**Privacy Policy**](PRIVACY.md) · [**Terms of Service**](TERMS.md) · [**Security**](SECURITY.md) · [**Contributing**](CONTRIBUTING.md)
+[繁體中文](README.md) · [Self-hosting](#self-hosting) · [Privacy and deletion](PRIVACY.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-</div>
+## Try it in Discord
 
----
+Use the install link from your operator or a classmate. Every instance has its own database. Redeem invitations on the bot that issued them.
 
-## Why This Project?
+1. **Try the demo.** From a new account, DM the bot `/setup`, choose **Timetable → Try Demo**, then run `/timetable`. The demo uses a [fictional Class 4A timetable](examples/timetable.example.json).
+2. **Load your timetable.** Paste a classmate's invitation into **Enter Code**. To set up your own, select the calendar first and upload a PDF or JSON timetable. Check double periods, electives and afternoon times after import.
+3. **Check a day.** The default view shows the next school day. You can also choose today, tomorrow, the next seven days, a date or a slot like `Day 5`. Review the private preview before confirming a public post.
 
-Most Hong Kong secondary schools run on a **Cycle Day system** (`Day 1–6`, `Day 1–7`, or `Day 1–8`) rather than a fixed Monday–Friday schedule. Whenever public holidays, typhoons (T8+), black rainstorm warnings, exam weeks, or compressed timetables happen, students have to cross-check calendars manually to figure out what cycle day tomorrow is, which elective room to go to, and whether to pack PE uniform.
+| Task | Where to start |
+| --- | --- |
+| Copy a classmate's timetable | Redeem an `HK-…` code in `/setup`. Later changes to the original stay separate. |
+| Follow class updates | Set up the calendar and lessons, then publish with `/class`. Students join with `CLS-…` and keep their timetables when they leave. |
+| Reuse a school calendar | Search the calendar library or adopt a `CAL-…` snapshot. |
+| Correct a cycle after a suspension | Use `/calibrate` to set the actual Day or Week A/B from a school notice. |
+| Get a reminder | Opt in through `/setup` and select a time from 20:00 to 22:30 HKT. The bot sends reminders for days with lessons. |
+| Invite someone to the bot | Use `/share` for install links. |
 
-**HK Cycle Timetable Bot** solves this with a mobile-first Discord experience requiring **zero PC setup** and **zero paid AI API costs**.
+## Calendars and files
 
-## Key Features
+- Choose a fixed Monday–Friday schedule, an offline cycle, alternating weeks, public school `.ics` feeds or calendar snapshots. New instances start without a populated school directory. For grade-specific closures, enter a recognizable class such as `4A` or `S.4B`. Unknown grades use the school-wide calendar.
+- The interface supports Traditional Chinese, Simplified Chinese and English. Configure regular and compressed bells, room overrides and daily reminders. Check official notices for examinations and weather closures.
+- Text-based PDFs are parsed on the host, up to **2 MiB and 3 pages**. Use JSON for scans or complex layouts. Remove names, student numbers and contact details before using any external conversion tool. The bot needs no AI credentials.
 
-- **Multi-Mode HK Calendar Engine**:
-  - **Live Public `.ics` Auto-Discovery**: Hardened SSRF-protected fetcher with 12-second discovery budget, supporting `Day 1–14`, Roman numerals (`I–XIV`), letter days (`A–H`), hybrid events-only `.ics`, and 300+ indexed HK schools directory.
-  - **Offline Cycle / Odd-Even / Fixed Weekly**: Built-in 2025–2028 Hong Kong statutory public holidays, editable school holidays/exams/compressed days, and dedicated Primary School fixed Mon–Fri mode.
-  - **Immutable School Calendar Snapshots (`CAL-XXXXXX`)**: Community-shared school calendars with weekday cross-validation against AI table hallucinations.
-- **Dual-Track Timetable Import (Zero AI Server Cost)**:
-  - **Direct PDF / JSON Upload** inside Discord modals via local `pdfplumber` parsing (supports standard, transposed, and borderless tables).
-  - **Copyable Prompt → Compact JSON**: Works with any free AI chat tool for screenshots, eClass, aSc, or Excel timetables.
-- **Full Trilingual UX**: Traditional Chinese (`zh-Hant`), Simplified Chinese (`zh-Hans`), and English (`en`) across embeds, modals, 120+ HK subject codes/packing reminders, and native Discord slash-command translations.
-- **B2C2B Managed Class Sync Console (`/class`)**: One manager sets up the calendar & timetable, publishes a versioned `CLS-XXXXXX` class, broadcasts timetable edits & class-wide typhoon calibrations, views anonymous aggregate deployment metrics (active students, avoided duplicate setups, sync pushes, query counts), rotates join codes, and exports/imports zero-PII `b2c2b_class_pack_v1` bundles. Students automatically sync while preserving personal electives, reminders, languages, and personal calibration overrides.
-- **Decoupled Core Architecture**: Pure-Python platform modules (`class_sync_service.py`, `schedule_engine.py`, `db.py`, `timetable_parser.py`, `calendar_parser.py`, `ics_utils.py`, `ssrf_guard.py`) contain zero `discord` imports so web/mobile adapters can be added without rewriting scheduling or sync logic.
-- **Classmate invitations** open from `/setup` → **More** → **Share Code**. Long-press the reply and choose **Copy Text** to send the personal install link, instructions and timetable code (`HK-XXXXXX`) together. Classmates can paste the entire invitation or just the code in `/setup` → **Share Code** (or **More** → **Redeem**). Use `/share` for the bot alone and `/class` for live class updates (`CLS-XXXXXX`).
-- **Lightweight Single-Process Footprint**: Pure Python + SQLite (WAL mode), using ~40–60 MB RAM.
+## Self-hosting
 
-## Quick Self-Hosting
-
-### Option 1: Local Python / `systemd`
+Use Python 3.11 or 3.12, or Docker Compose. Create an application and get its bot token using [Discord's setup guide](https://docs.discord.com/developers/quick-start/getting-started). Under Installation, select `applications.commands` for User Install and both `bot` and `applications.commands` for Guild Install. Leave privileged intents off, omit Administrator and leave the Interactions Endpoint URL blank for Gateway delivery.
 
 ```bash
 git clone https://github.com/cdopkr114/hk-cycle-timetable-bot.git
 cd hk-cycle-timetable-bot
+umask 077
+[ -e .env ] || cp .env.example .env
+chmod 600 .env
+```
+
+Set `DISCORD_BOT_TOKEN` in `.env` with an editor. Leave `DEV_GUILD_ID` empty for global commands. Choose one method below and run one bot process per database.
+
+### Python
+
+```bash
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
-# Edit .env and set DISCORD_BOT_TOKEN=...
-./bot_ctl.sh start
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python bot.py
 ```
 
-### Option 2: Docker Compose
+After `HK Cycle Timetable Bot online` appears, install the app from its Discord link and DM it `/setup`. For a Linux systemd user service, stop the foreground process and use `./bot_ctl.sh check` followed by `./bot_ctl.sh start`.
+
+### Docker Compose
 
 ```bash
-cp .env.example .env
-# Edit .env and set DISCORD_BOT_TOKEN=...
 docker compose up -d --build
+docker compose logs --tail 30 hk-timetable-bot
 ```
 
-## Running Tests
+The default database is `data/timetable.db`. Compose mounts the `timetable_data` volume at `/app/data`. Use `docker compose down` to stop the service while keeping the volume.
+
+### Backups, directory and privacy
+
+- The bot periodically backs up SQLite and normally keeps the **7 newest copies**. For a manual backup run `./bot_ctl.sh backup` or `docker compose exec hk-timetable-bot python db.py backup`. Protect the database, backups, logs and exports.
+- **Optional directory.** `./bot_ctl.sh refresh-directory` contacts EDB and public school websites. On systemd, `./bot_ctl.sh install-timers` enables both daily backups and weekly directory updates. Skip it for personal or offline use.
+- **More** in `/setup` offers timetable export and profile deletion. Deletion removes the active profile. Earlier backups remain until rotation and others may keep shared copies. See [Privacy and retention](PRIVACY.md).
+- The optional scanner reads `SCH_LOC_EDB.json` from the Education Bureau of the Hong Kong SAR Government via `data.gov.hk`. This project is independent of the bureau and individual schools. Webmasters can use the School Calendar / Opt-Out form. Operators can set `OPT_OUT_HOSTS` in `.env`.
+
+## Development
+
+After installing dependencies, run the tests from the project root without a Discord token.
 
 ```bash
-python -m unittest discover -s tests -v
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
-## Privacy, Attribution & School Opt-Out
-
-- **Privacy First**: Does not request Discord `message_content` intent; supports instant JSON backup and two-step complete data deletion. See [PRIVACY.md](PRIVACY.md) and [TERMS.md](TERMS.md).
-- **Data Attribution**: The optional HK school scanner (`scan_hk_schools.py`) reads public school location metadata (`SCH_LOC_EDB.json`) published by the **Education Bureau (EDB), Government of the Hong Kong Special Administrative Region** via `data.gov.hk` for non-commercial educational use only. This project is not affiliated with EDB or any school.
-- **School Webmaster Opt-Out**: Only publicly accessible pages/feeds are fetched with strict rate limits and a transparent repository `User-Agent`. School administrators may open an issue anytime to request immediate exclusion.
-
-## License
-
-Released under the [MIT License](LICENSE).
+[Architecture (Chinese)](docs/refactoring.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Terms](TERMS.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [MIT License](LICENSE)

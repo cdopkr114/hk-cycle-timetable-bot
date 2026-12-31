@@ -23,7 +23,7 @@ body:
     id: calendar_url
     attributes:
       label: Public School Website or .ics URL / 學校官網或公開 .ics 連結
-      description: Must be a publicly accessible HTTPS URL (no intranet/login-only links).
+      description: Use the public HTTPS school homepage if unsure. Never share private subscription URLs, access tokens or logins.
       placeholder: https://www.example.edu.hk/school-calendar/
     validations:
       required: true

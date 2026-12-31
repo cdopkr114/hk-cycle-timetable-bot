@@ -6,7 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for reporting a bug! Please **never** paste your Discord Bot Token, real student ID, or private personal timetable PDFs containing sensitive data.
+        This report will be public. Use a fictional example. Keep tokens, IDs, school timetables, backups, invitation codes, screenshots with names and private calendar links out of the report.
+        For security issues use **Security → Report a vulnerability**. Do not post details here.
+        請使用虛構資料，切勿上載真實課表、備份、分享碼、個人資料或私密連結。安全問題請私下回報。
   - type: textarea
     id: description
     attributes:

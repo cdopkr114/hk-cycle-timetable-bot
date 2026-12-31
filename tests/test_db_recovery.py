@@ -32,6 +32,21 @@ class DatabaseRecoveryTests(unittest.TestCase):
         with closing(TimetableDB(self.path)) as restored:
             self.assertEqual(restored.get_user(100)["class_name"], "4A")
 
+    def test_profile_deletion_and_default_backup_rotation(self):
+        with closing(TimetableDB(self.path)) as db:
+            db.upsert_user(100, class_name="4A")
+            before = db.backup_to()
+            db.delete_user_data(100)
+            self.assertIsNone(db.get_user(100))
+            with closing(sqlite3.connect(before.as_uri() + "?mode=ro", uri=True)) as snapshot:
+                self.assertEqual(snapshot.execute("SELECT class_name FROM users").fetchall(), [("4A",)])
+            for _ in range(7):
+                latest = db.backup_to()
+            self.assertFalse(before.exists())
+            self.assertEqual(len(list(latest.parent.glob("timetable-*.db"))), 7)
+            with closing(sqlite3.connect(latest.as_uri() + "?mode=ro", uri=True)) as snapshot:
+                self.assertEqual(snapshot.execute("SELECT count(*) FROM users").fetchone(), (0,))
+
     def test_readonly_snapshot_needs_no_wal_sidecars_and_restores(self):
         with closing(TimetableDB(self.path)) as db:
             db.upsert_school(school_key="school", name="School")

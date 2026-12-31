@@ -5,7 +5,7 @@ from class_sync_service import join_managed_class, publish_class_from_manager
 from db import CooldownManager, TimetableDB
 from tests.test_b2c2b_sync import _MockInter, _sample_template
 from ui_class_admin import ConfirmDisbandClassView
-from ui_setup import CalibrationView, ConfirmDeleteView, apply_template_to_user
+from ui_setup import CalibrationView, ConfirmDeleteView, MoreMenuView, apply_template_to_user
 
 
 class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
@@ -17,6 +17,27 @@ class ConfirmationTests(unittest.IsolatedAsyncioTestCase):
 
     def publish(self):
         return publish_class_from_manager(self.db, "mgr")["class"]
+
+    async def test_delete_discloses_backup_retention_before_and_after_confirmation(self):
+        for lang, notice, button in (("zh-Hant", "舊備份", "確認刪除個人資料"),
+                                     ("zh-Hans", "旧备份", "确认删除个人资料"),
+                                     ("en", "Earlier backups", "Delete My Profile")):
+            with self.subTest(lang=lang):
+                apply_template_to_user(self.db, "mgr", _sample_template())
+                self.db.update_user_language("mgr", lang)
+                menu = MoreMenuView(*self.args)
+                click = _MockInter("mgr")
+                await menu._on_delete(click)
+                prompt = click.response.edits[-1]
+                self.assertIn(notice, prompt["content"])
+                self.assertIsNotNone(self.db.get_user("mgr"))
+                confirm = prompt["view"].confirm_delete_btn
+                self.assertIn(button, confirm.label)
+                reply = _MockInter("mgr")
+                await confirm.callback(reply)
+                self.assertIsNone(self.db.get_user("mgr"))
+                self.assertIn(notice, reply.response.edits[-1]["content"])
+                menu.stop()
 
     async def test_cancel_beats_queued_delete(self):
         view = ConfirmDeleteView(*self.args)
