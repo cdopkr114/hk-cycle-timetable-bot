@@ -11,7 +11,7 @@ from typing import Any
 from hk_holidays import DEFAULT_SUBJECTS
 from timetable_bells import (
     BREAK_BANNER_RE, NON_LESSON_RE, _FULLWIDTH_TRANS, _infer_grid_bell, _parse_period_range_and_time,
-    _split_time_range_minutes, normalize_time_range, parse_period_and_time,
+    _split_time_range_minutes, normalize_day_afternoons, normalize_time_range, parse_period_and_time,
 )
 from timetable_cells import _parse_elective_legend_table, _parse_lesson_cell
 from timetable_electives import _normalize_group_key
@@ -438,6 +438,8 @@ def _lesson_grid(
         for dk, bucket in grid_by_day_period.items()
         if bucket
     }
+    for lessons in grid.values():
+        normalize_day_afternoons(lessons)
     return grid, conflict
 
 
@@ -516,6 +518,52 @@ def parse_timetable_tables(
     }
 
 
+def _extract_ruled_table(table: Any) -> _Table:
+    """Expand a lesson across the period rows covered by its physical PDF cell."""
+    rows: _Table = table.extract()
+    days, header = _find_header(rows)
+    axis = 1  # PDF y coordinates are period boundaries when days are columns.
+    if not days:
+        rotated = _maybe_transpose_day_rows_table(rows)
+        if rotated is None:
+            return rows
+        days, header = _find_header(rotated)
+        if not days:
+            return rows
+        rows, axis = rotated, 0
+
+    # pdfplumber returns None for the continuation of a rectangle, but also
+    # for missing borders. Only trust an actual span within a single day.
+    cells = [row.cells for row in table.rows]
+    if axis == 0:
+        cells = [list(col) for col in zip(*cells)]
+    starts = [min(cell[axis] for cell in row if cell) for row in cells]
+    ends = starts[1:] + [table.bbox[axis + 2]]
+    day_axis = 1 - axis
+    day_edges = sorted({cell[day_axis] for row in cells for cell in row if cell})
+    day_edges.append(table.bbox[day_axis + 2])
+    active: dict[int, tuple[float, str]] = {}
+    for i in range(header + 1, len(rows)):
+        meta = " ".join(x for x in rows[i][:min(days)] if x)
+        number, time = parse_period_and_time(meta)
+        if (number is None and not time) or NON_LESSON_RE.search(meta):
+            # Teacher/room subrows without a period are stitched separately.
+            continue
+        for col in days:
+            box = cells[i][col]
+            if box is None:
+                until, lesson = active.get(col, (0.0, ""))
+                if lesson and until >= ends[i] and rows[i][col] is None:
+                    rows[i][col] = lesson
+                continue
+            active.pop(col, None)
+            text = (rows[i][col] or "").strip()
+            if (text and box[axis + 2] > ends[i] and box[day_axis + 2] <= day_edges[col + 1]
+                    and not NON_LESSON_RE.search(text)):
+                active[col] = (box[axis + 2], text)
+    return rows
+
+
 def parse_timetable_pdf(
     pdf_bytes: bytes,
     *,
@@ -562,7 +610,7 @@ def parse_timetable_pdf(
                 txt = page.extract_text() or ""
                 if txt:
                     text_parts.append(txt)
-                tables = page.extract_tables() or []
+                tables = [_extract_ruled_table(table) for table in page.find_tables()]
                 if not tables:
                     # Fallback for borderless / shaded HK school timetable PDFs
                     tables = page.extract_tables(

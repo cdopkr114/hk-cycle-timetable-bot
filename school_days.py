@@ -6,6 +6,7 @@ import re
 from datetime import date, datetime
 from typing import Any
 
+from calendar_events import event_for_grade, is_other_grade, student_grade
 from hk_holidays import HK_PUBLIC_HOLIDAYS
 
 
@@ -108,6 +109,7 @@ _DayContext = tuple[_SchoolDays, list[str], set[str]]
 def _compile_calendar(
     first: date, last: date, offline_cfg: dict[str, Any], calibration: dict[str, Any] | None,
     ics_events: list[dict[str, Any]] | None, extra_school_days: set[int] | None,
+    *, grade: int | None = None,
 ) -> tuple[_SchoolDays, list[_Event]]:
     """Count all closures for anchor offsets, but only keep labels inside the requested window."""
     closures: list[tuple[int, int]] = []
@@ -141,7 +143,12 @@ def _compile_calendar(
             end = _safe_parse_date(ev.get("end", ev.get("start")))
             if start and end:
                 label = str(ev.get("label") or ev.get("summary") or "").strip()
-                include(start, end, label, {tag} if tag else set(ev.get("tags") or []))
+                flags = {tag} if tag else set(ev.get("tags") or [])
+                # Calendar JSON mirrors named holiday/exam ranges into both the
+                # offline settings and the event cache. Apply the same scope here.
+                if tag in ("exam", "holiday") and grade is not None and is_other_grade(label, grade):
+                    flags = {"school_event"}
+                include(start, end, label, flags)
 
     return _SchoolDays(offline_cfg, closures, extra_school_days=extra_school_days), relevant
 
@@ -149,11 +156,12 @@ def _compile_calendar(
 class CalendarWindow:
     """One immutable input calendar per lookup. Never shared across profiles or requests."""
 
-    def __init__(self, cal: dict[str, Any], first: date, last: date) -> None:
+    def __init__(self, cal: dict[str, Any], first: date, last: date, *, class_name: str = "") -> None:
         self.first = first
         self.last = last
+        self.grade = student_grade(class_name)
         self.events = [
-            ev for ev in (cal.get("event_ranges") or [])
+            event_for_grade(ev, self.grade) for ev in (cal.get("event_ranges") or [])
             if isinstance(ev, dict) and isinstance(ev.get("start"), str) and isinstance(ev.get("end"), str)
         ]
         self.makeup_days = _extract_explicit_makeup_ordinals(cal.get("cycle_days"))
@@ -167,7 +175,7 @@ class CalendarWindow:
         use_makeups = bool(extra_school_days)
         if use_makeups not in self._compiled:
             self._compiled[use_makeups] = _compile_calendar(
-                self.first, self.last, offline_cfg, calibration, self.events, extra_school_days,
+                self.first, self.last, offline_cfg, calibration, self.events, extra_school_days, grade=self.grade,
             )
         return self._compiled[use_makeups]
 

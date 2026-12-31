@@ -29,6 +29,41 @@ class BellRoundTripTests(unittest.TestCase):
         card, _ = build_user_schedule_payload(self.db, "copy", mode=mode, now_dt=NOW)
         return [row["time"] for row in card["info"]["lessons"]]
 
+    def test_weekly_afternoons_keep_friday_times_through_restore(self):
+        morning = ["08:15-08:55", "08:55-09:35", "09:55-10:35", "10:35-11:15", "11:30-12:10"]
+        grid = {}
+        for day in range(1, 6):
+            afternoon = ["1:05-1:45", "1:45-2:25"] if day == 5 else ["1:25-2:05", "2:05-2:45"]
+            grid[str(day)] = [
+                {"period": p, "subject": "CHEM" if p == 6 else "ENG", "time": span}
+                for p, span in enumerate(morning + afternoon, 1)
+            ]
+        reg = self.restore(parse_ai_json_timetable(json.dumps({"cycle_days": grid}), strict_periods=True))
+        self.assertNotIn("6", reg["periods"])
+        for uid in ("first", "copy"):
+            for day, expected, minutes in [(7, "13:25-14:05", 30), (11, "13:05-13:45", 10)]:
+                now = NOW.replace(day=day, hour=13, minute=35)
+                card, _ = build_user_schedule_payload(self.db, uid, mode="today", now_dt=now)
+                self.assertEqual(card["info"]["lessons"][5]["time"], expected)
+                self.assertIn("P6 CHEM", card["live_status"]["banner"])
+                self.assertIn(f"`{minutes}`", card["live_status"]["banner"])
+
+    def test_split_pdf_afternoons_use_each_days_clock(self):
+        page_a = sheet(range(1, 4), ("P5 11:30-12:10", "P6 1:25-2:05", "P7 2:05-2:45"))
+        page_b = sheet(range(4, 6), ("P5 11:30-12:10", "P6 1:05-1:45", "P7 1:45-2:25"))
+        self.restore(parse_timetable_tables([page_a, page_b], strict_periods=True))
+        self.assertEqual(self.times("today")[1:], ["13:25-14:05", "14:05-14:45"])
+        self.assertEqual(self.db.get_user("copy")["cycle_days"]["5"][1]["time"], "13:05-13:45")
+
+    def test_existing_grid_uses_shared_morning_without_rewriting_storage(self):
+        grid = {"1": [{"period": 5, "subject": "ENG"},
+                      {"period": 6, "subject": "CHEM", "time": "1:25-2:05"},
+                      {"period": 7, "subject": "MATH", "time": "2:05-2:45"}]}
+        bell = {"regular": {"periods": {"5": "11:30-12:10", "7": "14:15-14:55"}}}
+        self.db.upsert_user("copy", school_key="s", cycle_days=grid, bell_schedule=bell)
+        self.assertEqual(self.times("today"), ["11:30-12:10", "13:25-14:05", "14:15-14:55"])
+        self.assertEqual(self.db.get_user("copy")["cycle_days"], grid)
+
     def test_partial_json_times_take_priority_over_overlapping_presets(self):
         grid = {"1": [{"period": 1, "subject": "ENG", "time": "09:00-09:45"},
                       {"period": 5, "subject": "PE"}]}

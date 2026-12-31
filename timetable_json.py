@@ -11,7 +11,7 @@ from i18n import normalize_lang, to_zh_hans
 from json_import import load_import_json
 from timetable_bells import (
     _import_bell_schedule, _infer_grid_bell, _normalize_periods_dict, _split_time_range_minutes,
-    build_bell_schedule_from_periods, guard_partial_regular_bell, normalize_time_range,
+    build_bell_schedule_from_periods, guard_partial_regular_bell, normalize_day_afternoons, normalize_time_range,
 )
 from timetable_electives import _import_electives
 from timetable_keys import _parse_json_int_field, _parse_timetable_day_key
@@ -184,6 +184,7 @@ def _read_grid(
                 "room_override": overrides,
             }
         normalized_grid[dk] = [day_by_period[p] for p in sorted(day_by_period.keys())]
+        normalize_day_afternoons(normalized_grid[dk])
 
     total_lessons = sum(len(items) for items in normalized_grid.values())
     if total_lessons == 0:

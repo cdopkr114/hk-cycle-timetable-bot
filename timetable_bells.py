@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Container, Sequence
 from typing import Any
 
 from cycle_labels import ZH_DAY_MAP
 from hk_holidays import get_default_bell_schedule
+from models import Lesson
 from timetable_keys import _parse_json_int_field
 
 
@@ -291,6 +293,29 @@ def _infer_afternoon_rollover(
         prev_em = em
         adjusted.append((p_num, rng, sm, em, s_str, e_str))
     return adjusted
+
+
+def normalize_day_afternoons(
+    lessons: Sequence[Lesson | dict[str, Any]], shared: Container[str] = (),
+) -> None:
+    """Resolve ambiguous 12-hour ranges on a fresh day's rows, keeping explicit bells intact."""
+    if not any(
+        str(row["period"]) not in shared
+        and re.match(r"\s*0?[1-6][:.]", str(row.get("time") or "").translate(_FULLWIDTH_TRANS))
+        for row in lessons
+    ):
+        return
+    raw = {str(row["period"]): str(row.get("time") or "") for row in lessons}
+    parsed = _normalize_periods_dict(raw)
+    promoted = {
+        new[0]: new[1]
+        for old, new in zip(parsed, _infer_afternoon_rollover(parsed), strict=True)
+        if old[1] != new[1] and str(new[0]) not in shared
+        and not re.search(r"上午|a\.?m\.?", raw[str(new[0])], re.I)
+    }
+    for row in lessons:
+        if row["period"] in promoted:
+            row["time"] = promoted[row["period"]]
 
 
 def build_bell_schedule_from_periods(

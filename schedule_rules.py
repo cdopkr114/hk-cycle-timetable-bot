@@ -10,6 +10,7 @@ from i18n import localize_event_text, normalize_lang, tr, weekday_name
 from schedule_clock import _to_local_dt
 from calendar_rules import normalize_week_parity
 from lesson_status import _parse_time_span_minutes
+from timetable_bells import normalize_day_afternoons
 
 
 def format_cycle_slot_label(
@@ -215,6 +216,9 @@ def _resolve_lessons(config: dict[str, Any], cycle_day: int, compressed: bool) -
             }
         )
     resolved.sort(key=lambda x: x["period"])
+    if not use_compressed_times:
+        # Older templates can still contain unqualified times in day-specific slots.
+        normalize_day_afternoons(resolved, shared=times)
     return resolved
 
 
@@ -417,7 +421,9 @@ def get_day_info(
         offline_cfg = {**offline_cfg, "cycle_length": int(raw_school_len)}
     calibration = config.get("calibration")
     cal_data = cal
-    window = _window if _window is not None else CalendarWindow(cal_data, d, d)
+    window = _window if _window is not None else CalendarWindow(
+        cal_data, d, d, class_name=(config.get("student") or {}).get("class_name") or "",
+    )
     explicit_makeup_days = window.makeup_days
 
     cal_suspended = set((calibration or {}).get("suspended_dates") or [])
@@ -537,7 +543,9 @@ def find_next_school_day(
     today = current.date()
     cal_data = cal
     horizon = max(0, min(max_lookahead_days, (date.max - today).days))
-    window = CalendarWindow(cal_data, today, today + timedelta(days=horizon))
+    window = CalendarWindow(
+        cal_data, today, today + timedelta(days=horizon), class_name=(config.get("student") or {}).get("class_name") or "",
+    )
     today_info = get_day_info(config, today, cal=cal_data, _window=window)
 
     bell = config.get("bell_schedule") or {}

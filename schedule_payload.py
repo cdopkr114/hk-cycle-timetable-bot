@@ -19,7 +19,9 @@ def _week_payload(
     lang: str, sync_banner: dict[str, Any] | None,
 ) -> ConfiguredSchedule:
     end = start + timedelta(days=6)
-    window = CalendarWindow(cal, start, end)
+    window = CalendarWindow(
+        cal, start, end, class_name=(config.get("student") or {}).get("class_name") or "",
+    )
     return {
         "kind": "week",
         "mode": "week",
