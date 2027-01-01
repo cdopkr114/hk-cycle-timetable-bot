@@ -48,7 +48,8 @@ class ClassStore(StoredRows):
             return None
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM managed_classes WHERE UPPER(join_code) = ?",
+                "SELECT * FROM managed_classes WHERE UPPER(join_code) = ? "
+                "AND NOT EXISTS (SELECT 1 FROM network_imports n WHERE n.class_id=managed_classes.class_id)",
                 (code,),
             ).fetchone()
             return self._row_to_managed_class(row)

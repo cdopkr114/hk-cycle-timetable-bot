@@ -21,6 +21,8 @@ from ui_setup_common import error_location, is_bot_dm
 from bot_lifecycle import run_client
 from background_tasks import CalendarMaintenance, nightly_dm_push_loop, rotate_log_file_if_needed
 from interaction_router import InteractionRouter
+from network_protocol import Config, configured
+from network_service import maintenance as network_maintenance
 from reminder_dispatcher import ReminderDispatcher
 from ui_timetable_views import (
     PersistentTimetableView, UnconfiguredView, _preview_public_card,
@@ -102,6 +104,7 @@ class TimetableBotClient(discord.Client):
         self._router = InteractionRouter(self, db, cooldowns)
         self._bg_task: asyncio.Task[Any] | None = None
         self._dm_task: asyncio.Task[Any] | None = None
+        self._network_task: asyncio.Task[Any] | None = None
         self._dm_dispatch_lock = asyncio.Lock()
         self._setup_lock = asyncio.Lock()
         self._shutdown_lock = asyncio.Lock()
@@ -267,6 +270,27 @@ class TimetableBotClient(discord.Client):
             self._bg_task = asyncio.create_task(self.periodic_ics_refresh_loop())
         if self._dm_task is None or self._dm_task.done():
             self._dm_task = asyncio.create_task(self.nightly_dm_push_loop())
+        network = configured()
+        if network.mode != "local" and (self._network_task is None or self._network_task.done()):
+            self._network_task = asyncio.create_task(self._network_loop(network))
+
+    async def _network_loop(self, network: Config) -> None:
+        await self.wait_until_ready()
+        while not self._stopping and not self.is_closed():
+            work = asyncio.create_task(asyncio.to_thread(
+                network_maintenance, self.db, network, lambda: self._stopping,
+            ))
+            try:
+                failed = await asyncio.shield(work)
+                if failed:
+                    print(f"HKTT network: {failed} pending, retrying next cycle.", flush=True)
+            except asyncio.CancelledError:
+                # Let the current request release SQLite before the client closes it.
+                await asyncio.gather(work, return_exceptions=True)
+                raise
+            except Exception as error:
+                print(f"HKTT network: {type(error).__name__}, retrying next cycle.", flush=True)
+            await asyncio.sleep(network.interval)
 
     async def on_ready(self) -> None:
         if not self._stopping and not self.is_closed():
@@ -279,7 +303,7 @@ class TimetableBotClient(discord.Client):
     async def close(self) -> None:
         self._stopping = True
         async with self._shutdown_lock:
-            workers = [t for t in (self._bg_task, self._dm_task)
+            workers = [t for t in (self._bg_task, self._dm_task, getattr(self, "_network_task", None))
                        if t is not None and t is not asyncio.current_task()]
             for worker in workers:
                 if not worker.done():

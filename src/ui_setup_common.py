@@ -462,10 +462,11 @@ class _ActionConfirmation(_OneShotConfirmation):
 
     def __init__(
         self, owner: Any, label: str, action: Callable[[discord.Interaction], Awaitable[None]],
-        *, deferred: bool = False,
+        *, deferred: bool = False, lang: str | None = None,
     ) -> None:
         super().__init__(owner.db, owner.cooldowns, owner.user_id)
         self.setup = owner.setup
+        self.lang = lang or self.lang
         self.action = action
         self.deferred = deferred
         self.cancel.label = tr(self.lang, "取消", "Cancel")
@@ -478,7 +479,7 @@ class _ActionConfirmation(_OneShotConfirmation):
         embed, _ = _dashboard_for_user(self.db, self.user_id)
         await interaction.response.edit_message(
             content=tr(self.lang, "已取消，沒有變更。", "Cancelled. No changes were made."),
-            embed=embed,
+            embed=embed, attachments=[],
             view=self.setup.dashboard_view(self.db, self.user_id, self.cooldowns, setup=self.setup),
         )
 

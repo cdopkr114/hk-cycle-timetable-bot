@@ -19,6 +19,7 @@ from calendar_parser import (
     validate_calendar_json_with_weekday_crosscheck,
 )
 from calendar_service import adopt_snapshot, publish_snapshot, select_library_calendar
+from _ui_network import try_invitation
 from db import CooldownManager, TimetableDB, infer_academic_year
 from i18n import to_zh_hans, tr
 from ui_setup_common import (
@@ -102,6 +103,7 @@ class CalendarSearchModal(_OwnerScopedModal):
         self.cooldowns = cooldowns
         self.user_id = str(user_id)
         self.lang = lang
+        self._revision = timetable_revision(db.get_user(self.user_id))
 
         self.query_input = discord.ui.TextInput(
             placeholder=tr(
@@ -110,7 +112,8 @@ class CalendarSearchModal(_OwnerScopedModal):
                 "e.g. Example / example.edu.hk / CAL-7F3K9A",
             ),
             required=True,
-            max_length=80,
+            max_length=320,
+            style=discord.TextStyle.paragraph,
         )
         self.year_input = discord.ui.TextInput(
             default=infer_academic_year(),
@@ -134,6 +137,8 @@ class CalendarSearchModal(_OwnerScopedModal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id)
         q = self.query_input.value.strip()
+        if await try_invitation(self, interaction, lang, q, required="CAL"):
+            return
         yr = (self.year_input.value or "").strip()
         is_exact_snap_id = bool(re.fullmatch(r"CAL-[A-Z0-9]{6}", q, re.I))
         dir_matches = self.db.search_directory_schools(q, limit=18)

@@ -187,7 +187,37 @@ def _index_class_pages(cur: sqlite3.Cursor) -> None:
     cur.execute("CREATE INDEX idx_users_managed_class ON users(managed_class_id, discord_user_id)")
 
 
-_MIGRATIONS = (_baseline_schema, _index_class_pages)
+def _network_tables(cur: sqlite3.Cursor) -> None:
+    # No existing code or profile is published by this migration.
+    cur.execute("""CREATE TABLE network_exports(
+        code TEXT PRIMARY KEY, uid TEXT NOT NULL, kind TEXT NOT NULL, class_id TEXT,
+        source TEXT NOT NULL, hub TEXT NOT NULL, mirror TEXT NOT NULL,
+        owner TEXT NOT NULL, reader TEXT NOT NULL, revision INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL, expires INTEGER NOT NULL, cancelled INTEGER NOT NULL DEFAULT 0,
+        registered INTEGER NOT NULL DEFAULT 0
+    )""")
+    cur.execute("CREATE UNIQUE INDEX network_owner ON network_exports(uid,kind) WHERE cancelled=0")
+    cur.execute("""CREATE TABLE network_imports(
+        source TEXT NOT NULL, code TEXT NOT NULL, reader TEXT NOT NULL,
+        mirror TEXT NOT NULL, revision INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+        class_id TEXT UNIQUE NOT NULL REFERENCES managed_classes(class_id) ON DELETE CASCADE,
+        PRIMARY KEY(source,code)
+    )""")
+    # Keep only delivery coordinates for outstanding withdrawals, even when
+    # the operator is offline at the time of profile deletion or disbanding.
+    for name, event, match in (
+        ("forget", "DELETE ON users", "uid=OLD.discord_user_id"),
+        ("disband", "DELETE ON managed_classes", "class_id=OLD.class_id"),
+        ("rotate", "UPDATE OF join_code ON managed_classes WHEN NEW.join_code!=OLD.join_code",
+         "class_id=OLD.class_id"),
+    ):
+        cur.execute(f"""CREATE TRIGGER network_{name} AFTER {event} BEGIN
+            UPDATE network_exports SET cancelled=1, uid='', reader='', fingerprint='', class_id=NULL
+            WHERE {match};
+        END""")
+
+
+_MIGRATIONS = (_baseline_schema, _index_class_pages, _network_tables)
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 
@@ -733,8 +763,9 @@ class TimetableDB(SQLiteStore, SchoolStore, ProfileStore, ClassStore):
             codes = self._conn.execute(
                 "SELECT code FROM share_codes WHERE creator_user_id = ? ORDER BY code", (uid,)
             )
+            network = self._conn.execute("SELECT code FROM network_exports WHERE uid=? ORDER BY code", (uid,))
             scope = (tuple(profile) if profile else None, [tuple(row) for row in classes],
-                     [row[0] for row in codes])
+                     [row[0] for row in codes], [row[0] for row in network])
             return hashlib.sha256(_json_dumps(scope).encode()).digest()
 
     def delete_user_data(
@@ -746,6 +777,9 @@ class TimetableDB(SQLiteStore, SchoolStore, ProfileStore, ClassStore):
         uid = str(discord_user_id)
         with self.transaction() as cur:
             now_utc = datetime.now(timezone.utc)
+            withdrawals = cur.execute(
+                "SELECT COUNT(*) FROM network_exports WHERE uid=? AND cancelled=0", (uid,)
+            ).fetchone()[0]
             # 1. Record candidate schools referenced by this user before deleting user / share codes
             cand_schools: set[str] = set()
             u_row = cur.execute("SELECT school_key FROM users WHERE discord_user_id = ?", (uid,)).fetchone()
@@ -886,6 +920,7 @@ class TimetableDB(SQLiteStore, SchoolStore, ProfileStore, ClassStore):
             return {
                 "deleted_users": deleted_users,
                 "deleted_share_codes": deleted_codes,
+                "queued_withdrawals": withdrawals,
                 "deleted_snapshots": deleted_snapshots,
                 "deleted_managed_classes": deleted_managed_classes,
                 "cleaned_orphan_schools": cleaned_schools,

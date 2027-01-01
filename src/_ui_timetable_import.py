@@ -10,6 +10,7 @@ from typing import Any
 import discord
 
 from class_sync_service import shared_template
+from _ui_network import try_invitation
 from db import CooldownManager, TimetableDB
 from i18n import to_zh_hans, tr
 from timetable_parser import (
@@ -292,6 +293,8 @@ class ShareCodeRedeemModal(_ProfileChangeModal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         lang = _user_lang(self.db, self.user_id, fallback_lang=self.lang)
+        if await try_invitation(self, interaction, lang, self.code_input.value):
+            return
         if await preview_class_invite(self, interaction, lang, self._join_class):
             return
         raw_code = _read_share_code(self.code_input.value)

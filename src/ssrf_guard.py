@@ -619,6 +619,38 @@ def _read_bounded_with_deadline(stream: Any, max_bytes: int, deadline: float, *,
     return b"".join(chunks)
 
 
+def post_network_json(
+    origin: str, data: bytes, *, token: str = "", max_bytes: int, timeout: float = 6.0,
+) -> bytes:
+    """Send an HKTT request to a configured origin. Never redirect a credential."""
+    url = urllib.parse.urlsplit(validate_public_https_url(origin, resolve_dns=False))
+    if not url.hostname or url.path not in ("", "/") or url.query or url.fragment:
+        raise SSRFBlockedError("Expected a single HTTPS origin")
+    if len(data) > max_bytes:
+        raise ValueError("Request too large")
+    deadline = time.monotonic() + timeout
+    conn = _PinnedHTTPSConnection(url.hostname, port=443, timeout=timeout, deadline=deadline)
+    headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT, "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        conn.request("POST", "/v1/hktt", body=data, headers=headers)
+        with conn.getresponse() as response:
+            if response.status >= 500 or response.status == 429:
+                raise ConnectionError("HKTT service unavailable")
+            if response.status != 200 or response.headers.get_content_type() != "application/json":
+                raise ValueError("Invalid HKTT response")
+            return _read_bounded_with_deadline(response, max_bytes, deadline)
+    except SSRFBlockedError as exc:
+        if isinstance(exc.__cause__, socket.gaierror):
+            raise ConnectionError("HKTT DNS unavailable") from exc
+        raise
+    except http.client.HTTPException as exc:
+        raise ConnectionError("HKTT transport failed") from exc
+    finally:
+        conn.close()
+
+
 def safe_fetch_text(
     url: str,
     *,

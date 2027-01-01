@@ -39,7 +39,9 @@ from calendar_rules import calibration_cycle_length
 from calibration import parse_calibration
 from schedule_clock import get_local_now
 from ui_embeds import build_class_admin_embed, build_class_publish_preview
-from ui_setup import DEFAULT_SETUP, ElectivePickerView, SetupDependencies
+from ui_setup import DEFAULT_SETUP, ElectivePickerView, SetupDependencies, ShareCodeRedeemModal
+from _ui_network import add_network_button, try_invitation, sync_remote_member
+from network_publish import invitations
 from profile_guard import calendar_revision
 from ui_setup_common import _OwnerScopedSubMenu
 from ui_setup_common import (
@@ -491,6 +493,8 @@ class JoinClassCodeModal(_ProfileChangeModal):
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
         self.setup = DEFAULT_SETUP
+        if await try_invitation(self, interaction, lang, self.code_input.value, required="CLS"):
+            return
         if await preview_class_invite(self, interaction, lang, self._join_class, class_only=True):
             return
         await self._join_class(interaction, self.code_input.value, None)
@@ -785,6 +789,7 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         home_btn = discord.ui.Button(label=tr(lang, "🏠 返回 /setup", "🏠 Back to /setup"), style=discord.ButtonStyle.secondary, row=2)
         home_btn.callback = self._on_home  # type: ignore[method-assign]
         self.add_item(home_btn)
+        add_network_button(self, lang, ShareCodeRedeemModal)
         mark_panel(self, Panel.CLASS)
 
     async def _on_create_class(self, interaction: discord.Interaction) -> None:
@@ -859,13 +864,18 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         if not cls or cls["manager_user_id"] != self.user_id or cls["join_code"] != self._join_code:
             await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
             return
+        network = invitations(self.db, self.user_id).get("CLS")
+        notice = tr(lang, "輪換後，舊碼立即失效。本機同學繼續同步。",
+                    "The old code stops working immediately. Local members stay synced.")
+        if network:
+            notice += tr(lang, "\n⚠️ 跨服碼將排隊撤銷。跨服同學保留課表，但需用新邀請重新加入。",
+                        "\n⚠️ The network code will be queued for withdrawal. Remote members keep their timetables and need a new invite to rejoin.")
         await interaction.response.edit_message(
-            content=tr(lang, "輪換後，已發出的邀請及舊碼立即失效。已加入的同學不受影響。",
-                       "Rotating invalidates all previous invitations and the old code immediately. Existing members stay synced."),
-            embed=None, view=_ActionConfirmation(self, tr(lang, "確認輪換", "Rotate code"), self._rotate_confirmed),
+            content=notice, embed=None, view=_ActionConfirmation(self, tr(lang, "確認輪換", "Rotate code"),
+                lambda click: self._rotate_confirmed(click, network.code if network else "")),
         )
 
-    async def _rotate_confirmed(self, interaction: discord.Interaction) -> None:
+    async def _rotate_confirmed(self, interaction: discord.Interaction, network_code: str = "") -> None:
         lang = _user_lang(self.db, self.user_id)
         cd_msg = _check_class_cooldown(self.cooldowns, self.user_id, "class_rotate", 5.0, lang)
         if cd_msg:
@@ -874,7 +884,8 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         with self.db.transaction():
             cls = self.db.get_managed_class(self.class_id)
             updated = None
-            if cls and self._join_code == cls["join_code"]:
+            active = invitations(self.db, self.user_id).get("CLS")
+            if cls and self._join_code == cls["join_code"] and network_code == (active.code if active else ""):
                 updated = self.db.rotate_managed_class_join_code(self.class_id, self.user_id)
         if updated is None:
             await interaction.response.send_message(_localize_sync_error(StaleProfileError(), lang), ephemeral=True)
@@ -883,9 +894,10 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         await interaction.response.edit_message(
             content=tr(
                 lang,
-                f"🔄 **加入碼已輪換為 `{updated['join_code']}`**（舊代碼立即失效；已加入的同學不受影響）。",
-                f"🔄 **Join code rotated to `{updated['join_code']}`** (old code disabled; existing members stay synced).",
-            ),
+                f"🔄 **加入碼已輪換為 `{updated['join_code']}`**。舊碼已失效，本機同學繼續同步。",
+                f"🔄 **Join code rotated to `{updated['join_code']}`**. Local members stay synced.",
+            ) + (tr(lang, "\n跨服碼已排隊撤銷，請重新發出跨服邀請。",
+                    "\nNetwork withdrawal queued. Issue a new network invitation.") if network_code else ""),
             embed=build_class_admin_embed(metrics, role=role, lang=lang),
             view=ClassAdminDashboardView(self.db, self.cooldowns, self.user_id),
         )
@@ -955,7 +967,8 @@ class ClassAdminDashboardView(_OwnerScopedSubMenu):
         if cd_msg:
             await interaction.response.send_message(cd_msg, ephemeral=True)
             return
-        await self._refresh_member(interaction, lang)
+        if not await sync_remote_member(self, interaction, lang):
+            await self._refresh_member(interaction, lang)
 
     async def _refresh_member(self, interaction: discord.Interaction, lang: str,
                               confirmed_version: int | None = None, calendar_at_preview: bytes | None = None) -> None:

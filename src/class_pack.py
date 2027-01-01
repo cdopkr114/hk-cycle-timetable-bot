@@ -361,7 +361,7 @@ class _PreparedPack:
     calibration: dict[str, Any] | None
 
 
-def _prepare_pack(raw_json_text: str) -> _PreparedPack:
+def _prepare_pack(raw_json_text: str, *, calendar_only: bool = False) -> _PreparedPack:
     cleaned = (raw_json_text or "").strip().lstrip("\ufeff")
     if not cleaned:
         raise InputError(ErrorCode.EMPTY_PACK, "班別部署包 JSON 是空的。")
@@ -381,10 +381,15 @@ def _prepare_pack(raw_json_text: str) -> _PreparedPack:
     raw_tpl = data.get("template")
     if not isinstance(raw_tpl, dict):
         raise InputError(ErrorCode.MISSING_TEMPLATE, "班別部署包缺少有效的 `template` 欄位。")
-    parsed_tpl = parse_ai_json_timetable(json.dumps(raw_tpl, ensure_ascii=False), strict_periods=True)
-    if not parsed_tpl["ok"]:
-        raise InputError(ErrorCode.BAD_TEMPLATE, f"課表範本驗證失敗：{parsed_tpl['error']}")
-    template = shared_template(parsed_tpl["template"])
+    if calendar_only:
+        if raw_tpl or not data.get("school") or data.get("class_calibration") is not None:
+            raise InputError(ErrorCode.SCHOOL, "校曆分享只接受學校校曆。")
+        template: dict[str, Any] = {}
+    else:
+        parsed_tpl = parse_ai_json_timetable(json.dumps(raw_tpl, ensure_ascii=False), strict_periods=True)
+        if not parsed_tpl["ok"]:
+            raise InputError(ErrorCode.BAD_TEMPLATE, f"課表範本驗證失敗：{parsed_tpl['error']}")
+        template = shared_template(parsed_tpl["template"])
 
     raw_sch = data.get("school")
     if raw_sch is not None and not isinstance(raw_sch, dict):

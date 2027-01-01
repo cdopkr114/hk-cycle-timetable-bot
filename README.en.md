@@ -32,7 +32,7 @@ Wondering if tomorrow is a holiday? Choose **Tomorrow** under `option` in `/time
 
 ## Use an invitation
 
-Open the bot that issued your code. Each instance has its own database.
+Use **six-character codes** on the issuing bot. For an **HKTT NETWORK** invitation, open `/setup` → **Network** → **Enter Invite** on a bot connected to the issuer. Paste the full invitation including `@domain`. Check the source, school and class before confirming.
 
 | Code | How to use it |
 | --- | --- |
@@ -45,6 +45,8 @@ Open the bot that issued your code. Each instance has its own database.
 1. As class rep, [set up the calendar and timetable](#calendars-and-files), then choose `/class` → **Publish Class**.
 2. Check the preview and confirm. Choose **Invite**, copy the invitation and send it to your classmates.
 3. After editing the timetable, return to `/class` and choose **Push Update**. Students keep their electives and reminders. If they leave, they keep their current timetable.
+
+For classmates on different bots, choose **Network** in `/setup` or `/class`. Check the attached preview before publishing and send the invitation privately. Network timetable and calendar copies expire after seven days. Classes sync periodically. Operators can [configure a hub, direct peers or both](docs/network.md#operator-quick-start). This feature defaults to off.
 
 For a one-off copy, use `/setup` → **More** → **New Code**. To share just the bot's installation links, use `/share`.
 

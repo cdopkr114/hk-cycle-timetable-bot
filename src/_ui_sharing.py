@@ -15,6 +15,7 @@ from _ui_timetable_import import ShareCodeRedeemModal
 from class_sync_service import strip_personal_template_fields
 from db import CooldownManager, TimetableDB
 from i18n import normalize_lang, to_zh_hans, tr
+from network_publish import invitations
 from timetable_service import delete_current_profile
 from ui_setup_common import (
     _OneShotConfirmation,
@@ -52,6 +53,9 @@ class ConfirmDeleteView(_OneShotConfirmation):
             return
         mc_line_zh = f"\n- 已解散你管理的託管班別：`{stats['deleted_managed_classes']}` 個（同學課表均保留）" if stats.get("deleted_managed_classes") else ""
         mc_line_en = f"\n- Disbanded managed class(es): `{stats['deleted_managed_classes']}` (classmates' data kept)" if stats.get("deleted_managed_classes") else ""
+        if stats.get("queued_withdrawals"):
+            mc_line_zh += "\n- 跨服邀請已排隊撤銷，節點處理前仍可能有效。"
+            mc_line_en += "\n- Network withdrawal queued. Codes may still work until the nodes respond."
         await interaction.response.edit_message(
             content=tr(
                 lang,
@@ -403,6 +407,9 @@ class MoreMenuView(_OwnerScopedSubMenu):
             if managed_cnt
             else ""
         )
+        if invitations(self.db, self.user_id):
+            warn_zh += "\n跨服邀請將排隊撤銷，節點處理前仍可能有效。"
+            warn_en += "\nNetwork withdrawals will be queued. Codes may work until the nodes respond."
         await interaction.response.edit_message(
             content=tr(
                 lang,

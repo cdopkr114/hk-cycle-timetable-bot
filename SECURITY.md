@@ -27,6 +27,7 @@ We aim to acknowledge reports within **72 hours** and release a fix as promptly 
 - Keep `.env`, the SQLite database, its backups and logs out of public repositories and support attachments. If a token is exposed, rotate it with the provider.
 - Use a separate development bot for tests. Keep privileged intents off. Run a single bot process against each database.
 - Review [backup retention](PRIVACY.md#export-and-deletion) before restoring a database. Check for profiles deleted since the backup before restarting reminders.
+- Cross-instance invitations default to off. Follow the [node setup guide](docs/network.md#operator-quick-start). Use a dedicated credential for each writer and destination. Treat codes, node databases, request bodies and subscription credentials as sensitive. Only trust operators who may read the shared data and provide class updates. A directory can see a code and use it to fetch a copy.
 
 ## Built-In Security Controls / 內建安全防線
 
